@@ -247,3 +247,46 @@ target attribute).
 That is fast enough for an A/B match and not fast enough for a release. Closing the gap means
 porting Stockfish's `ThreatByMinor`-style attack caches and its `DirtyThreat` diff; the structure
 here (index computation, tables, layer stack, ct conversion) would not change.
+
+## 6. The A/B
+
+`tools/match.py`, both sides running the same binary, the network chosen with
+`setoption name EvalFile` — so this measures the networks, not two builds of the engine.
+
+The first attempt used `tools/openings.txt` (14 fixed positions) and was worthless: at a fixed node
+budget the engines are deterministic, so a "120 game" match is a handful of distinct games counted
+several times, and the self-play control (identical network on both sides) scored **66.7% for A**.
+`./engine randfen` now generates one position per game from random legal moves, which removes the
+repeat and the opening bias; the controls below use exactly the openings and conditions of the runs
+they check.
+
+| run | games | conditions | A's score | Elo |
+|---|---|---|---|---|
+| SF19 vs Renegade, paired (100 openings, both colours) | 200 | 3000 nodes/move | **W90 D66 L44 = 61.5%**, paired **+81 [+28, +139]** | **+81** |
+| SF19 vs Renegade, unpaired (200 distinct openings) | 200 | 3000 nodes/move | W95 D67 L38 = 64.2% | +102 [+63, +143] |
+| control: Renegade vs Renegade | 200 | 3000 nodes/move | W97 D40 L63 = 58.5% | **+60 [+17, +104]** |
+| control: SF19 vs SF19 | 60 | 1000 nodes/move | W22 D23 L15 = 55.8% | +41 [−28, +113] |
+| SF19 vs Renegade | 40 | 50 ms/move | **W5 D16 L19 = 32.5%** | **−127 [−222, −48]** |
+
+The controls matter: **the harness itself gives A about +40 to +60 Elo even when both sides run the
+same network**, so the +102 at equal nodes is not +102 Elo of network. Splitting the self-play control
+by colour shows why roughly: in these random openings the player with black scored better on both
+sides of the board (A as black 61.5%, A as white 55.5%), which is the kind of thing that only a paired
+match can remove. Colour symmetry of the *engine* is not in question — the port evaluates a position
+and its colour mirror identically (`4k3/8/8/8/8/8/8/4K2R w` and `4k2r/8/8/8/8/8/8/4K3 b` are both
++1570 internal units) — it is the match protocol that needed fixing: each opening is played twice,
+once with each colour, and the two results are scored as a pair.
+
+The paired run is the one to quote. Each of the 100 openings was played twice, once with each colour,
+and scored as a pair (2 = won both, 1 = split, 0 = lost both), which cancels any colour or
+harness bias: **42 openings won twice, 33 split, 21 lost twice** — a 2:1 edge — for **61.5%** and
+**+81 Elo, bootstrap 95% CI +28..+139**. The same engine scored 61.5% as white and 61.5% as black.
+
+**At equal search effort the Stockfish network is clearly stronger. At equal time it loses**, because
+this port needs 7.9x the time per node: at 50 ms/move (40 games, unpaired) it scored 32.5%, searching
+as if it had a fraction of the Renegade net's nodes. The net is better; the port is too slow to show
+it on the clock.
+
+That fixes the honest conclusion for now: the network is worth having, and the next piece of work is
+the accumulator, not the net. It also means the default must not change — a 7.9x slowdown is not a
+swap, it is a project.
