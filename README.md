@@ -87,6 +87,11 @@ silently skewing the score. Use several openings — from one position every gam
 make probe && ./evalprobe          # static evaluation of positions with known material
 ```
 
+`tools/sfnet_inspect.py <net.nnue>` validates a Stockfish network file (container, architecture
+hash, exact byte accounting) before any porting work; `docs/sf-nnue-port.md` is the extracted spec
+for supporting Stockfish's evaluator, and `tools/get_sf_source.sh` fetches the Stockfish source that
+would serve as the verification oracle.
+
 `evalprobe` prints the raw network evaluation next to the real material balance, which is how you
 check that a centipawn means what the search's margins assume. On the current net and calibration a
 pawn edge reads +131 and a queen edge reads +564, while a lone rook in a bare ending reads +150 —
