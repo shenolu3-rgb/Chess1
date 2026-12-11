@@ -113,14 +113,38 @@ Status, one rung at a time:
 |---|---|---|
 | threat + pawn-pair blocks zeroed | container, K32H3, accumulator, transform, stack selection, activations, skip term, final scaling | **exact, 7/7** |
 | threat block zeroed | the above **plus pawn pairs** (PP_3Wide) | **exact, 9/9** |
-| untouched | everything, including threats | not yet — FullThreats is the last set |
+| untouched | everything, including threats | **exact, 6/6 acceptance + 166/166 game positions** |
 
 Pawn pairs are enumerated in ascending square order and paired only with not-yet-visited pawns, which
 is what makes each unordered pair count once; ids are `48*colour + (square - A2)` on the oriented
 board and the index is the triangular number, offset by 59,808 because threats and pairs share one
 input space.
 
-Outstanding: `FullThreats` (59,808 features, up to 256 active per position).
+All three feature sets are now exact against an untouched net, which is the strongest form of the
+test: `tools/sf19_ladder.py` drives the oracle through the opening lines in `tools/openings.txt`,
+records `eval`'s internal-unit number for every position reached, and diffs them against
+`tools/sf19_ref`:
+
+```bash
+python3 tools/sf19_ladder.py --oracle /tmp/sfdev/src/stockfish --net /tmp/nn-6abd563d6cfa.nnue \
+                             --ref /tmp/sf19_ref --plies 14 --nodes 60
+# 166/166 exact
+```
+
+`FullThreats` details, all verified by making the reference dump its active indices and comparing
+them tuple for tuple with an instrumented Stockfish (`TUPLE p=<persp> attacker from to attacked`):
+
+* targets: nothing threatens a king; pawns threaten `KNIGHT|ROOK`; bishops and rooks threaten
+  `PAWN|KNIGHT|BISHOP|ROOK`; knights and queens add queens; kings never attack.
+* the index is `lut1[attacker ^ 8*persp][attacked ^ 8*persp][fromO < toO] + lut2[type_of(attacker)][fromO][toO]`,
+  where `fromO = from ^ orient`, `toO = to ^ orient`, `orient = OrientTBL[ksq] ^ 56*persp` and
+  `OrientTBL[sq]` is 7 on files a–d and 0 on e–h. Entries at or past 59,808 are excluded (that is
+  how a piece type that cannot threaten another is filtered out).
+* **the trap**: this engine numbers pieces `6*colour + type` with the pawn first (0), Stockfish
+  numbers them `8*colour + type + 1` with the pawn at 1. Feeding engine piece codes straight into
+  the threat tables produced indices that were all small or all nonsense (`0 2 7 14 15 21 …`) and
+  a start position value of −42 instead of +206. Both the enumeration and the tables have to be
+  written in Stockfish's numbering and converted at the boundary.
 
 ## 3. Oracle (works today)
 
@@ -149,9 +173,10 @@ Build note: LTO fails to link in this container, so `optimize=no`; irrelevant fo
 ## 4. Work breakdown
 
 1. **Container reader** — done in spec (and in `tools/sf19_inspect.py`); the C++ side is mechanical.
-2. **Feature enumeration** — the bulk of the work: `K32H3` (block-structured position-square indices),
-   `FullThreats` (attacked/defended piece pairs), `PP_3Wide` (pawn-id pairs). Wrong indices produce a
-   plausible-looking but systematically wrong evaluation, so each set is verified separately.
+2. **Feature enumeration** — done and verified in `tools/sf19_ref.cpp`: `K32H3` (block-structured
+   position-square indices), `FullThreats` (attacked/defended piece pairs), `PP_3Wide` (pawn-id pairs).
+   Wrong indices produce a plausible-looking but systematically wrong evaluation, so each set was
+   verified separately.
 3. **Accumulators** — three per perspective; refresh and incremental update, wired into the engine's
    existing `NNUE::applyUpdate`/`flush` path.
 4. **Evaluation** — dense dot product first (correct, slower), sparsity (`nnz`) afterwards if the speed
