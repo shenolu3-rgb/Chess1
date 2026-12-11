@@ -18,28 +18,40 @@ Status: **spec extracted from Stockfish source, implementation not started, wait
 "is Stockfish's evaluation better than Renegade's *in this engine*" almost as well as a 2026 net
 would, for a fraction of the work. Upgrading later is a separate, larger step.
 
-## 1. File container (SF ≤ 15)
+## 1. File container (SF <= 15)
 
-Little-endian throughout:
+Little-endian throughout. Verified against Stockfish 15.1's loader, which is the authority here —
+it took two attempts to get this exactly right, and Stockfish silently rejects the whole file if any
+one of the three architecture hashes disagrees.
 
 ```
-u32 version          must be 0x7AF32F20
-u32 hash             network architecture hash (see §2); SF refuses a mismatch
-u32 descLen          length of the free-text description
-u8  desc[descLen]    e.g. "Features=HalfKAv2_hm(Friend), Network: ..."
--- feature transformer --
-i16 ftBias[1024]
-i16 ftWeight[22528 * 1024]          row-major: feature index × 1024 lanes
-i32 psqtWeight[8 * 22528]           one int32 per (bucket, feature)
--- then 8 identical layer stacks, bucket 0..7 --
-i32 fc0Bias[16]        i8 fc0Weight[16][1024]
-i32 fc1Bias[32]        i8 fc1Weight[32][32]
-i32 fc2Bias[1]         i8 fc2Weight[1][32]
-EOF (SF requires that nothing follows)
+u32 version           must be 0x7AF32F20
+u32 HashValue         0x1C102EF2 for the 15.1 architecture (see below)
+u32 descLen
+u8  desc[descLen]
+u32 FT_HASH           FeatureTransformer::get_hash_value() = 0x7F2344B8
+  i16 ftBias[1024]
+  i16 ftWeight[22528 * 1024]          row-major: feature index x 1024 lanes
+  i32 psqtWeight[8 * 22528]           one int32 per (bucket, feature)
+then 8 identical layer stacks, bucket 0..7, each introduced by:
+u32 LAYER_HASH        Network::get_hash_value() = 0x63336A4A
+  i32 fc0Bias[16]      i8 fc0Weight[16][1024]
+  i32 fc1Bias[32]      i8 fc1Weight[32][32]
+  i32 fc2Bias[1]       i8 fc2Weight[1][32]
+EOF (Stockfish requires that nothing follows)
 ```
 
-Accounted size for this architecture: `12 + descLen + 2 048 + 46 137 344 + 720 896 + 141 088`
-≈ **47.0 MB**. A file of another size is a different architecture (or the compressed container).
+`HashValue = FT_HASH ^ LAYER_HASH`: `0x7F2344B8 ^ 0x63336A4A = 0x1C102EF2`. Note this is *not* the
+feature set's own hash `0x7F234CB8` — that one differs in a nibble and is easy to pick up by mistake
+(we did). Total for this architecture: `12 + descLen + 4 + 46 860 288 + 8 * (4 + 17 636)`
+≈ **46.9 MB + description**.
+
+Also worth knowing before touching Stockfish's build:
+
+* its Makefile **downloads the default net at build time** if the file is missing and **deletes it if
+  the SHA-256 of the file does not match the file name** (`nn-<12 hex>.nnue`);
+* the net is **embedded at link time** (`incbin`), so a Stockfish binary cannot be repointed at a
+  different net by copying a file next to it — the file has to be in place before building.
 
 ## 2. Feature indexing (HalfKAv2_hm)
 
@@ -85,45 +97,70 @@ psqt = (psqtAccum[sideToMove][bucket] - psqtAccum[other][bucket]) / 2
 
 ## 5. Layer stack (per output bucket) and final value
 
-`bucket = (pieceCount - 1) / 4`, clamped to 0..7. Weights are int8, biases int32, and every
-affine layer multiplies then shifts by `WeightScaleBits = 6`:
+`bucket = (pieceCount - 1) / 4` (0..7). Weights are int8, biases int32,
+`WeightScaleBits = 6`, `OutputScale = 16`. Exact integer semantics, straight from
+`layers/{affine_transform,clipped_relu,sqr_clipped_relu}.h`:
 
 ```
-l0  = fc0(transformed[1024])        -> int32[16]
-a0  = clamp(l0, 0, 255) >> 6        -> int8[16]            (ClippedReLU)
-s0  = clamp(l0 * l0 >> 19, 0, 255) >> 6  -> int8[16]       (SqrClippedReLU)
-x1  = concat(s0, a0)                -> int8[32]
-l1  = fc1(x1) -> clamp -> >> 6       -> int8[32]
-l2  = fc2(l1)                       -> int32 (positional, before scaling)
-Value = (psqt + positional) / OutputScale                    OutputScale = 16
-      (SF's search uses an "adjusted" blend with delta = 24 - nonPawnMaterial/9560; plain `eval`
-       reports the adjusted form, so the oracle below must be compared against the right one)
+l0  = fc0(transformed[1024])                        int32[16]  (bias + int8 dot product)
+a0  = clamp(l0 >> 6, 0, 127)                        int8[16]   ClippedReLU
+s0  = clamp(((int64)l0 * l0 >> 12) / 128, 0, 127)   int8[16]   SqrClippedReLU
+x1  = concat(s0, a0)                                int8[32]
+l1  = fc1(x1) -> clamp(>> 6, 0, 127)                int8[32]
+l2  = fc2(l1)                                       int32      positional
+psqt = (psqtAccum[sideToMove][bucket] - psqtAccum[other][bucket]) / 2
+Value = (psqt + positional) / 16
 ```
 
-**Everything above must be re-read from the source while implementing** — the shifts and clamps in
-`src/nnue/layers/{affine_transform,clipped_relu,sqr_clipped_relu}.h` are the part that silently
-produces "almost right" evaluations, and "almost right" is invisible in a match until it is
-expensive.
+`eval` reports Stockfish's *adjusted* form (`delta = 24 - nonPawnMaterial/9560`, blending psqt and
+positional), so compare against that, not the plain average. These are the constants that "almost
+work" when wrong — an off-by-one shift still produces plausible evaluations and only shows up as a
+slow, unremarkable strength loss, which is why §7 demands bit-exact agreement rather than a match.
 
-## 6. What is missing: a net file
+## 6. What is missing: a real net file — and why that no longer blocks the port
 
-The port needs `nn-ad9b42354671.nnue` (Stockfish 15.1's default net, ~47 MB). It cannot be fetched
-from this sandbox: `tests.stockfishchess.org` and `data.stockfishchess.org` are unreachable, GitHub
-release assets redirect to a host that is unreachable, and Stockfish *embeds* its nets at link time,
-so even the npm-bundled binaries do not carry a loadable file. Instructions are in the project
-message; drop the file in the repository root.
+The real net (`nn-ad9b42354671.nnue`, ~47 MB) still has to come from outside this sandbox
+(`tests.stockfishchess.org` and `data.stockfishchess.org` are unreachable; GitHub release assets
+redirect to a host that is unreachable). But **the port can be verified without it**:
 
-## 7. Verification protocol (before any match)
+`tools/sfnet_gen.py` writes a synthetic file in exactly this container, with the three hashes
+Stockfish computes; `tools/make_sf_oracle.sh` builds a Stockfish 15.1 that embeds it. Stockfish only
+checks the container and the hashes, so the result is a working oracle: whatever it evaluates, the
+port must reproduce bit for bit. Only *playing strength* needs the real weights.
 
-1. `python3 tools/sfnet_inspect.py nn-ad9b42354671.nnue` — validates version, architecture hash,
-   description and the exact byte accounting of §1. Any mismatch is caught here, not in a match.
-2. Build Stockfish 15.1 from source in a scratch directory (`tools/get_sf_source.sh`) **with the
-   same net file** in `src/`, so its `eval` command is available as the oracle.
-3. `tools/evalcompare.py` (to be written): feed a few thousand FENs to both, compare our static
-   evaluation against `Stockfish eval`'s final NNUE value. They must agree to within the reported
-   rounding *exactly*, not approximately; anything else is a porting bug.
+```bash
+sh tools/make_sf_oracle.sh /tmp/sf_oracle
+printf 'position fen 4k3/8/8/8/8/8/8/4K2R w - - 0 1\neval\n' | /tmp/sf_oracle/src/stockfish
+```
+
+Reference values with the synthetic net (seed 1) — the port must match all of them exactly:
+
+| position | Stockfish 15.1 `eval` (NNUE line) | internal |
+|---|---|---|
+| startpos, White to move | -1.98 | -198 |
+| `4k3/8/8/8/8/8/8/4K2R w - - 0 1` | -21.45 | -2145 |
+| `r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9` | -28.94 | -2894 |
+| `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1` | -8.06 | -806 |
+
+Build note: the default Stockfish build uses LTO, whose link step fails in this container;
+`optimize=no` is used by the script and costs nothing for oracle duty.
+
+## 7. Verification protocol
+
+1. `python3 tools/sfnet_inspect.py <net>` — validates version, hashes, description and the exact byte
+   accounting of §1. This catches a wrong-architecture or truncated file immediately.
+2. `sh tools/make_sf_oracle.sh` — builds the oracle (§6), independent of Stockfish's download rules.
+3. Implement the evaluator, then compare against the oracle on thousands of positions
+   (`tools/evalcompare.py`, to be written): the static evaluation must be **identical**, not close.
+   Run this against the synthetic net first (it isolates every indexing, permutation and shift bug),
+   then against the real net once it exists.
 4. Only then: `tools/match.py --a ./engine --b ./engine --opta EvalFile=sf.nnue
-   --optb EvalFile=renegade-net-36.bin --games 2000 --sprt`.
+   --optb EvalFile=renegade-net-36.nnue --games 2000 --sprt`.
+
+The remaining unknown in the implementation is the **weight permutation inside `fc0`**
+(`get_weight_index` interleaves weights four at a time, and the permutation differs between the
+"small input" and "large input" specialisations of `AffineTransform`). That is exactly the kind of
+bug the oracle finds in one run instead of one wasted afternoon.
 
 ## 8. Consequences to decide before merging
 

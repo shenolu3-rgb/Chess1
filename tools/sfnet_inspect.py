@@ -58,11 +58,12 @@ def main():
 
     off = 12 + desc_len
     print("\nparameters (expected layout for the SF 15.1 architecture):")
+    off = section("FT block header", off, 4, "u32 = FeatureTransformer::get_hash_value()")
     off = section("FT bias      i16", off, FT_WIDTH * 2, f"{FT_WIDTH} lanes")
     off = section("FT weights   i16", off, FEATURES * FT_WIDTH * 2, f"{FEATURES} x {FT_WIDTH}")
     off = section("FT psqt      i32", off, BUCKETS * FEATURES * 4, f"{BUCKETS} buckets x {FEATURES}")
     for b in range(BUCKETS):
-        o = off
+        o = section(f"stack {b} header", off, 4, "u32 = Network::get_hash_value()")
         o = section(f"stack {b} fc0 bias", o, FC0 * 4)
         o = section(f"stack {b} fc0 w i8", o, FC0 * FT_WIDTH)
         o = section(f"stack {b} fc1 bias", o, FC1 * 4)
