@@ -45,7 +45,18 @@ make test
 ./engine nnuelazy  renegade-net-36.bin     # 300k random make/unmake/null/eval operations in lazy mode
 ./engine bench 12                          # fixed node count: 2,378,871 (must not change)
 ./engine nnuetest  <net> <vectors.txt>     # compare against reference evaluations
+./engine bench 12 <net>                    # the same node-count bench with another network
+./engine nnuecheck <sf19-net> 3            # the same accumulator check, on a Stockfish 19 network
+./engine sf19eval <sf19-net> <fen...>      # Stockfish's own internal-unit value for a position
+./engine sf19speed <sf19-net>              # cost of one evaluation vs one make/unmake
+./engine randfen 200 8 7 > /tmp/opens.txt  # random positions, for a match that is not 4 games
 ```
+
+Two network families are supported: the shipped Renegade network (the default) and, when the file
+says so in its header, Stockfish 19's own container (`*.nnue`). Loading a Stockfish network never
+changes the default: `setoption name EvalFile value <file>` or `bench 12 <file>` selects it.
+`sf19eval` prints the value in Stockfish's internal units, which is the number
+`tools/sf19_ref.cpp` and the Stockfish oracle both report, so the port can be checked bit for bit.
 
 `perft` is available in interactive mode (start-position self-test) and is correct on all the
 standard suites: startpos d6 = 119,060,324, Kiwipete d5 = 193,690,690, position 3 d6 = 11,030,083,

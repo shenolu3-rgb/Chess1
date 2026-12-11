@@ -3416,6 +3416,38 @@ string moveToStr(const Move& m){
     return s;
 }
 
+string sqName(int sq){ string s; s += char('a' + fileOf(sq)); s += char('1' + rankOf(sq)); return s; }
+
+// Position -> FEN. The engine itself never needed this, but the match harness does: a handful of
+// fixed opening positions makes every game at a fixed node budget identical, so a "200 game" match
+// is really a handful of games counted repeatedly.
+string fenOf(const Board& b){
+    const char* letters = "PNBRQKpnbrqk";
+    string s;
+    for (int r = 7; r >= 0; --r) {
+        int empty = 0;
+        for (int f = 0; f < 8; ++f) {
+            const int pc = b.mailbox[r*8+f];
+            if (pc == EMPTY) { ++empty; continue; }
+            if (empty) { s += char('0' + empty); empty = 0; }
+            s += letters[pc];
+        }
+        if (empty) s += char('0' + empty);
+        if (r) s += '/';
+    }
+    s += (b.side == WHITE) ? " w " : " b ";
+    string cast;
+    if (b.castleRights & WK_SIDE) cast += 'K';
+    if (b.castleRights & WQ_SIDE) cast += 'Q';
+    if (b.castleRights & BK_SIDE) cast += 'k';
+    if (b.castleRights & BQ_SIDE) cast += 'q';
+    s += cast.empty() ? "-" : cast;
+    s += ' ';
+    s += (b.epSquare >= 0) ? sqName(b.epSquare) : string("-");
+    s += ' ' + to_string(b.halfmoveClock) + ' ' + to_string(b.fullmoveNumber);
+    return s;
+}
+
 void printBoard(const Board& b){
     const char* letters = "PNBRQKpnbrqk";
     cout << "\n";
@@ -4056,6 +4088,31 @@ int nnueCheckMain(int argc, char* argv[]) {
     return 0;
 }
 
+// "randfen" mode:  ./engine randfen [count] [plies] [seed]
+// Prints positions reached by playing random legal moves, one FEN per line. Feeding these to
+// tools/match.py gives every game its own position, which is what makes a fixed node budget a
+// meaningful A/B: otherwise the engines are deterministic and replay the same games.
+int randFenMain(int argc, char* argv[]) {
+    const int count = argc > 2 ? atoi(argv[2]) : 100;
+    const int plies = argc > 3 ? atoi(argv[3]) : 8;
+    const unsigned seed = argc > 4 ? (unsigned)strtoul(argv[4], nullptr, 10) : 1u;
+    std::mt19937 rng(seed);
+    for (int i = 0; i < count; ++i) {
+        Board b{};
+        if (!parseFen(b, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")) return 1;
+        for (int k = 0; k < plies; ++k) {
+            vector<Move> legal;
+            generateLegalMoves(b, legal);
+            if (legal.empty()) break;
+            const Move m = legal[rng() % legal.size()];
+            Undo u;
+            makeMove(b, m, u);
+        }
+        cout << fenOf(b) << "\n";
+    }
+    return 0;
+}
+
 // "sf19eval" mode:  ./engine sf19eval <netfile> [fen ...]        (FENs also read from stdin)
 // Prints the network's own internal unit value for each position -- the same number Stockfish's
 // `eval` command reports as "(side to move, internal units)" -- next to the centipawn value the
@@ -4178,6 +4235,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "nnuetest") return nnueTestMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "nnuecheck") return nnueCheckMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "nnuelazy") return nnueLazyMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
 

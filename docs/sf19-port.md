@@ -183,3 +183,67 @@ Build note: LTO fails to link in this container, so `optimize=no`; irrelevant fo
    is needed.
 5. **Verification** — compare against the oracle on thousands of positions; bit-exact, not close.
 6. **The match** — SF net vs Renegade net inside this engine, `tools/match.py`, SPRT.
+
+## 5. The engine port
+
+The engine now loads both network families. Nothing in the engine decides by filename: the loader
+reads the first word of the file, and `0x6A448AFA` means "Stockfish container" (the architecture
+hash is checked next, so an incompatible future network is rejected with a message instead of
+producing nonsense). The Renegade path, the 768-input path and the default network are untouched —
+`bench 12` is still exactly 2,378,871 nodes.
+
+    ./engine bench 12 <file.nnue>                       # bench with another network
+    setoption name EvalFile value <file.nnue>           # or select it at run time
+    ./engine sf19eval <file.nnue> "<fen>" ...           # Stockfish's internal-unit value
+    ./engine nnuecheck <file.nnue> 3                    # incremental == from scratch, in the tree
+    ./engine sf19speed <file.nnue>                      # eval cost vs make/unmake cost
+
+### Accumulators
+
+The feature transformer is 1024 wide, so one row is 1 KB of int8 and a full rebuild is ~100 rows.
+Two of the three feature sets cannot be maintained by "subtract the old row, add the new one": a
+threat depends on attack geometry, and a pawn pair depends on the whole pawn set. The port therefore
+does a *local* recompute per move instead of caching attack tables:
+
+1. collect the squares whose occupant changed (from, to, captured square, and both rook squares when
+   castling);
+2. add every piece that attacks one of those squares. Attack sets include the blocker, so a slider
+   whose ray was opened or blocked by the move is always found -- a piece that attacks a changed
+   square before the move attacks it after as well, or vice versa;
+3. enumerate the threats involving only those squares, on the mailbox before the move and on the
+   board after it;
+4. add or remove only the symmetric difference of the two index sets.
+
+Everything outside that region is provably unchanged, so this is a few dozen index computations
+instead of a full enumeration. Pawn pairs are cheap enough to enumerate completely and diff (at most
+a few dozen pairs). Position-square features are pure functions of the piece, the square and the
+*own* king, so they are added and removed directly -- except when the king moves or a capture changes
+the material block, in which case that perspective is rebuilt from scratch.
+
+### Verification
+
+| check | result |
+|---|---|
+| `sf19eval` vs the Stockfish oracle, 166 positions reached by playing the opening lines out | **166/166 exact** |
+| the six recorded acceptance values (+206/+2529/+1252/+14/+1570/−2542) | **exact** |
+| `nnuecheck <net> 2`, 7 positions, every make/unmake/null move | **PASS, 0 mismatches** |
+| `nnuecheck <net> 3`, 890k accumulator comparisons, perft(3) unchanged | **PASS, 0 mismatches** |
+| `bench 12` on the shipped Renegade net | **2,378,871 (unchanged)** |
+
+One detail worth recording, because it is invisible until it bites: the transformed feature vector
+is ordered **side to move first**, while the feature indices are computed per *colour*. Everything
+matched for white-to-move and was wrong for black-to-move until the two halves of the accumulator
+were swapped in the output layer.
+
+### Speed
+
+Measured with `bench 12` on the same machine: 414k nps with the Renegade net, 52k nps with the
+Stockfish 19 net — 7.9x slower. Roughly 85% of a node is the accumulator maintenance described
+above: Stockfish keeps cached per-piece attack bitboards and a dirty-threat diff and pays a few row
+additions per move, while this port pays a local re-enumeration per move (twice: before and after).
+The evaluation itself is ~1.5 µs (32x1024 int8 dot products, already using VPMADDUBSW via an AVX2
+target attribute).
+
+That is fast enough for an A/B match and not fast enough for a release. Closing the gap means
+porting Stockfish's `ThreatByMinor`-style attack caches and its `DirtyThreat` diff; the structure
+here (index computation, tables, layer stack, ct conversion) would not change.
