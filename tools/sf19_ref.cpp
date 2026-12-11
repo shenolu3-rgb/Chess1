@@ -149,6 +149,20 @@ static inline int psqBlock(const Board& b, int persp) {
     return rooksQueens ? 1 : 0;
 }
 
+// PP_3Wide: a pawn pairs with any pawn on its own or an adjacent file, each unordered pair
+// counted once (Stockfish walks the pawn set in ascending order and only pairs with pawns not yet
+// visited). Pawn ids are 48*colour + (square - A2) on the oriented board, and the pair index is a
+// triangular number, offset past the threat block because both live in one input space.
+static constexpr int PAIR_INDEX_BASE = 59808;
+
+static inline int pawnPairIndex(int persp, int ksq, int sqA, int colA, int sqB, int colB) {
+    const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * persp);
+    const int a = 48 * (colA ^ persp) + ((sqA ^ orient) - 8);
+    const int b = 48 * (colB ^ persp) + ((sqB ^ orient) - 8);
+    const int hi = a > b ? a : b, lo = a > b ? b : a;
+    return PAIR_INDEX_BASE + (hi * (hi - 1)) / 2 + lo;
+}
+
 // ---------------------------------------------------------------- evaluation
 
 static int evaluate(const Board& b) {
@@ -165,8 +179,22 @@ static int evaluate(const Board& b) {
             const int idx = psqIndex(persp, sq, pc, ksq, block);
             const int8_t* row = &net.psqW[(size_t)idx * L1];
             for (int j = 0; j < L1; ++j) acc[p][j] = (int16_t)(acc[p][j] + row[j]);
-            // threat and pawn-pair features are not implemented yet (see the header comment)
         }
+        // pawn pairs, in ascending square order so each pair is counted once
+        for (int i = 0; i < 64; ++i) {
+            const int pa = b.mailbox[i];
+            if (pa == EMPTY || typeOf(pa) != PT_PAWN) continue;
+            for (int k = i + 1; k < 64; ++k) {
+                const int pb = b.mailbox[k];
+                if (pb == EMPTY || typeOf(pb) != PT_PAWN) continue;
+                const int df = fileOf(k) - fileOf(i);
+                if (df < -1 || df > 1) continue;          // not a pawn pair
+                const int idx = pawnPairIndex(persp, ksq, i, colorOf(pa), k, colorOf(pb));
+                const int8_t* row = &net.pairW[(size_t)(idx - PAIR_INDEX_BASE) * L1];
+                for (int j = 0; j < L1; ++j) acc[p][j] = (int16_t)(acc[p][j] + row[j]);
+            }
+        }
+        // threat features are still missing (see the header comment)
     }
 
     // transform: pair product of the two halves, clamped to [0, 255], divided by 512

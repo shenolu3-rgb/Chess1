@@ -107,10 +107,20 @@ The container being uncompressed makes the work verifiable one feature set at a 
 `tools/sf19_ablate.py` zeroes a weight block and renames the result by its sha256, the oracle is
 rebuilt with that net, and whatever still differs belongs to the code being written.
 
-Status: with threat and pawn-pair blocks zeroed, `tools/sf19_ref.cpp` matches the oracle **exactly on
-all seven test positions** (+104, +2627, +933, +194, +1570, -2387, +212). That covers the container,
-the K32H3 features, the accumulator, the transform, the stack selection, both activations, the skip
-term and the final scaling. Outstanding: the two remaining feature sets.
+Status, one rung at a time:
+
+| net used | what it proves | result |
+|---|---|---|
+| threat + pawn-pair blocks zeroed | container, K32H3, accumulator, transform, stack selection, activations, skip term, final scaling | **exact, 7/7** |
+| threat block zeroed | the above **plus pawn pairs** (PP_3Wide) | **exact, 9/9** |
+| untouched | everything, including threats | not yet — FullThreats is the last set |
+
+Pawn pairs are enumerated in ascending square order and paired only with not-yet-visited pawns, which
+is what makes each unordered pair count once; ids are `48*colour + (square - A2)` on the oriented
+board and the index is the triangular number, offset by 59,808 because threats and pairs share one
+input space.
+
+Outstanding: `FullThreats` (59,808 features, up to 256 active per position).
 
 ## 3. Oracle (works today)
 
