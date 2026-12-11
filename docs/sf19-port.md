@@ -78,6 +78,40 @@ Value = (psqt + positional) / 16
 Three feature sets each need their own accumulator per perspective, which is the real cost of this
 port relative to 15.1: threat pairs (59,808) and pawn pairs (4,560) on top of the position-square set.
 
+## 2b. Exact semantics, as verified (not as read)
+
+Everything below was confirmed by making the reference agree with the oracle bit for bit, and several
+of these were wrong in the first reading of the source:
+
+* **Every block is preceded by a u32 hash** which Stockfish validates: one before the feature
+  transformer, one before *each* of the 92 layer stacks (`Detail::read_parameters` in `network.cpp`).
+  Missing the per-stack one shifts every following stack by four bytes.
+* Layer biases are **i32** (`sizeof(BiasType) == 4` at the call site), not the i16 that
+  `nnue_common.h` uses for the feature transformer.
+* Per stack: fc0 32,896 bytes (i32 bias[32] + i8 weights[32*1024]), fc1 2,176, fc2 132, plus the
+  4-byte hash = **35,208**.
+* Feature-transformer output ("transform"): pair product of the two halves of the accumulator,
+  clamped to **[0, 255]** (`FtMaxVal`), then **>> 9** — not the 15.1 `clamp(.,0,127)` and `>> 7`.
+* Activations: `SqrClippedReLU<32, 7>` is `min(127, (x*x) >> (2*7 + 7))`; `ClippedReLU<32, 7>` is
+  `clamp(x >> 7, 0, 127)`; layer 1 uses 6, so `>> 19` and `>> 6`.
+* The value: `fwdOut = fc2_out[0] + fc0_out[30] - fc0_out[31]`, then
+  `value = fwdOut * 600 / (128 << 6 << 1)`. **There is no psqt term at all** in this architecture.
+* Layer stack: `band = (pieces-1)/4`, `queens = 2*ownQueen + theirQueen`,
+  `layout = 0/1/2` by pawn distribution across the board halves, `many = max(officers) >= 2`;
+  combined into `((band*4 + queens)*3 + layout)*2 + many` in 0..191, then resolved through the
+  fallback table to a stored stack.
+
+### Verification ladder
+
+The container being uncompressed makes the work verifiable one feature set at a time:
+`tools/sf19_ablate.py` zeroes a weight block and renames the result by its sha256, the oracle is
+rebuilt with that net, and whatever still differs belongs to the code being written.
+
+Status: with threat and pawn-pair blocks zeroed, `tools/sf19_ref.cpp` matches the oracle **exactly on
+all seven test positions** (+104, +2627, +933, +194, +1570, -2387, +212). That covers the container,
+the K32H3 features, the accumulator, the transform, the stack selection, both activations, the skip
+term and the final scaling. Outstanding: the two remaining feature sets.
+
 ## 3. Oracle (works today)
 
 ```bash
