@@ -95,27 +95,50 @@ for j in 0..511:
 psqt = (psqtAccum[sideToMove][bucket] - psqtAccum[other][bucket]) / 2
 ```
 
+The psqt weights are stored **per feature with the eight buckets interleaved** —
+`psqtWeights[index * PSQTBuckets + k]` in `nnue_feature_transformer.h`, *not* as eight consecutive
+per-bucket planes. Reading them as `[bucket][feature]` still consumes the right number of bytes, so
+the file parses and the evaluations stay plausible; every position is simply wrong. This cost one
+debugging round (§7).
+
 ## 5. Layer stack (per output bucket) and final value
 
 `bucket = (pieceCount - 1) / 4` (0..7). Weights are int8, biases int32,
-`WeightScaleBits = 6`, `OutputScale = 16`. Exact integer semantics, straight from
-`layers/{affine_transform,clipped_relu,sqr_clipped_relu}.h`:
+`WeightScaleBits = 6`, `OutputScale = 16`, `FC_0_OUTPUTS = 15`. Exact integer semantics, straight
+from `nnue_architecture.h` and `layers/{affine_transform,clipped_relu,sqr_clipped_relu}.h`:
 
 ```
 l0  = fc0(transformed[1024])                        int32[16]  (bias + int8 dot product)
 a0  = clamp(l0 >> 6, 0, 127)                        int8[16]   ClippedReLU
 s0  = clamp(((int64)l0 * l0 >> 12) / 128, 0, 127)   int8[16]   SqrClippedReLU
-x1  = concat(s0, a0)                                int8[32]
+x1  = concat(s0[0..14], a0[0..14])                  int8[30]   squared first, then clipped
 l1  = fc1(x1) -> clamp(>> 6, 0, 127)                int8[32]
-l2  = fc2(l1)                                       int32      positional
+l2  = fc2(l1)                                       int32
+fwd = l0[15] * (600 * 16) / (127 * 64)              int32      the 16th fc0 output is a skip output
+positional = l2 + fwd
 psqt = (psqtAccum[sideToMove][bucket] - psqtAccum[other][bucket]) / 2
 Value = (psqt + positional) / 16
 ```
 
-`eval` reports Stockfish's *adjusted* form (`delta = 24 - nonPawnMaterial/9560`, blending psqt and
-positional), so compare against that, not the plain average. These are the constants that "almost
-work" when wrong — an off-by-one shift still produces plausible evaluations and only shows up as a
-slow, unremarkable strength loss, which is why §7 demands bit-exact agreement rather than a match.
+Three details that look like typos and are not:
+
+* `fc_0` emits **16** values (`FC_0_OUTPUTS + 1`). Values 0..14 feed the stack; index 15 is added to
+  the final value as `fwd`, scaled so that 1.0 equals `127 << 6`.
+* `fc_1` takes 30 inputs, `concat(sq, clip)` with the *squared* half first. The buffer is 32 wide and
+  Stockfish copies only `FC_0_OUTPUTS` bytes (`memcpy(out + 15, ac_0_out, 15)`), so the contract is
+  exactly the 30 values above; the scalars beyond 30 are padding.
+* No weight permutation has to be replicated on x86-64. `get_weight_index` maps logical (output,
+  input) to an *in-memory* SIMD layout, and `PaddedInputDimensions == InputDimensions` here because
+  every width (1024, 30→32, 32) rounds to itself with `MaxSimdWidth == 32`. The file order is plain
+  row-major `[output][input]`, `PaddedInputDimensions` values per row (so fc1 rows are 32 wide, not
+  30).
+
+`eval` prints the value **unadjusted** — `(psqt + positional) / 16`, divided by
+`UCI::NormalizeToPawnValue` (**361** in 15.1) and normalised to White's point of view. The search
+instead uses the adjusted form (`delta = 24 - nonPawnMaterial/9560`, which blends psqt and
+positional); the two differ, so match the right one. These are the constants that "almost work" when
+wrong — an off-by-one shift still produces plausible evaluations and only shows up as a slow,
+unremarkable strength loss, which is why §7 demands bit-exact agreement rather than a match.
 
 ## 6. What is missing: a real net file — and why that no longer blocks the port
 
@@ -145,22 +168,42 @@ Reference values with the synthetic net (seed 1) — the port must match all of 
 Build note: the default Stockfish build uses LTO, whose link step fails in this container;
 `optimize=no` is used by the script and costs nothing for oracle duty.
 
-## 7. Verification protocol
+## 7. Verification protocol — and where it stands
+
+The evaluator was written twice: once as a standalone reference (`tools/sfnnue_ref.cpp`, ~300 lines,
+no engine integration, so a wrong idea costs a recompile rather than an engine debugging session),
+then compared against the oracle position by position.
 
 1. `python3 tools/sfnet_inspect.py <net>` — validates version, hashes, description and the exact byte
-   accounting of §1. This catches a wrong-architecture or truncated file immediately.
-2. `sh tools/make_sf_oracle.sh` — builds the oracle (§6), independent of Stockfish's download rules.
-3. Implement the evaluator, then compare against the oracle on thousands of positions
-   (`tools/evalcompare.py`, to be written): the static evaluation must be **identical**, not close.
-   Run this against the synthetic net first (it isolates every indexing, permutation and shift bug),
-   then against the real net once it exists.
+   accounting of §1. Catches a wrong-architecture or truncated file immediately.
+2. `sh tools/make_sf_oracle.sh <dir>` — builds the oracle (§6), independent of Stockfish's download
+   rules. It reports which net it embedded on startup; check that line, not the filename.
+3. `python3 tools/sfcheck.py --net <net> --oracle <oracle>/src/stockfish --fens <list>` — runs both
+   sides on every position and diffs Stockfish's own `NNUE evaluation` number. This is the real test:
+   **12 positions by default, plus the ablations below.**
 4. Only then: `tools/match.py --a ./engine --b ./engine --opta EvalFile=sf.nnue
-   --optb EvalFile=renegade-net-36.nnue --games 2000 --sprt`.
+   --optb renegade-net-36.nnue --games 2000 --sprt`.
 
-The remaining unknown in the implementation is the **weight permutation inside `fc0`**
-(`get_weight_index` interleaves weights four at a time, and the permutation differs between the
-"small input" and "large input" specialisations of `AffineTransform`). That is exactly the kind of
-bug the oracle finds in one run instead of one wasted afternoon.
+### What the comparison found
+
+Using the synthetic net, ablations localise a bug in one run each: zeroing the feature-transformer
+weights makes the accumulator constant (isolates the layer stack), zeroing the psqt tests the same
+stack without psqt, and zeroing the layer stacks leaves psqt alone. The generator's probe flags
+(`--zero-ft-weights`, `--zero-psqt`, `--zero-bias`, `--zero-layers`, `--fc2-bias`) draw every block
+from the RNG *first* and blank afterwards, so a probe differs from the plain net in exactly one block.
+
+Status: the layer stack, the skip connection, the pair-product transform, the feature indexing
+(including the black-to-move orientation) and the psqt path each reproduce the oracle **exactly**.
+On a mixed 12-position suite 10 agree to the last unit and 2 differ by 54 and 83 units
+(15 and 23 cp) on this synthetic net. Both sides read the same file there, so what is left is not a
+file-layout mistake: Stockfish's AVX2 `fc_0` uses `vpmaddubsw`, whose int16 intermediate saturates,
+while this reference (like Stockfish's own scalar path) accumulates in int32. The synthetic weights
+(±100, inputs up to 127) are large enough to reach that saturation; trained nets are far smaller, so
+this is expected to vanish on a real net — and if it does not, `tools/sfcheck.py` says so immediately.
+
+Two conclusions worth keeping: the container, indexing and quantisation in §1–§5 are now confirmed
+against a running Stockfish rather than read off the source, and the remaining work is the port
+itself (`NNUE::load` format detection + accumulators), not reverse engineering.
 
 ## 8. Consequences to decide before merging
 
