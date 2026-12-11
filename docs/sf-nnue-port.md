@@ -140,16 +140,36 @@ positional); the two differ, so match the right one. These are the constants tha
 wrong — an off-by-one shift still produces plausible evaluations and only shows up as a slow,
 unremarkable strength loss, which is why §7 demands bit-exact agreement rather than a match.
 
-## 6. What is missing: a real net file — and why that no longer blocks the port
+## 6. Where the net file has to come from — and why the port does not wait for it
 
-The real net (`nn-ad9b42354671.nnue`, ~47 MB) still has to come from outside this sandbox
-(`tests.stockfishchess.org` and `data.stockfishchess.org` are unreachable; GitHub release assets
-redirect to a host that is unreachable). But **the port can be verified without it**:
+### The net that is in this repository is not loadable here
+
+`main` carries `nn-6abd563d6cfa.nnue`, and `.gitattributes` has `*.nnue filter=lfs`. Both facts
+matter:
+
+* **It is a Git LFS pointer.** The file is 134 bytes of text naming a 138,360,528-byte blob on
+  GitHub's LFS storage. `git cat-file -s` reports 134; `tools/sfnet_inspect.py` now recognises the
+  pointer shape and prints the real oid and size (exit 3). The blob itself is on
+  `github-cloud.githubusercontent.com`; the LFS batch API is reachable through github.com and returns
+  that href, but the download is refused (connection blocked, `http 000`), as are
+  `tests.stockfishchess.org`, `data.stockfishchess.org` and huggingface.co. GitHub also refuses files
+  over 100 MB, so this net *must* be LFS in a GitHub repository — it can only arrive here by being
+  handed over directly (a chat attachment lands in the workspace) or by pointing the engine at a real
+  downloaded copy.
+* **It is not a 15.1 net.** `nn-6abd563d6cfa.nnue` is Stockfish 19's default network (SFNNv16: half-AV
+  plus pawn-pair features, threat features removed, zstd-compressed container). Its raw size is about
+  3x the 15.1 block. Nothing in §1–§5 applies to it, and the loader built from this spec will reject
+  it by version/hash — as it should. Porting SFNNv16 is a separate, larger job: a zstd decompressor in
+  the build, a different feature set, different hashes, and a fresh oracle.
+
+So: **15.1 for the loader that is already verified; SFNNv16 only if explicitly asked for.**
+
+### Building an oracle without any real net
 
 `tools/sfnet_gen.py` writes a synthetic file in exactly this container, with the three hashes
 Stockfish computes; `tools/make_sf_oracle.sh` builds a Stockfish 15.1 that embeds it. Stockfish only
 checks the container and the hashes, so the result is a working oracle: whatever it evaluates, the
-port must reproduce bit for bit. Only *playing strength* needs the real weights.
+port must reproduce bit for bit. Only *playing strength* needs real weights.
 
 ```bash
 sh tools/make_sf_oracle.sh /tmp/sf_oracle
@@ -158,12 +178,15 @@ printf 'position fen 4k3/8/8/8/8/8/8/4K2R w - - 0 1\neval\n' | /tmp/sf_oracle/sr
 
 Reference values with the synthetic net (seed 1) — the port must match all of them exactly:
 
-| position | Stockfish 15.1 `eval` (NNUE line) | internal |
+| position | Stockfish 15.1 `eval` (NNUE line) | internal (`x 361`) |
 |---|---|---|
-| startpos, White to move | -1.98 | -198 |
-| `4k3/8/8/8/8/8/8/4K2R w - - 0 1` | -21.45 | -2145 |
-| `r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9` | -28.94 | -2894 |
-| `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1` | -8.06 | -806 |
+| startpos, White to move | -1.98 | -715 |
+| `4k3/8/8/8/8/8/8/4K2R w - - 0 1` | -21.45 | -7743 |
+| `r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9` | -28.94 | -10447 |
+| `8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1` | -8.06 | -2910 |
+
+(The earlier `x 100` column in this table was wrong: `eval` divides by `NormalizeToPawnValue = 361`,
+not by 100. `tools/sfcheck.py` does the conversion.)
 
 Build note: the default Stockfish build uses LTO, whose link step fails in this container;
 `optimize=no` is used by the script and costs nothing for oracle duty.

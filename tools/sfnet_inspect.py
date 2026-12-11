@@ -9,7 +9,12 @@ parameters uncompressed. Stockfish 16+ switched to block-compressed (zstd) param
 architecture with threat features; those files are recognised here and rejected with an explanation
 rather than quietly misinterpreted.
 
-Exit code: 0 = supported and consistent, 1 = problem, 2 = unsupported-but-recognised.
+It also recognises a **Git LFS pointer** -- which is what a .nnue file tracked by a repository with
+`*.nnue filter=lfs` actually is: 130-odd bytes of text, not a network, and the real blob lives on
+GitHub's LFS storage (unreachable from a sandbox that may only see github.com/api.github.com).
+
+Exit code: 0 = supported and consistent, 1 = problem, 2 = unsupported-but-recognised,
+3 = Git LFS pointer (the file here is not the net).
 """
 import argparse, struct, sys
 
@@ -36,6 +41,18 @@ def main():
     data = open(args.net, "rb").read()
     print(f"file    : {args.net}")
     print(f"size    : {len(data):,} bytes")
+
+    if data.startswith(b"version https://git-lfs"):
+        # The repository stores a pointer; the parameters are elsewhere.
+        fields = dict(l.split(" ", 1) for l in data.decode("utf-8", "replace").splitlines()[1:] if " " in l)
+        print("\nThis is a Git LFS pointer, not a network:\n")
+        print(f"  real blob oid  : {fields.get('oid', '?')}")
+        print(f"  real blob size : {int(fields.get('size', 0)):,} bytes")
+        print("\n  The bytes live on GitHub's LFS storage (github-cloud.githubusercontent.com), which is")
+        print("  usually not reachable from a sandbox. Fetch it on a machine with network access")
+        print("  (`git lfs pull`) and hand the file over directly, or point the engine at the real path.")
+        print("  Note GitHub refuses files over 100 MB, which is why a net this size has to be LFS.")
+        return 3
 
     if len(data) < 12:
         sys.exit("too short to be a network")
