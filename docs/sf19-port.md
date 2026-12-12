@@ -241,15 +241,15 @@ were swapped in the output layer.
 
 | | Renegade (unchanged) | Stockfish 19, first working port | Stockfish 19, now |
 |---|---|---|---|
-| `bench 12` time | 4.8 s | 48.0 s | **12.1 s** |
-| nodes/second | 496–499k | 44.8k | **178k** (three runs: 178, 178, 183) |
+| `bench 12` time | 4.8–5.1 s | 48.0 s | **11.1 s** |
+| nodes/second | 465–508k | 44.8k | **194k** (median of six; range 181–214k) |
 | accumulator updates per run | — | 6,697,465 | **1,979,162** |
 | rebuilds (full refresh) per run | — | 558,192 | **321,151** |
-| one evaluation | ~0.3 µs | 1.68 µs | **1.18 µs** |
-| one make+unmake (eager) | — | 4.89 µs | **2.95 µs** |
+| one evaluation | ~0.3 µs | 1.68 µs | **0.63 µs** |
+| one make+unmake (eager) | — | 4.89 µs | **3.0 µs** |
 | one full refresh | — | 10.1 µs | **4.9 µs** |
 
-So the port went from **7.9x slower than the shipped net to 2.8x** (498k / 178k nps), with `bench 12` still exactly
+So the port went from **7.9x slower than the shipped net to 2.5x** (490k / 194k nps), with `bench 12` still exactly
 2,378,871 nodes on the Renegade net and every exactness check unchanged. `./engine sf19speed <net>`
 is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
 batch of rows, the two enumerations, one index mapping and a full refresh.
@@ -281,6 +281,15 @@ more of them in flight:
    popcounts instead of walking the mailbox. Evaluation went 1.83 -> 1.18 µs.
 6. **Refreshes got cheaper and rarer**: 10.1 -> 5.0 µs (batched rows) and 558k -> 321k per run
    (because a move whose child is never evaluated does not need its rebuild either).
+7. **AVX-512 VNNI** (the second round). Profiling the evaluation showed 60% of it was the first
+   layer, and this CPU has VNNI, where a byte multiply and a pairwise add are one instruction:
+   `VPDPBUSD` turns the first layer into 16 instructions per row instead of 32+32+32 AVX2 ops, and
+   the second and output layers into one instruction each. Evaluation 1.23 -> 0.63 µs.
+8. **Two sorts per update removed.** The threat enumeration walks attackers in ascending code order
+   and, within one, its squares and their targets in ascending order -- so packing the diff key in
+   that same order leaves both lists sorted by construction. Pawn pairs are enumerated once per
+   position instead of once per perspective, and only the pairs that changed become indices. That
+   took the enumeration from 36% of a node to 29%.
 
 Two bugs were caught by the tests rather than by review, and both are worth knowing about: with the
 update deferred, `makeApplyMove` can no longer read `b.side` (the board has flipped by then), so the
@@ -335,12 +344,14 @@ harness bias: **42 openings won twice, 33 split, 21 lost twice** — a 2:1 edge 
 **+81 Elo, bootstrap 95% CI +28..+139**. The same engine scored 61.5% as white and 61.5% as black.
 
 **At equal search effort the Stockfish network is clearly stronger. At equal time it still loses**,
-though much less than it did: 32.5% when the port needed 7.9x the time per node, 45.8% — with a
-confidence interval that only just excludes an even score — at 2.8x.
+though much less than it did: 32.5% when the port needed 7.9x the time per node, 45.8% at 2.8x and
+44.6% at 2.5x. The last two runs are the same openings and the same protocol, and the difference
+between them (1.2 percentage points) is well inside the noise -- a 14% speedup is not visible in a
+120-game match whose confidence interval is +-30 Elo.
 
-That last run needs a caveat, because 98 of its 120 games were ply-cap draws: at 30 ms/move the
-engines rarely convert, so the whole result rests on the 22 games that were decided, of which A won
-6. The harness bias for A (+40..+60 Elo in the controls above) points the same way, so the honest
+That last run needs a caveat, because 87 of its 120 games were ply-cap draws: at 30 ms/move the
+engines rarely convert, so the whole result rests on the 33 games that were decided, of which A won
+10. The harness bias for A (+40..+60 Elo in the controls above) points the same way, so the honest
 reading is "still a little behind on the clock", not "even". The earlier unpaired 50 ms run and the
 equal-node result are consistent with that.
 
@@ -348,6 +359,8 @@ So the default stays Renegade. Two things would change it, in this order: the re
 accumulator speed listed above, and a match at longer time controls (the deficit is per *node*, so it
 does not shrink with more time — but the net's +81 at equal nodes does start to matter once the node
 ratio is closer to 2x).
+
+| SF19 vs Renegade, after the VNNI round | 120 | 30 ms/move, 100-ply cap, paired (60 openings, both colours) | **W10 D87 L23 = 44.6%** | **−37.8 [−70.5, −5.7]** |
 
 A third attempt, killed after 62 games, is worth recording as a trap rather than a result: at
 50 ms/move with adjudication at 600 cp for 6 plies, A scored 78%. That number is an artefact. The
