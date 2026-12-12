@@ -104,6 +104,44 @@ grew *smaller* (2,424,875 -> 2,091,486 nodes with the Stockfish net), which is t
 reduction change. The 400-game interval just touches zero, so the honest reading is "mildly positive,
 mostly a speed win".
 
+## Tried after that round, and rejected on measurement
+
+### Correction history: the full Stockfish structure (-4.3 Elo, reverted)
+
+The top item on the list below was implemented to the letter: one table of `CorrBundle`s addressed by
+three different hashes (pawn structure with a has-queen bit, minor pieces, each side's non-pawn
+material), applied with Stockfish's weights (14120 / 9650 / 12401) and its `cv / 131072` slope, plus
+two levels of continuation correction keyed by the moves 2 and 4 plies back, and its `StatsEntry`
+gravity update with the bonus `clamp(diff * depth * (12 or 19) / 128, ±256)`.
+
+It was correct -- `nnuecheck`, `nnuelazy` and `bench` all fine, and the unit conversion is written out
+in the source because getting it backwards (dividing by 39961 instead of 430000) makes the correction
+eleven times too strong, which is the one bug in this port that would have looked like a strength
+result rather than a crash.
+
+Result: **400 games, W22 D351 L27 = 49.4%, -4.3 Elo [-16.3, +7.6]** -- no gain, so it is not in the
+engine. The likely reason is the one this document keeps coming back to: those weights and that bonus
+shape are tuned against Stockfish's own pruning margins, and this engine's margins (RFP `120 * depth`,
+futility `120 * depth`, the SEE thresholds) were tuned around a *single* pawn-keyed table clamped to
+±48 cp. The new scheme can move the static eval by up to ~180 cp, so the pruning ends up firing on
+correction noise. Porting the structure without re-tuning the margins that consume it is not a free
+win, and re-tuning needs matches this box cannot resolve (see the note at the end).
+
+### Deduplicating the SEE call (-0 %, reverted)
+
+`orderMoves` calls `seeGE(move, 0)` on every capture to separate good captures from bad ones, and the
+move loop and the qsearch then called it again with the same threshold. That looks like two or three
+expensive calls per capture. Caching the result next to the move in `MoveList` (output-identical: the
+same tree, `bench 12` unchanged at 2,091,486 nodes) measured **no faster** -- 9.02/9.22 s minimum of
+four interleaved runs against 9.72/9.88 s median, i.e. inside the noise, if anything slightly worse.
+The reason is that the threshold-0 SEE exits after one or two iterations on almost every capture, so
+the call being removed was cheap and the bookkeeping being added was not.
+
+(That experiment did find a real bug in the first version of itself: the TT-move branch of the
+ordering loop skipped the SEE computation, so a losing capture that happened to be the TT move was
+read as "not losing" by the move loop. It showed up as a 9% node-count change in `bench` -- exactly
+what a node-count invariant is for.)
+
 ## Open: the gap that is left
 
 In rough order of what it is worth, and each one is a search-structure change rather than a constant:
