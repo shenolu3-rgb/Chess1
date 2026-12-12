@@ -188,6 +188,11 @@ struct NullUndo {
     uint64_t hash;
 };
 
+// Accumulator copies, defined next to makeMove (they need the network's width and family).
+inline size_t nnAccBytes();
+inline void nnSaveAcc(const Board& b, int16_t (*dst)[NN_H]);
+inline void nnLoadAcc(Board& b, const int16_t (*src)[NN_H]);
+
 // ============================================================================
 // Precomputed attack tables & LMR Table
 // ============================================================================
@@ -424,6 +429,10 @@ namespace NNUE {
     static bool enabled = false;    // loaded && useNNUE : the only flag the hot paths look at
 
     inline void updateEnabled() { enabled = loaded && useNNUE; }
+    // Lanes per perspective that the loaded network actually uses. An accumulator copy only has to
+    // cover that many instead of the NN_H lanes reserved for the widest (Renegade) network: 4 KB per
+    // move instead of 6.4 KB with a Stockfish network.
+    static int accWidth = HIDDEN;
 
     // ========================================================================
     // Stockfish 19 networks ("nn-6abd563d6cfa.nnue" and its siblings)
@@ -706,6 +715,7 @@ namespace NNUE {
                 delete s19; s19 = n;
                 delete renegade; renegade = nullptr;   // the two families are exclusive
                 isSf19 = true; isRenegade = false; loaded = true; loadedPath = path;
+                accWidth = S19_L;
                 updateEnabled();
                 return true;
             }
@@ -724,7 +734,7 @@ namespace NNUE {
                 if (n->outW[i] < -128 || n->outW[i] > 128) { simdSafe = false; break; }
             delete renegade; renegade = n; rSimdSafe = simdSafe;
             delete s19; s19 = nullptr;
-            isSf19 = false; isRenegade = true; loaded = true; loadedPath = path; updateEnabled();
+            isSf19 = false; isRenegade = true; loaded = true; loadedPath = path; accWidth = RH; updateEnabled();
             return true;
         }
         uint32_t h[8];
@@ -760,7 +770,7 @@ namespace NNUE {
         memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
         net = n; buckets = nb; delete s19; s19 = nullptr; isSf19 = false;
-        isRenegade = false; loaded = true; loadedPath = path;
+        isRenegade = false; loaded = true; loadedPath = path; accWidth = HIDDEN;
         updateEnabled();
         return true;
     }
@@ -1736,7 +1746,7 @@ namespace NNUE {
     inline void flush(const Board& b) {
         Board::NNPend& q = b.nnPend;
         if (!q.valid) return;
-        memcpy(q.save, b.nnAcc, sizeof(b.nnAcc));
+        nnSaveAcc(b, q.save);
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
         if (isSf19) s19ApplyMove(b, b.nnS19Move, b.nnS19Pre);
         else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
@@ -1911,6 +1921,15 @@ namespace NNUE {
 // ============================================================================
 // Make / Unmake move
 // ============================================================================
+// An accumulator is [perspective][lanes] with NN_H lanes reserved for the widest network, so a copy
+// goes per perspective and only as wide as the loaded network uses.
+inline size_t nnAccBytes() { return (size_t)NNUE::accWidth * sizeof(int16_t); }
+inline void nnSaveAcc(const Board& b, int16_t (*dst)[NN_H]) {
+    for (int p = 0; p < 2; ++p) memcpy(dst[p], b.nnAcc[p], nnAccBytes());
+}
+inline void nnLoadAcc(Board& b, const int16_t (*src)[NN_H]) {
+    for (int p = 0; p < 2; ++p) memcpy(b.nnAcc[p], src[p], nnAccBytes());
+}
 inline void clearPiece(Board&b,int pc,int sq){
     b.pieceBB[pc] &= ~sqBB(sq); b.mailbox[sq]=EMPTY;
     if (NNUE::enabled) NNUE::subPiece(b, pc, sq);
@@ -1928,7 +1947,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     const bool s19 = NNUE::enabled && NNUE::isSf19;
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
-        else { memcpy(u.nnAcc, b.nnAcc, sizeof(u.nnAcc)); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+        else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
     }
     // Same trick as the other networks: inside the search a move that may never be evaluated only
     // records the position it started from, and the threat diff is worked out in flush() instead --
@@ -2038,7 +2057,7 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
         if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else { memcpy(b.nnAcc, u.nnAcc, sizeof(b.nnAcc)); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+        else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
     }
     updateOccupancies(b);
 }
