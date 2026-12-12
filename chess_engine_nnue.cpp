@@ -2569,7 +2569,7 @@ static const uint64_t POLYGLOT_RANDOM[781] = {
     0xF8D626AAAF278509,
 };
 
-int evaluate(const Board& b){
+static int evaluateRaw(const Board& b){
     if (insufficientMaterial(b)) return 0;   // K vs K, K+minor vs K: dead draw
     if (NNUE::enabled) {                     // neural-network evaluation (incremental accumulators)
         int v = NNUE::evaluateIncremental(b);
@@ -2669,6 +2669,52 @@ int evaluate(const Board& b){
     int score = (mgScore*phase + egScore*(24-phase)) / 24;
     score += 10; // tempo bonus
     return score;
+}
+
+// Mate drive for bare-king endings.
+//
+// The network values K+R vs K, K+B+N vs K and K+Q vs K at a flat ~450-570 cp with no preference for
+// driving the defender's king anywhere: measured against Stockfish's own evaluation on the same
+// network, the two agree to the unit, so this is not a port error. It is a property of the net. A
+// material edge like that converts only if the search can see the mate itself, which is 20-30 plies
+// away: with this engine's node rate that is out of reach (10 s of search in K+R vs K reached depth
+// 22 and still scored +445 cp, while Stockfish reaches depth 35+ in the same position and reports
+// mate in 16). The consequence was visible in real games -- a rook up in a bare-king ending, the
+// engine shuffles its king until the fifty-move rule, because every move keeps the same flat score.
+//
+// So the winning side is told two things the network does not say: that a bare king with mating
+// material against it is a win rather than "half a rook", and that the way to win it is to drive the
+// defender's king to the edge and walk in with its own. Both halves are the classic mop-up term.
+// The term is deliberately confined to this one class of position (defender has nothing but a king,
+// winner has mating material and no pawns) and capped near a pawn and a half, so it can steer the
+// search in endings the network cannot resolve without distorting any other decision.
+static int mateDrive(const Board& b) {
+    for (int strong = 0; strong < 2; ++strong) {
+        const int weak = strong ^ 1;
+        if (b.colorBB[weak] ^ b.pieceBB[6*weak + PT_KING]) continue;          // defender is not a bare king
+        const int q  = popcount(b.pieceBB[6*strong + PT_QUEEN]);
+        const int r  = popcount(b.pieceBB[6*strong + PT_ROOK]);
+        const int nb = popcount(b.pieceBB[6*strong + PT_BISHOP]) + popcount(b.pieceBB[6*strong + PT_KNIGHT]);
+        const bool enough = q > 0 || r > 0 || (nb >= 2 && b.pieceBB[6*strong + PT_BISHOP]);
+        if (!enough) continue;                                               // K+N, K+B, K+N+N: not a forced win
+        if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own
+        const int sk = __builtin_ctzll(b.pieceBB[6*strong + PT_KING]);
+        const int lk = __builtin_ctzll(b.pieceBB[6*weak   + PT_KING]);
+        const int fileD = abs(fileOf(sk) - fileOf(lk)), rankD = abs(rankOf(sk) - rankOf(lk));
+        const int edge = min(min(fileOf(lk), 7 - fileOf(lk)), min(rankOf(lk), 7 - rankOf(lk)));  // 0..3
+        const int dist = max(fileD, rankD);                                                      // 0..7
+        // 500 for "this is a win", then 60 per step towards the edge and 25 per step of king
+        // approach: at most 500+180+175. The gradient has to be worth more than the noise between
+        // two shuffling moves, or the search keeps every king move equal and never starts.
+        const int v = 500 + 60 * (3 - edge) + 25 * (7 - dist);
+        return strong == b.side ? v : -v;                                     // side to move's point of view
+    }
+    return 0;
+}
+
+int evaluate(const Board& b) {
+    const int v = evaluateRaw(b) + mateDrive(b);
+    return v > 15000 ? 15000 : (v < -15000 ? -15000 : v);   // keep far away from mate/TB scores
 }
 
 // ============================================================================

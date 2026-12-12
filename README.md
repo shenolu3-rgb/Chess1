@@ -50,9 +50,9 @@ make test
                                            # accumulators must equal a from-scratch recompute,
                                            # and the perft(3) counts must match
 ./engine nnuelazy  renegade-net-36.bin     # 300k random make/unmake/null/eval operations in lazy mode
-./engine bench 12                          # fixed node count: 1,703,464 (must not change)
+./engine bench 12                          # fixed node count: 1,701,730 (must not change)
 ./engine nnuetest  <net> <vectors.txt>     # compare against reference evaluations
-./engine bench 12 <net>                    # the same bench with another network (2091486 with the SF19 net)
+./engine bench 12 <net>                    # the same bench with another network (2075458 with the SF19 net)
 ./engine nnuecheck <sf19-net> 3            # the same accumulator check, on a Stockfish 19 network
 ./engine sf19eval <sf19-net> <fen...>      # Stockfish's own internal-unit value for a position
 ./engine sf19speed <sf19-net>              # cost of one evaluation vs one make/unmake
