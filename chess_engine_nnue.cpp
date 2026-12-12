@@ -116,6 +116,38 @@ struct MoveList {
 // ============================================================================
 constexpr int NN_H = 1600;  // largest supported accumulator; the original network still uses 512
 
+
+// ============================================================================
+// Stockfish 19 network: shared with the board
+// ============================================================================
+// The accumulator update for this network cannot be described by "one piece left, one arrived": a
+// threat depends on attack geometry, so the engine keeps the position as it was before the move (one
+// pending update at most, exactly like the other networks' lazy update) and works out the difference
+// when the accumulators are actually needed. These types live outside the NNUE namespace because the
+// board has to hold one of them.
+static constexpr int S19_MAX_LOCAL = 192;      // room for a local (per move) feature list
+
+// A threat, perspective-independent: the piece on `from` attacks the piece on `to`. Which feature
+// index that is depends on the perspective, which is why enumeration happens once and indexing twice.
+struct S19Tuple {
+    uint8_t attacker, from, to;
+};
+// The same, with the attacked piece included, packed so that comparing two of them is one integer
+// compare. Those four fields are the whole input of a threat index, so equal keys give equal indices.
+static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
+    return ((uint32_t)t.attacker << 16) | ((uint32_t)attacked << 12) | ((uint32_t)t.from << 6) | (uint32_t)t.to;
+}
+
+// The position before a move that has not been applied to the accumulators yet. This is deliberately
+// just the position: enumerating the threats and pawn pairs costs more than taking the snapshot, and
+// most moves in a search are never flushed at all (a transposition or a beta cutoff answers them
+// before their child is ever evaluated), so that work belongs in the update, not in makeMove.
+struct S19Before {
+    int mb[64];
+    Bitboard pbb[12];
+    int side;
+};
+
 struct Board {
     Bitboard pieceBB[12];
     Bitboard colorBB[2];
@@ -133,6 +165,8 @@ struct Board {
     alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
+    S19Before nnS19Pre;                      // position before a not-yet-applied move (Stockfish net)
+    Move nnS19Move{};                         // that move
     bool nnLazy = false;                         // true only while searchRoot runs on this board
 };
 
@@ -413,7 +447,6 @@ namespace NNUE {
     static constexpr int S19_RAW_STACKS = 192;
     static constexpr uint32_t S19_VERSION = 0x6A448AFAu, S19_ARCH = 0x9A4FCB66u;
     static constexpr int S19_FT_MAX = 255, S19_HIDDEN_ONE = 128;
-    static constexpr int S19_MAX_LOCAL = 192;           // room for a local (per move) feature list
 
     struct S19Stack {                                   // 35,204 bytes once the stack hash is skipped
         int32_t fc0b[S19_L2];
@@ -437,7 +470,8 @@ namespace NNUE {
     };
     static S19Net* s19 = nullptr;
     static bool isSf19 = false;
-    static uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0, s19StatMoves = 0;
+    static uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0, s19StatMoves = 0,
+                s19StatRows = 0;
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
 
     // Stockfish numbers pieces 8*colour + type + 1 with the pawn at 1; this engine uses
@@ -900,6 +934,18 @@ namespace NNUE {
         }
         return p;
     }
+    // The same position, but taken from the piece bitboards the board already keeps up to date
+    // instead of walking the mailbox.
+    static S19Pos s19MakePosFrom(const Bitboard* pbb) {
+        S19Pos p;
+        memcpy(p.bb, pbb, sizeof(p.bb));
+        p.occ = 0;
+        for (int i = 0; i < 12; ++i) p.occ |= pbb[i];
+        p.pawnTargets = pbb[WN] | pbb[WR] | pbb[BN] | pbb[BR];
+        p.minorSliderTargets = p.occ & ~(pbb[WQ] | pbb[BQ] | pbb[WK] | pbb[BK]);
+        p.queenTargets = p.occ & ~(pbb[WK] | pbb[BK]);
+        return p;
+    }
     static Bitboard s19AttackersOf(const S19Pos& p, Bitboard squares) {
         Bitboard r = 0, s = squares;
         while (s) {
@@ -913,21 +959,21 @@ namespace NNUE {
         }
         return r;
     }
-    // Active threat indices for one perspective, sorted and unique. Only threats whose attacker
-    // stands on a square in `src` or whose target is in `dst` are reported; passing ~Bitboard(0)
-    // for both enumerates everything (a full refresh).
-    static int s19ThreatIndices(const S19Pos& pos, const int* mb, int persp, int ksq,
-                                Bitboard src, Bitboard dst, int* out, int cap) {
-        const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * persp);
+    // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
+    // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
+    // unique by construction and need no sorting.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap) {
         int n = 0;
         auto emit = [&](int attacker, int from, int to) {
             if (n >= cap) return;
-            const int index = s19ThreatIndex(persp, attacker, from, to, s19Piece(mb[to]), orient);
-            if (index < S19_THREATS) out[n++] = index;
+            out[n].attacker = (uint8_t)attacker;
+            out[n].from = (uint8_t)from;
+            out[n].to = (uint8_t)to;
+            ++n;
         };
         // A piece standing off the interesting squares only matters if it attacks one of them, so
         // its attack set is trimmed to `dst` first and is usually empty -- this is what keeps the
-        // per-move cost to a few dozen index computations instead of a full enumeration.
+        // per-move cost to a few dozen tuples instead of a full enumeration.
         for (int c = 0; c < 2; ++c) {
             Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)];
             while (pawns) {
@@ -948,64 +994,133 @@ namespace NNUE {
                 }
             }
         }
-        std::sort(out, out + n);
-        return (int)(std::unique(out, out + n) - out);
+        return n;
+    }
+    // Feature indices for one perspective, sorted and unique.
+    static int s19TupleIndices(const S19Tuple* tuples, int n, const int* mb, int persp, int ksq, int* out) {
+        const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * persp);
+        int m = 0;
+        for (int i = 0; i < n; ++i) {
+            const int index = s19ThreatIndex(persp, tuples[i].attacker, tuples[i].from, tuples[i].to,
+                                             s19Piece(mb[tuples[i].to]), orient);
+            if (index < S19_THREATS) out[m++] = index;
+        }
+        std::sort(out, out + m);
+        return (int)(std::unique(out, out + m) - out);
     }
     // Every active pawn-pair index for one perspective, sorted and unique.
     static int s19PairIndices(const S19Pos& pos, int persp, int ksq, int* out, int cap) {
         int n = 0;
-        const Bitboard whitePawns = pos.bb[WP], pawns = pos.bb[WP] | pos.bb[BP];
-        for (int a = 0; a < 64; ++a) {
-            if (!(pawns >> a & 1)) continue;
-            const int colA = ((whitePawns >> a) & 1) ? WHITE : BLACK;
-            Bitboard rest = pawns & ~((1ULL << (a + 1)) - 1);      // only higher squares: each pair once
+        Bitboard pawns = pos.bb[WP] | pos.bb[BP];
+        while (pawns) {
+            const int a = pop_lsb(pawns);
+            Bitboard rest = pawns;
             while (rest) {
                 const int k = pop_lsb(rest);
                 const int df = fileOf(k) - fileOf(a);
                 if (df < -1 || df > 1) continue;
                 if (n >= cap) break;
-                out[n++] = s19PairIndex(persp, ksq, a, colA, k, ((whitePawns >> k) & 1) ? WHITE : BLACK);
+                out[n++] = s19PairIndex(persp, ksq, a, (pos.bb[WP] >> a) & 1 ? WHITE : BLACK,
+                                        k, (pos.bb[WP] >> k) & 1 ? WHITE : BLACK);
             }
         }
         std::sort(out, out + n);
         return (int)(std::unique(out, out + n) - out);
     }
+
+    // Feature-transformer rows, applied in batches so the whole batch can be prefetched first.
+    // A row is 1 KB of a 60-70 MB table, so without the prefetch each row costs a memory latency
+    // (measured: 319 ns cold for one row) and the additions serialise on it. Issuing the prefetches
+    // up front lets the loads overlap: the same work costs a fraction of that.
+    static constexpr int S19_MAX_ROWS = 384;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2")))
+    static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                 const uint8_t* NN_RESTRICT add, int n) {
+        for (int i = 0; i < n; ++i) {
+            const int8_t* w = rows[i];
+            int16_t* NN_RESTRICT acc = accs[i];
+            if (add[i])
+                for (int j = 0; j < S19_L; j += 16)
+                    _mm256_storeu_si256((__m256i*)(acc + j),
+                        _mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(acc + j)),
+                                         _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + j)))));
+            else
+                for (int j = 0; j < S19_L; j += 16)
+                    _mm256_storeu_si256((__m256i*)(acc + j),
+                        _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(acc + j)),
+                                         _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + j)))));
+        }
+    }
+    inline bool s19HasAvx2() {
+        static const bool ok = __builtin_cpu_supports("avx2");
+        return ok;
+    }
+#endif
+    static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                    const uint8_t* NN_RESTRICT add, int n) {
+        s19StatRows += (uint64_t)n;
+        // A row is 16 cache lines, so one prefetch per row only covers the first of them; the
+        // hardware prefetcher picks up the rest of each row once it starts. Two lines per row, all
+        // issued before the first row is touched, is what makes the batch memory-bandwidth bound
+        // rather than latency bound.
+        // Four cache lines per row: enough of the row to cover the miss latency while it is being
+        // added, not so many prefetches that the hardware drops them (the fill buffers are shallow).
+        // Eight lines measured the same, one line was clearly worse.
+        for (int i = 0; i < n; ++i)
+            for (int c = 0; c < 256; c += 64) __builtin_prefetch(rows[i] + c, 0, 3);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+#endif
+        for (int i = 0; i < n; ++i) {
+            if (add[i]) s19RowAdd(accs[i], rows[i]);
+            else        s19RowSub(accs[i], rows[i]);
+        }
+    }
+
     // Rebuild one perspective's accumulator from scratch into `acc`.
     static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
         const int ksq = kingSquare(b, p);
         const int block = s19Block(b.mailbox, p);
         const S19Pos pos = s19MakePos(b.mailbox);
+        int16_t* accs[S19_MAX_ROWS];
+        const int8_t* rows[S19_MAX_ROWS];
+        uint8_t add[S19_MAX_ROWS];
+        int n = 0;
         memcpy(acc, s19->ftBias, sizeof(int16_t) * S19_L);
         for (int sq = 0; sq < 64; ++sq) {
             const int pc = b.mailbox[sq];
             if (pc == EMPTY) continue;
-            s19RowAdd(acc, s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L);
+            rows[n] = s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
+            accs[n] = acc; add[n++] = 1;
+            for (int c = 0; c < 256; c += 64) __builtin_prefetch(rows[n - 1] + c, 0, 3);
         }
         int idx[1024];
-        int n = s19PairIndices(pos, p, ksq, idx, 1024);
-        for (int i = 0; i < n; ++i)
-            s19RowAdd(acc, s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L);
-        n = s19ThreatIndices(pos, b.mailbox, p, ksq, ~Bitboard(0), ~Bitboard(0), idx, 1024);
-        for (int i = 0; i < n; ++i)
-            s19RowAdd(acc, s19->threatW + (size_t)idx[i] * S19_L);
+        int m = s19PairIndices(pos, p, ksq, idx, 1024);
+        for (int i = 0; i < m; ++i) {
+            rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
+            accs[n] = acc; add[n++] = 1;
+        }
+        S19Tuple tuples[512];
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512);
+        m = s19TupleIndices(tuples, t, b.mailbox, p, ksq, idx);
+        for (int i = 0; i < m; ++i) {
+            rows[n] = s19->threatW + (size_t)idx[i] * S19_L;
+            accs[n] = acc; add[n++] = 1;
+        }
+        s19ApplyRows(accs, rows, add, n);
     }
     static void s19RefreshSide(const Board& b, int p) { ++s19StatRefresh; s19RefreshInto(b, p, b.nnAcc[p]); }
 
-    // Everything the post-move half needs to know about the position before the move.
-    struct S19Before {
-        int mb[64];
-        Bitboard dirty;                 // squares whose occupant changed
-        Bitboard src;                   // dirty squares plus the pieces attacking them, before the move
-        int ksq[2];
-        int block[2];
-        bool pawnMoved;                 // pawn pairs can only change when a pawn appears or disappears
-        bool kingMoved[2];
-        int threatN[2], pairN[2];
-        int threat[2][S19_MAX_LOCAL];
-        int pair[2][S19_MAX_LOCAL];
-    };
+    // The psq index space of a perspective is fixed by its own king: the bucket (which slab of
+    // 22,528 entries) and the orientation (which way the board is mirrored). A move that leaves both
+    // alone can be handled feature by feature; anything else changes every psq index at once.
+    inline int s19KingOffset(int persp, int ksq) {
+        const int flip = 56 * persp;
+        return S19_KingBucket[ksq ^ flip] * 704 + ((fileOf(ksq) < 4 ? 7 : 0) ^ flip);
+    }
     // The square changes a move makes, in the same terms makeMove uses.
-    static inline void s19MoveSquares(const Move& m, int side, Bitboard& dirty, bool& pawnMoved, bool& kingMoved) {
+    static inline void s19MoveSquares(const Move& m, int side, Bitboard& dirty, bool& pawnMoved) {
         const bool castle = (m.flag == CASTLE_K || m.flag == CASTLE_Q);
         int capSq = m.to;
         if (m.flag == EP_CAPTURE) capSq = (side == WHITE) ? m.to - 8 : m.to + 8;
@@ -1017,81 +1132,116 @@ namespace NNUE {
             dirty |= sqBB(rookFrom) | sqBB(rookTo);
         }
         pawnMoved = typeOf(m.piece) == PT_PAWN || (m.captured != EMPTY && typeOf(m.captured) == PT_PAWN);
-        kingMoved = typeOf(m.piece) == PT_KING;
     }
-    static void s19BeforeMove(const Board& b, const Move& m, S19Before& pre) {
+    static void s19BeforeMove(const Board& b, const Move&, S19Before& pre) {
         memcpy(pre.mb, b.mailbox, sizeof(pre.mb));
-        bool pawnMoved = false, kingMoved = false;
-        s19MoveSquares(m, b.side, pre.dirty, pawnMoved, kingMoved);
-        pre.pawnMoved = pawnMoved;
-        pre.kingMoved[0] = kingMoved && b.side == WHITE;
-        pre.kingMoved[1] = kingMoved && b.side == BLACK;
-        const S19Pos pos = s19MakePos(pre.mb);
-        pre.src = pre.dirty | s19AttackersOf(pos, pre.dirty);
-        for (int p = 0; p < 2; ++p) {
-            pre.ksq[p] = kingSquare(b, p);
-            pre.block[p] = s19Block(pre.mb, p);
-            pre.threatN[p] = s19ThreatIndices(pos, pre.mb, p, pre.ksq[p], pre.src, pre.dirty,
-                                              pre.threat[p], S19_MAX_LOCAL);
-            pre.pairN[p] = pre.pawnMoved
-                         ? s19PairIndices(pos, p, pre.ksq[p], pre.pair[p], S19_MAX_LOCAL) : 0;
-        }
+        memcpy(pre.pbb, b.pieceBB, sizeof(pre.pbb));
+        pre.side = b.side;
     }
     // Apply the difference between the position before the move and the board as it now stands.
-    static void s19ApplyMove(Board& b, const Move& m, const S19Before& pre) {
+    static void s19ApplyMove(const Board& b, const Move& m, const S19Before& pre) {
         ++s19StatMoves;
-        const S19Pos pos = s19MakePos(b.mailbox);
-        const Bitboard srcAfter = pre.dirty | s19AttackersOf(pos, pre.dirty);
-        int capSq = m.to;
-        if (m.flag == EP_CAPTURE) capSq = (b.side == WHITE) ? m.to + 8 : m.to - 8;  // b.side is already flipped
+        const int side = pre.side;
         const bool castle = (m.flag == CASTLE_K || m.flag == CASTLE_Q);
-        const int side = 1 - b.side;
+        int capSq = m.to;
+        if (m.flag == EP_CAPTURE) capSq = (side == WHITE) ? m.to - 8 : m.to + 8;   // the pawn that is not on `to`
         const int finalPiece = (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) ? m.promo : m.piece;
+        Bitboard dirty;
+        bool pawnMoved = false;
+        s19MoveSquares(m, side, dirty, pawnMoved);
 
+        const S19Pos posBefore = s19MakePosFrom(pre.pbb);
+        const S19Pos posAfter = s19MakePosFrom(b.pieceBB);
+        const int ksqBefore[2] = {__builtin_ctzll(pre.pbb[WK]), __builtin_ctzll(pre.pbb[BK])};
+        const int ksqAfter[2] = {__builtin_ctzll(b.pieceBB[WK]), __builtin_ctzll(b.pieceBB[BK])};
+
+        // Which perspectives can be updated feature by feature: their own king must not have left
+        // its bucket or changed orientation, and the material block (which selects the psq slab)
+        // must be the same.
+        bool full[2];
+        for (int p = 0; p < 2; ++p)
+            full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
+                      s19Block(pre.mb, p) != s19Block(b.mailbox, p);
+
+        // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
+        // exactly what a threat index is made of) in one sort per side, and only the keys that
+        // really changed are turned into feature indices, once per perspective.
+        uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
+        int keyBeforeN = 0, keyAfterN = 0;
+        if (!full[0] || !full[1]) {
+            S19Tuple tuples[S19_MAX_LOCAL];
+            const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
+            const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
+            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL);
+            for (int i = 0; i < k; ++i)
+                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pre.mb[tuples[i].to]));
+            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL);
+            for (int i = 0; i < k; ++i)
+                keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
+            std::sort(keysBefore, keysBefore + keyBeforeN);
+            std::sort(keysAfter, keysAfter + keyAfterN);
+        }
+
+        // Both perspectives go into ONE batch: the rows come from three tables that together are
+        // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
+        // rows in flight is worth about as much as halving the work.
+        int16_t* accs[S19_MAX_ROWS];
+        const int8_t* rows[S19_MAX_ROWS];
+        uint8_t add[S19_MAX_ROWS];
+        int n = 0;
         for (int p = 0; p < 2; ++p) {
-            if (pre.kingMoved[p] || pre.block[p] != s19Block(b.mailbox, p)) {
-                s19RefreshSide(b, p);                  // the whole index space moved: rebuild
-                continue;
-            }
+            if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
+            const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
-            const int ksq = pre.ksq[p];
-            const int block = pre.block[p];
+            const int block = s19Block(pre.mb, p);
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             };
-            s19RowSub(acc, psqRow(m.piece, m.from));
-            if (m.captured != EMPTY) s19RowSub(acc, psqRow(m.captured, capSq));
-            s19RowAdd(acc, psqRow(finalPiece, m.to));
+            // The rows are prefetched as they are found, not when the batch is applied: the second
+            // perspective's search for the diff then overlaps the first perspective's misses.
+            auto push = [&](const int8_t* w, int isAdd) {
+                for (int c = 0; c < 256; c += 64) __builtin_prefetch(w + c, 0, 3);
+                accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
+            };
+            push(psqRow(m.piece, m.from), 0);
+            if (m.captured != EMPTY) push(psqRow(m.captured, capSq), 0);
+            push(psqRow(finalPiece, m.to), 1);
             if (castle) {
                 const int rookPiece = makePiece(side, PT_ROOK);
                 const int rookFrom = (side == WHITE) ? (m.flag == CASTLE_K ? 7 : 0) : (m.flag == CASTLE_K ? 63 : 56);
                 const int rookTo   = (side == WHITE) ? (m.flag == CASTLE_K ? 5 : 3) : (m.flag == CASTLE_K ? 61 : 59);
-                s19RowSub(acc, psqRow(rookPiece, rookFrom));
-                s19RowAdd(acc, psqRow(rookPiece, rookTo));
+                push(psqRow(rookPiece, rookFrom), 0);
+                push(psqRow(rookPiece, rookTo), 1);
             }
-            if (pre.pawnMoved) {
-                int pairAfter[S19_MAX_LOCAL];
-                const int n = s19PairIndices(pos, p, ksq, pairAfter, S19_MAX_LOCAL);
+            if (pawnMoved) {
+                int pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
+                const int n1 = s19PairIndices(posBefore, p, ksq, pairBefore, S19_MAX_LOCAL);
+                const int n2 = s19PairIndices(posAfter, p, ksq, pairAfter, S19_MAX_LOCAL);
                 int i = 0, j = 0;
-                while (i < pre.pairN[p] || j < n) {
-                    if (j < n && (i >= pre.pairN[p] || pairAfter[j] < pre.pair[p][i]))
-                        s19RowAdd(acc, s19->pairW + (size_t)(pairAfter[j++] - S19_PAIR_BASE) * S19_L);
-                    else if (i < pre.pairN[p] && (j >= n || pre.pair[p][i] < pairAfter[j]))
-                        s19RowSub(acc, s19->pairW + (size_t)(pre.pair[p][i++] - S19_PAIR_BASE) * S19_L);
+                while (i < n1 || j < n2) {
+                    if (j < n2 && (i >= n1 || pairAfter[j] < pairBefore[i]))
+                        push(s19->pairW + (size_t)(pairAfter[j++] - S19_PAIR_BASE) * S19_L, 1);
+                    else if (i < n1 && (j >= n2 || pairBefore[i] < pairAfter[j]))
+                        push(s19->pairW + (size_t)(pairBefore[i++] - S19_PAIR_BASE) * S19_L, 0);
                     else { ++i; ++j; }
                 }
             }
-            int after[S19_MAX_LOCAL];
-            const int n = s19ThreatIndices(pos, b.mailbox, p, ksq, srcAfter, pre.dirty, after, S19_MAX_LOCAL);
+            const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
+            auto threatRow = [&](uint32_t key) {
+                const int index = s19ThreatIndex(p, (int)(key >> 16), (int)((key >> 6) & 63),
+                                                 (int)(key & 63), (int)((key >> 12) & 15), orient);
+                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
+            };
             int i = 0, j = 0;
-            while (i < pre.threatN[p] || j < n) {
-                if (j < n && (i >= pre.threatN[p] || after[j] < pre.threat[p][i]))
-                    s19RowAdd(acc, s19->threatW + (size_t)after[j++] * S19_L);
-                else if (i < pre.threatN[p] && (j >= n || pre.threat[p][i] < after[j]))
-                    s19RowSub(acc, s19->threatW + (size_t)pre.threat[p][i++] * S19_L);
-                else { ++i; ++j; }
+            while (i < keyBeforeN || j < keyAfterN) {
+                if (j < keyAfterN && (i >= keyBeforeN || keysAfter[j] < keysBefore[i])) {
+                    if (const int8_t* w = threatRow(keysAfter[j++])) push(w, 1);
+                } else if (i < keyBeforeN && (j >= keyAfterN || keysBefore[i] < keysAfter[j])) {
+                    if (const int8_t* w = threatRow(keysBefore[i++])) push(w, 0);
+                } else { ++i; ++j; }
             }
         }
+        s19ApplyRows(accs, rows, add, n);
     }
 
     inline void rRefreshSide(const Board& b, int p) {
@@ -1238,33 +1388,28 @@ namespace NNUE {
         }
         built = true;
     }
-    static inline int s19Material(const int* mb) {
+    // Both of the next two are pure functions of the material on the board, and both are called on
+    // every evaluation, so they read the bitboards instead of walking the mailbox: four popcounts
+    // instead of 64 mailbox tests with unpredictable branches.
+    static inline int s19Material(const int* mb, const Bitboard* pbb) {
         int m = 0;
-        for (int sq = 0; sq < 64; ++sq) {
-            const int pc = mb[sq];
-            if (pc == EMPTY) continue;
-            switch (typeOf(pc)) {
-                case PT_PAWN: m += 1; break;
-                case PT_KNIGHT: case PT_BISHOP: m += 3; break;
-                case PT_ROOK: m += 5; break;
-                case PT_QUEEN: m += 9; break;
-                default: break;
-            }
+        for (int t = PT_PAWN; t <= PT_QUEEN; ++t) {
+            const int count = popcount(pbb[makePiece(WHITE, t)] | pbb[makePiece(BLACK, t)]);
+            m += count * (t == PT_KNIGHT || t == PT_BISHOP ? 3 : t == PT_ROOK ? 5 : t == PT_QUEEN ? 9 : 1);
         }
+        (void)mb;
         return m;
     }
     // Which of the 192 layer stacks this position uses, before the fallback table resolves it.
     static inline int s19RawStack(const Board& b) {
-        int pieces = 0, pawns = 0, queensidePawns = 0, queens[2] = {0, 0}, officers[2] = {0, 0};
-        for (int sq = 0; sq < 64; ++sq) {
-            const int pc = b.mailbox[sq];
-            if (pc == EMPTY) continue;
-            ++pieces;
-            const int t = typeOf(pc), c = colorOf(pc);
-            if (t == PT_QUEEN) ++queens[c];
-            if (t == PT_PAWN) { ++pawns; if (fileOf(sq) < 4) ++queensidePawns; }
-            if (t != PT_PAWN && t != PT_KING) ++officers[c];
-        }
+        const Bitboard pawnsBB = b.pieceBB[WP] | b.pieceBB[BP];
+        const int pawns = popcount(pawnsBB);
+        const int pieces = popcount(b.allBB);
+        const int queensidePawns = popcount(pawnsBB & 0x0F0F0F0F0F0F0F0FULL);
+        const int queens[2] = {popcount(b.pieceBB[WQ]), popcount(b.pieceBB[BQ])};
+        const int officers[2] = {
+            popcount(b.pieceBB[WN] | b.pieceBB[WB] | b.pieceBB[WR] | b.pieceBB[WQ]),
+            popcount(b.pieceBB[BN] | b.pieceBB[BB] | b.pieceBB[BR] | b.pieceBB[BQ])};
         const int band = (pieces - 1) / 4;
         const int qs = 2 * (queens[b.side] != 0) + (queens[1 - b.side] != 0);
         const int layout = pawns == 0 ? 2 : ((queensidePawns && pawns - queensidePawns) ? 0 : 1);
@@ -1314,11 +1459,40 @@ namespace NNUE {
         return sum;
     }
     // The two perspectives' accumulators -> Stockfish's internal units.
+    // The transform is 1024 clamps and multiplies per position, and in the scalar form it was the
+    // second-largest part of an evaluation after fc0. Clamp both halves of the accumulator to
+    // [0,255], multiply and shift, and pack 32 bytes of activations at a time.
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2")))
+    static void s19TransformAVX2(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i vmax = _mm256_set1_epi16(S19_FT_MAX);
+        for (int j = 0; j < S19_HALF; j += 32) {
+            __m256i l0 = _mm256_loadu_si256((const __m256i*)(acc + j));
+            __m256i l1 = _mm256_loadu_si256((const __m256i*)(acc + j + 16));
+            __m256i h0 = _mm256_loadu_si256((const __m256i*)(acc + j + S19_HALF));
+            __m256i h1 = _mm256_loadu_si256((const __m256i*)(acc + j + S19_HALF + 16));
+            l0 = _mm256_min_epi16(_mm256_max_epi16(l0, zero), vmax);
+            l1 = _mm256_min_epi16(_mm256_max_epi16(l1, zero), vmax);
+            h0 = _mm256_min_epi16(_mm256_max_epi16(h0, zero), vmax);
+            h1 = _mm256_min_epi16(_mm256_max_epi16(h1, zero), vmax);
+            const __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(l0, h0), 9);
+            const __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(l1, h1), 9);
+            __m256i packed = _mm256_packus_epi16(p0, p1);
+            packed = _mm256_permute4x64_epi64(packed, 0xD8);
+            _mm256_storeu_si256((__m256i*)(out + j), packed);
+        }
+    }
+#endif
     static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1) {
         // The transformed feature vector is ordered side-to-move first, so the two halves of the
         // accumulator have to follow the side to move, not the colour indexing used for features.
         const int16_t* accs[2] = {b.side == WHITE ? acc0 : acc1, b.side == WHITE ? acc1 : acc0};
         uint8_t x[S19_L];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) { s19TransformAVX2(accs[0], x); s19TransformAVX2(accs[1], x + S19_HALF); }
+        else
+#endif
         for (int p = 0; p < 2; ++p) {
             for (int j = 0; j < S19_HALF; ++j) {
                 int lo = accs[p][j], hi = accs[p][j + S19_HALF];
@@ -1378,8 +1552,8 @@ namespace NNUE {
         return (int)(((int64_t)fwdOut * multiplier) / denominator);
     }
     // Internal units -> the engine's centipawns.
-    static inline int s19ToCp(int value, const int* mb) {
-        const int32_t scale = s19CpScale[s19Material(mb)];
+    static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
+        const int32_t scale = s19CpScale[s19Material(mb, pbb)];
         const int64_t v = (int64_t)value * scale;
         return (int)((v + (v >= 0 ? 32768 : -32768)) >> 16);
     }
@@ -1391,11 +1565,11 @@ namespace NNUE {
     }
     static int s19Evaluate(const Board& b) {          // from scratch, in the engine's centipawns
         ++s19StatEvalFull;
-        return s19ToCp(s19EvaluateInternal(b), b.mailbox);
+        return s19ToCp(s19EvaluateInternal(b), b.mailbox, b.pieceBB);
     }
     static inline int s19EvaluateIncremental(const Board& b) {
         ++s19StatEval;
-        return s19ToCp(s19RawOutput(b, b.nnAcc[0], b.nnAcc[1]), b.mailbox);
+        return s19ToCp(s19RawOutput(b, b.nnAcc[0], b.nnAcc[1]), b.mailbox, b.pieceBB);
     }
 
     // Add / remove one piece in both accumulators (int16 is safe: |value| <= 32*255+bias << 32767).
@@ -1443,7 +1617,8 @@ namespace NNUE {
         if (!q.valid) return;
         memcpy(q.save, b.nnAcc, sizeof(b.nnAcc));
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
-        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        if (isSf19) s19ApplyMove(b, b.nnS19Move, b.nnS19Pre);
+        else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
         q.valid = false;
     }
 
@@ -1628,12 +1803,25 @@ inline void setPieceRaw(Board&b,int pc,int sq){ b.pieceBB[pc] |= sqBB(sq); b.mai
 
 void makeMove(Board& b, const Move& m, Undo& u){
     int us = b.side;
-    NNUE::S19Before s19pre;                                       // only filled in for a Stockfish net
+    S19Before s19pre;                                       // only filled in for a Stockfish net
     const bool s19 = NNUE::enabled && NNUE::isSf19;
-    if (s19) NNUE::s19BeforeMove(b, m, s19pre);
     if (NNUE::enabled) {
-        if (b.nnLazy && !s19) NNUE::flush(b);                     // lazy: the parent's pending update must be applied first
-        else { memcpy(u.nnAcc, b.nnAcc, sizeof(u.nnAcc)); memcpy(u.nnPsqt, b.nnPsqt, sizeof(u.nnPsqt)); } // eager save
+        if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
+        else { memcpy(u.nnAcc, b.nnAcc, sizeof(u.nnAcc)); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+    }
+    // Same trick as the other networks: inside the search a move that may never be evaluated only
+    // records the position it started from, and the threat diff is worked out in flush() instead --
+    // which the engine only calls for nodes that actually need an evaluation.
+    if (s19) {
+        if (b.nnLazy) {
+            Board::NNPend& q = b.nnPend;
+            NNUE::s19BeforeMove(b, m, b.nnS19Pre);
+            b.nnS19Move = m;
+            q.sub1Pc = -1; q.sub2Pc = -1;
+            q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
+        } else {
+            NNUE::s19BeforeMove(b, m, s19pre);
+        }
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -1673,7 +1861,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
         int rookFrom, rookTo;
         if (us==WHITE) { if (m.flag==CASTLE_K){rookFrom=7;rookTo=5;} else {rookFrom=0;rookTo=3;} }
         else { if (m.flag==CASTLE_K){rookFrom=63;rookTo=61;} else {rookFrom=56;rookTo=59;} }
-        if (NNUE::enabled) NNUE::flush(b);   // castling is rare: apply the king move first, then the rook in place
+        if (NNUE::enabled && !NNUE::isSf19) NNUE::flush(b);   // castling is rare: apply the king move first, then the rook in place
         h ^= zKey[rookPiece][rookFrom]; clearPiece(b, rookPiece, rookFrom);
         h ^= zKey[rookPiece][rookTo]; setPiece(b, rookPiece, rookTo);
     }
@@ -1699,7 +1887,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     updateOccupancies(b);
     if (hasLegalEnPassant(b)) h ^= zEP[fileOf(newEP)];
     b.hash = h;
-    if (s19) NNUE::s19ApplyMove(b, m, s19pre);
+    if (s19 && !b.nnLazy) NNUE::s19ApplyMove(b, m, s19pre);
 }
 
 void unmakeMove(Board& b, const Move& m, const Undo& u){
@@ -4160,21 +4348,48 @@ int s19SpeedMain(char* argv[]) {
     auto t0 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) sink += NNUE::evaluateIncremental(b);
     auto t1 = chrono::steady_clock::now();
-    for (int i = 0; i < 2 * iters; ++i) {          // pre-load the second move to keep the position still
-        b.nnAcc[0][0] = b.nnAcc[0][0];
-        sink += NNUE::evaluateIncremental(b);
-    }
-    auto t2 = chrono::steady_clock::now();
     Move m = legal[0];
     Undo u;
     for (int i = 0; i < iters; ++i) { makeMove(b, m, u); unmakeMove(b, m, u); }
+    auto t2 = chrono::steady_clock::now();
+    // one weight row added to an accumulator, drawn from the whole 61 MB threat table so this is a
+    // cold read -- the dominant cost of an accumulator update
+    NNUE::S19Pos pos = NNUE::s19MakePos(b.mailbox);
+    const Bitboard dirty = 0x000000000000FF00ULL;
+    const Bitboard src = dirty | NNUE::s19AttackersOf(pos, dirty);
+    int idx[512];
+    int rows = 0;
     auto t3 = chrono::steady_clock::now();
-    auto us = [](chrono::steady_clock::time_point a, chrono::steady_clock::time_point b) {
-        return chrono::duration_cast<chrono::nanoseconds>(b - a).count() / 1000.0;
+    uint32_t rng = 12345;
+    for (int i = 0; i < iters; ++i) {
+        rng = rng * 1103515245u + 12345u;
+        NNUE::s19RowAdd(b.nnAcc[0], NNUE::s19->threatW + (size_t)((rng >> 8) % NNUE::S19_THREATS) * NNUE::S19_L);
+    }
+    auto t4 = chrono::steady_clock::now();
+    S19Tuple tuples[512];
+    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, dirty, tuples, 512);
+    auto t5 = chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) rows += NNUE::s19PairIndices(pos, 0, 60, idx, 512);
+    auto t6 = chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) NNUE::s19RefreshSide(b, 0);
+    auto t7 = chrono::steady_clock::now();
+    S19Before snap;   // the snapshot is all that is left in makeMove for this network
+    for (int i = 0; i < iters; ++i) NNUE::s19BeforeMove(b, m, snap);
+    auto t8 = chrono::steady_clock::now();
+    int idxOut[512];
+    for (int i = 0; i < iters; ++i) sink += NNUE::s19TupleIndices(tuples, 30, b.mailbox, 0, 60, idxOut);
+    auto t9 = chrono::steady_clock::now();
+    auto us = [](chrono::steady_clock::time_point a, chrono::steady_clock::time_point c) {
+        return chrono::duration_cast<chrono::nanoseconds>(c - a).count() / 1000.0;
     };
-    cout << "eval        " << us(t0, t1) / iters << " us/position\n";
-    cout << "eval x2     " << us(t1, t2) / (2 * iters) << " us/position\n";
-    cout << "make+unmake " << us(t2, t3) / iters << " us/move\n";
+    cout << "eval          " << us(t0, t1) / iters << " us/position\n";
+    cout << "make+unmake   " << us(t1, t2) / iters << " us/move\n";
+    cout << "one weight row" << " " << us(t3, t4) / iters * 1000 << " ns/row (cold, 61 MB table)\n";
+    cout << "threat tuples " << us(t4, t5) / iters * 1000 << " ns/call\n";
+    cout << "pair enum     " << us(t5, t6) / iters * 1000 << " ns/call (" << (rows / iters) << " pairs)\n";
+    cout << "refresh side  " << us(t6, t7) / iters * 1000 << " ns/call\n";
+    cout << "snapshot      " << us(t7, t8) / iters * 1000 << " ns/call\n";
+    cout << "tuple->index  " << us(t8, t9) / iters * 1000 << " ns/call (30 tuples)\n";
     (void)sink;
     return 0;
 }
@@ -4217,9 +4432,13 @@ int benchMain(int depth) {
     }
     double secs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count() / 1000.0;
     cout << "TOTAL nodes " << totalNodes << "   time " << secs << " s   nps " << (uint64_t)(totalNodes / (secs > 0 ? secs : 1)) << endl;
-    if (NNUE::isSf19)
+    if (NNUE::isSf19) {
+        cout << "sf19 rows: " << NNUE::s19StatRows << " for " << NNUE::s19StatMoves << " updates + "
+             << NNUE::s19StatRefresh << " refreshes ("
+             << (NNUE::s19StatMoves ? (double)NNUE::s19StatRows / NNUE::s19StatMoves : 0.0) << " rows/update)\n";
         cout << "sf19 counters: evals " << NNUE::s19StatEval << " full evals " << NNUE::s19StatEvalFull
              << " refreshes " << NNUE::s19StatRefresh << " moves " << NNUE::s19StatMoves << endl;
+    }
     return 0;
 }
 

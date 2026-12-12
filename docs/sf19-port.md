@@ -237,16 +237,61 @@ were swapped in the output layer.
 
 ### Speed
 
-Measured with `bench 12` on the same machine: 414k nps with the Renegade net, 52k nps with the
-Stockfish 19 net — 7.9x slower. Roughly 85% of a node is the accumulator maintenance described
-above: Stockfish keeps cached per-piece attack bitboards and a dirty-threat diff and pays a few row
-additions per move, while this port pays a local re-enumeration per move (twice: before and after).
-The evaluation itself is ~1.5 µs (32x1024 int8 dot products, already using VPMADDUBSW via an AVX2
-target attribute).
+`bench 12` with one binary, `setoption name EvalFile` choosing the network, on this two-core box:
 
-That is fast enough for an A/B match and not fast enough for a release. Closing the gap means
-porting Stockfish's `ThreatByMinor`-style attack caches and its `DirtyThreat` diff; the structure
-here (index computation, tables, layer stack, ct conversion) would not change.
+| | Renegade (unchanged) | Stockfish 19, first working port | Stockfish 19, now |
+|---|---|---|---|
+| `bench 12` time | 4.9–5.3 s | 48.0 s | **12.4 s** |
+| nodes/second | 450–486k | 44.8k | **173k** |
+| accumulator updates per run | — | 6,697,465 | **1,979,162** |
+| rebuilds (full refresh) per run | — | 558,192 | **321,151** |
+| one evaluation | ~0.3 µs | 1.68 µs | **1.22 µs** |
+| one make+unmake (eager) | — | 4.89 µs | **2.85 µs** |
+| one full refresh | — | 10.1 µs | **5.0 µs** |
+
+So the port went from **7.9x slower than the shipped net to 2.7x**, with `bench 12` still exactly
+2,378,871 nodes on the Renegade net and every exactness check unchanged. `./engine sf19speed <net>`
+is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
+batch of rows, the two enumerations and a full refresh.
+
+What the time actually goes into: the three weight tables are 130 MB together, and the feature
+transformer is 1024 wide, so one row is 1 KB. A single cold row costs 260–320 ns on its own — that
+is a memory round trip, not arithmetic. Everything below is about applying *fewer* rows and having
+more of them in flight:
+
+1. **Only update the accumulators where the search needs them** (the largest single win, ~3.4x
+   fewer updates). The engine already had this mechanism for the other networks: inside the search a
+   move records what it changed and the accumulators are brought up to date in `flush()`, which only
+   nodes that are actually evaluated reach. The Stockfish path could not use the one-piece-in /
+   one-piece-out record, so it now records the position instead (`S19Before`) and works out the
+   difference in `flush()`. A transposition hit or a beta cutoff never pays for the update at all.
+2. **Snapshot in `makeMove`, enumerate in `flush`** (28% of the remaining time on its own). Doing the
+   threat and pair enumeration in `makeMove` meant paying it on all 6.7M moves instead of the 2.0M
+   that are flushed. `makeMove` now copies 350 bytes; the enumeration moved to where it is needed.
+3. **One threat enumeration, two perspectives.** Threats are enumerated once as tuples
+   `(attacker, from, to)` and turned into feature indices per perspective; the diff is now done on
+   packed `(attacker, attacked, from, to)` keys — one sort per side — and only the keys that changed
+   are mapped to indices (typically six instead of sixty).
+4. **Rows are applied as one batch, prefetched as they are discovered, 16 lanes at a time (AVX2).**
+   The prefetches are issued while the diff is still being computed, and both perspectives go into
+   the same batch, so the second perspective's work overlaps the first's misses. Four cache lines
+   per row measured best; one was clearly worse, eight the same.
+5. **The transform is vectorised** (1024 clamps and multiplies per position) and the layer-stack and
+   material lookups use popcounts instead of walking the mailbox. Evaluation went 1.83 -> 1.22 µs.
+6. **Refreshes got cheaper and rarer**: 10.1 -> 5.0 µs (batched rows) and 558k -> 321k per run
+   (because a move whose child is never evaluated does not need its rebuild either).
+
+Two bugs were caught by the tests rather than by review, and both are worth knowing about: with the
+update deferred, `makeApplyMove` can no longer read `b.side` (the board has flipped by then), so the
+mover is recorded — and the en-passant capture square, when derived from the mover instead of from
+the flipped side, has the sign inverted (`to-8` for white, not `to+8`). The lazy test found it as a
+whole accumulator off by one row.
+
+What is left, in order: the two perspectives are still rebuilt from scratch when the king changes
+bucket (a split accumulator — psq in one buffer, threats and pairs in another — would make that a
+32-row rebuild instead of a ~70-row one), the accumulator save/restore is a 4 KB copy per flushed
+move that a per-ply accumulator stack would remove, and the pair enumeration could be done once
+instead of once per perspective. Roughly another 20–30% is available there.
 
 ## 6. The A/B
 
