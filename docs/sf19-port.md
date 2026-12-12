@@ -241,18 +241,18 @@ were swapped in the output layer.
 
 | | Renegade (unchanged) | Stockfish 19, first working port | Stockfish 19, now |
 |---|---|---|---|
-| `bench 12` time | 4.9–5.3 s | 48.0 s | **12.4 s** |
-| nodes/second | 450–486k | 44.8k | **173k** |
+| `bench 12` time | 4.7 s | 48.0 s | **12.1 s** |
+| nodes/second | 502–508k | 44.8k | **176k** |
 | accumulator updates per run | — | 6,697,465 | **1,979,162** |
 | rebuilds (full refresh) per run | — | 558,192 | **321,151** |
 | one evaluation | ~0.3 µs | 1.68 µs | **1.22 µs** |
-| one make+unmake (eager) | — | 4.89 µs | **2.85 µs** |
-| one full refresh | — | 10.1 µs | **5.0 µs** |
+| one make+unmake (eager) | — | 4.89 µs | **2.98 µs** |
+| one full refresh | — | 10.1 µs | **4.94 µs** |
 
-So the port went from **7.9x slower than the shipped net to 2.7x**, with `bench 12` still exactly
+So the port went from **7.9x slower than the shipped net to 2.8x**, with `bench 12` still exactly
 2,378,871 nodes on the Renegade net and every exactness check unchanged. `./engine sf19speed <net>`
 is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
-batch of rows, the two enumerations and a full refresh.
+batch of rows, the two enumerations, one index mapping and a full refresh.
 
 What the time actually goes into: the three weight tables are 130 MB together, and the feature
 transformer is 1024 wide, so one row is 1 KB. A single cold row costs 260–320 ns on its own — that
@@ -293,6 +293,11 @@ bucket (a split accumulator — psq in one buffer, threats and pairs in another 
 move that a per-ply accumulator stack would remove, and the pair enumeration could be done once
 instead of once per perspective. Roughly another 20–30% is available there.
 
+Past that, the arithmetic says the shape of the problem does not change: Renegade touches 2–3 rows
+of 1600 int16 per move, this network needs 16–20 rows of 1024 int8, so about 16 KB against 6 KB of
+weight traffic per move. Stockfish itself absorbs that with per-ply accumulator stacks, cached
+per-piece attack bitboards and a dirty-threat diff — the three things this engine does not have.
+
 ## 6. The A/B
 
 `tools/match.py`, both sides running the same binary, the network chosen with
@@ -312,6 +317,7 @@ they check.
 | control: Renegade vs Renegade | 200 | 3000 nodes/move | W97 D40 L63 = 58.5% | **+60 [+17, +104]** |
 | control: SF19 vs SF19 | 60 | 1000 nodes/move | W22 D23 L15 = 55.8% | +41 [−28, +113] |
 | SF19 vs Renegade | 40 | 50 ms/move | **W5 D16 L19 = 32.5%** | **−127 [−222, −48]** |
+| SF19 vs Renegade, after the speed work | 120 | 30 ms/move, 100-ply cap, paired (60 openings, both colours) | **W6 D98 L16 = 45.8%** | **−29 [−55.5, −2.8]** |
 
 The controls matter: **the harness itself gives A about +40 to +60 Elo even when both sides run the
 same network**, so the +102 at equal nodes is not +102 Elo of network. Splitting the self-play control
@@ -327,11 +333,24 @@ and scored as a pair (2 = won both, 1 = split, 0 = lost both), which cancels any
 harness bias: **42 openings won twice, 33 split, 21 lost twice** — a 2:1 edge — for **61.5%** and
 **+81 Elo, bootstrap 95% CI +28..+139**. The same engine scored 61.5% as white and 61.5% as black.
 
-**At equal search effort the Stockfish network is clearly stronger. At equal time it loses**, because
-this port needs 7.9x the time per node: at 50 ms/move (40 games, unpaired) it scored 32.5%, searching
-as if it had a fraction of the Renegade net's nodes. The net is better; the port is too slow to show
-it on the clock.
+**At equal search effort the Stockfish network is clearly stronger. At equal time it still loses**,
+though much less than it did: 32.5% when the port needed 7.9x the time per node, 45.8% — with a
+confidence interval that only just excludes an even score — at 2.8x.
 
-That fixes the honest conclusion for now: the network is worth having, and the next piece of work is
-the accumulator, not the net. It also means the default must not change — a 7.9x slowdown is not a
-swap, it is a project.
+That last run needs a caveat, because 98 of its 120 games were ply-cap draws: at 30 ms/move the
+engines rarely convert, so the whole result rests on the 22 games that were decided, of which A won
+6. The harness bias for A (+40..+60 Elo in the controls above) points the same way, so the honest
+reading is "still a little behind on the clock", not "even". The earlier unpaired 50 ms run and the
+equal-node result are consistent with that.
+
+So the default stays Renegade. Two things would change it, in this order: the remaining ~20-30% of
+accumulator speed listed above, and a match at longer time controls (the deficit is per *node*, so it
+does not shrink with more time — but the net's +81 at equal nodes does start to matter once the node
+ratio is closer to 2x).
+
+A note on the harness, since it changes what a future run means: a game count larger than the number
+of openings used to replay each game in the *same* colours (the colour alternated every game, not
+every block), so the "100 openings, both colours" pairing had to be reassembled by hand from the
+result list. `tools/match.py` now plays a block of openings with A as white and the next block with
+A as black (so game *g* and game *g+n* are a colour-complementary pair) and prints the opening index
+and colour of every game, which is what makes a parallel match analysable as pairs at all.

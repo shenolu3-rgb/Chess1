@@ -203,10 +203,17 @@ def main():
 
     opts_a, opts_b = parse_opts(args.opta), parse_opts(args.optb)
     rng = random.Random(args.seed)
+    # Openings are usually shorter than the game count, so each opening is played more than once.
+    # Those repeats are only useful as *pairs*: same position, opposite colours. Alternating the
+    # colour every game (the obvious rule) does not do that -- with 100 openings and 200 games it
+    # replays every game in the same colours, which measures nothing new and hides any colour or
+    # harness bias instead of cancelling it. So: play a whole block of openings with A as white,
+    # then the same block with A as black; if there is only one block, alternate instead.
     jobs = []
+    blocks = args.games // len(openings)
     for g in range(args.games):
         fen = openings[g % len(openings)]
-        a_is_white = (g % 2 == 0)
+        a_is_white = (g // len(openings)) % 2 == 0 if blocks >= 2 else (g % 2 == 0)
         jobs.append((fen, a_is_white))
 
     w = d = l = 0
@@ -253,7 +260,8 @@ def main():
             finish(s, why)
             st = stats(w, d, l)
             print(f"  game {n:4d}/{args.games}: {'win ' if s == 1.0 else ('draw' if s == 0.5 else 'loss')}"
-                  f"  [{why:<12}]  W{w} D{d} L{l}   score {100 * st['score']:5.1f}%  "
+                  f"  [{why:<12}]  o{(n - 1) % len(openings):03d} {'w' if a_is_white else 'b'}"
+                  f"  W{w} D{d} L{l}   score {100 * st['score']:5.1f}%  "
                   f"Elo {st['elo']:+6.1f}", flush=True)
             if args.sprt:
                 e = llr(w, d, l, args.elo0, args.elo1)
@@ -265,13 +273,17 @@ def main():
                     break
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(run, job): job for job in jobs}
+            futures = {pool.submit(run, job): (i, job) for i, job in enumerate(jobs)}
             for n, fut in enumerate(concurrent.futures.as_completed(futures), 1):
                 s, why = fut.result()
+                gi, job = futures[fut]
                 finish(s, why)
                 st = stats(w, d, l)
+                # The opening index is printed because games finish out of order once the match is
+                # parallel: without it the per-opening pairs cannot be recovered from the log.
                 print(f"  game {n:4d}/{args.games}: {'win ' if s == 1.0 else ('draw' if s == 0.5 else 'loss')}"
-                      f"  [{why:<12}]  score {100 * st['score']:5.1f}%  Elo {st['elo']:+6.1f}",
+                      f"  [{why:<12}]  o{gi % len(openings):03d} {'w' if job[1] else 'b'}"
+                      f"  score {100 * st['score']:5.1f}%  Elo {st['elo']:+6.1f}",
                       flush=True)
 
     st = stats(w, d, l)

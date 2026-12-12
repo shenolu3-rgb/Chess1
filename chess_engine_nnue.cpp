@@ -1032,7 +1032,7 @@ namespace NNUE {
     // A row is 1 KB of a 60-70 MB table, so without the prefetch each row costs a memory latency
     // (measured: 319 ns cold for one row) and the additions serialise on it. Issuing the prefetches
     // up front lets the loads overlap: the same work costs a fraction of that.
-    static constexpr int S19_MAX_ROWS = 384;
+    static constexpr int S19_MAX_ROWS = 512;   // worst case: ~150 features per perspective
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx2")))
     static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
