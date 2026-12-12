@@ -53,7 +53,11 @@ make test
 ```
 
 Two network families are supported: the shipped Renegade network (the default) and, when the file
-says so in its header, Stockfish 19's own container (`*.nnue`). Both are single-threaded by default;
+says so in its header, Stockfish 19's own container (`*.nnue`). The Stockfish family is the stronger
+evaluator at a fixed node budget (about +81 Elo at 3000 nodes/move) but needs 2.5x the time per node,
+so at *equal time* the two are level: 400 self-play games at 30 ms/move gave 49.2% for the Stockfish
+net (-5.2 Elo, 95% CI -18.2..+7.7), which is why the default stays Renegade. Both are
+single-threaded by default;
 `setoption name Threads value N` starts N-1 helpers that share the transposition table. Loading a Stockfish network never
 changes the default: `setoption name EvalFile value <file>` or `bench 12 <file>` selects it.
 `sf19eval` prints the value in Stockfish's internal units, which is the number

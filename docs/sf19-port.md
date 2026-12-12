@@ -306,16 +306,37 @@ mover is recorded — and the en-passant capture square, when derived from the m
 the flipped side, has the sign inverted (`to-8` for white, not `to+8`). The lazy test found it as a
 whole accumulator off by one row.
 
-What is left, in order: the two perspectives are still rebuilt from scratch when the king changes
-bucket (a split accumulator — psq in one buffer, threats and pairs in another — would make that a
-32-row rebuild instead of a ~70-row one), the accumulator save/restore is a 4 KB copy per flushed
-move that a per-ply accumulator stack would remove, and the pair enumeration could be done once
-instead of once per perspective. Roughly another 20–30% is available there.
+### The last three ideas, and what measuring them said
 
-Past that, the arithmetic says the shape of the problem does not change: Renegade touches 2–3 rows
-of 1600 int16 per move, this network needs 16–20 rows of 1024 int8, so about 16 KB against 6 KB of
-weight traffic per move. Stockfish itself absorbs that with per-ply accumulator stacks, cached
-per-piece attack bitboards and a dirty-threat diff — the three things this engine does not have.
+The three changes listed at the end of the previous section as "roughly another 20-30%" were all
+built and all measured. The result is worth writing down, because it corrects the theory above:
+
+| change | rows per update | `bench 12`, dev net | verdict |
+|---|---|---|---|
+| baseline | 27.3 | 12.4 / 12.5 / 11.3 s (min 11.3) | — |
+| **split accumulator** (threat/pair half kept apart from the position-square half, so a king move on the same half rebuilds 32 rows instead of ~70) | **22.7** | 12.7 / 12.5 / 11.3 s (min 12.5) | **inside the noise; reverted** |
+| **software row cache** in front of the three tables (76.7% hit at 2^10 entries, 95.7% at 2^13) | 27.3 | 4-6% *slower* | **reverted** |
+| **lane-width-limited save/restore** (copy 4 KB per move instead of 6.4 KB, the width of the loaded network rather than the widest one) | 27.3 | 12.7 / 13.1 s vs 12.2 / 13.2 s | kept: strictly less work, unmeasurably small |
+
+The split accumulator was not a guess: it was implemented to the point of passing `nnuecheck 2`,
+`nnuecheck 3` and `nnuelazy` with every evaluation bit-identical, at **17% fewer rows per update**
+(27.3 -> 22.7) and the same 2,424,875 `bench` nodes, and it still did not beat its own baseline by
+anything a 4x-interleaved timing could resolve. Two conclusions follow, and they are the useful
+result of the round:
+
+* **The 71 ns per row used above is the *cold* price, not the price paid.** A row repeated across a
+  search comes back from L3 in the low tens of nanoseconds, which is why the row cache cannot win
+  (the hardware already is one) and why removing 17% of the rows removes far less than 17% of the
+  time. The memory wall is real, but it is lower than the cold-row number suggested, and the engine
+  is closer to it than the arithmetic implied.
+* On this two-core box, `bench` wall time varies by 8% between identical runs, so any change worth
+  making has to be worth more than that to be visible. Nothing left on the list is.
+
+So the speed work stops here at ~194k nodes/s (2.5x slower than the shipped net). What is left is
+architectural rather than a tweak, and it is the list in the next paragraph -- none of it is
+reachable by removing rows: Stockfish itself absorbs the traffic with per-ply accumulator stacks,
+cached per-piece attack bitboards and a dirty-threat diff, and it spends a row per *piece* rather
+than re-deriving threats from the board on every node.
 
 ## 6. The A/B
 
@@ -364,14 +385,23 @@ engines rarely convert, so the whole result rests on the 33 games that were deci
 reading is "still a little behind on the clock", not "even". The earlier unpaired 50 ms run and the
 equal-node result are consistent with that.
 
-So the default stays Renegade. Two things would change it, in this order: the remaining ~20-30% of
-accumulator speed listed above, and a match at longer time controls (the deficit is per *node*, so it
-does not shrink with more time — but the net's +81 at equal nodes does start to matter once the node
-ratio is closer to 2x).
+The 400-game run is the one that answers the question the smaller runs could only hint at: at
++-13 Elo of precision, **the Stockfish network is level with Renegade at equal time, not ahead**
+(49.2%, -5.2 Elo, interval containing 0). The 400 games also make the ply-cap caveat less worrying —
+342 of them were drawn at the 100-ply cap, but the 58 decided games split 26-32, and the harness bias
+measured above (+40..+60 Elo for A in the controls) would have to be wrong by more than that to hide
+an edge.
+
+So the default stays Renegade, and now it stays there on a measured level result rather than on an
+underpowered one. The Stockfish net remains fully supported and is one option away
+(`setoption name EvalFile value <path>`); what would change the default is accumulator work worth
+more than the 8% noise floor, which on this hardware means the architectural list above, not another
+row-removal trick.
 
 | SF19 vs Renegade, after the VNNI round (two matches in parallel) | 120 | 30 ms/move, 100-ply cap, paired | **W10 D87 L23 = 44.6%** | **−37.8 [−70.5, −5.7]** |
 | the same, one match at a time | 100 | 30 ms/move, 100-ply cap, paired | **W4 D88 L8 = 48.0%** | **−13.9 [−37.5, +9.5]** |
 | the same, after the scale fix | 100 | 30 ms/move, 100-ply cap, paired | **W10 D80 L10 = 50.0%** | **−0.0 [−30.5, +30.5]** |
+| the same, 400 games, one worker at a time | 400 | 30 ms/move, 100-ply cap, paired (60 openings) | **W26 D342 L32 = 49.2%** | **−5.2 [−18.2, +7.7]** |
 
 A third attempt, killed after 62 games, is worth recording as a trap rather than a result: at
 50 ms/move with adjudication at 600 cp for 6 plies, A scored 78%. That number is an artefact. The
