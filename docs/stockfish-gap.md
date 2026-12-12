@@ -169,6 +169,58 @@ which improves a decision at a node the PV already visited) and the one that rem
 (the qsearch stalemate gate). Every attempt to import Stockfish's *numbers* made it weaker, which is
 the same lesson as its EvalFile: the net travels, the tuning does not.
 
+## Where the time actually goes (gprof on `bench 12`)
+
+Profiling the engine against the SF19 net settled why every search-side change of the last two rounds
+came back as noise:
+
+| share of node time | what it is |
+|---|---|
+| 56 % | the NNUE accumulator path (applying weight rows, diffing threats, refreshes) |
+| 18 % | feature enumeration (`s19ThreatTuples`, `s19AttackersOf`, pair lists) |
+| ~15 % | the search itself (`negamax`, `orderMoves`, `generateMoves`, `seeGE`) |
+
+At 30 ms/move this engine spends roughly four fifths of its time in evaluation bookkeeping and one
+fifth searching, so a change that makes the search 10 % better is worth 1.5 % of the clock, which is
+below the noise of a 400-game match. The search-side gap documented above is real, but it cannot be
+measured from here; **speed of the accumulator path is the lever that is actually connected to Elo.**
+
+`bench 12` gives the exact row statistics: 1,893,605 updates and 335,662 refreshes apply
+**50,447,578 rows = 26.6 rows per update**, i.e. 50 GB of structured-random 1 KB reads per bench run.
+Decomposed: ~3 psq rows per move (from, to, captured), ~1 pair row on pawn moves, ~6 threat rows, and
+**7 rows per update of refreshes (26 % of all rows)** -- a king move to another bucket, or a capture
+that changes the psq material block, invalidates every psq index of that perspective, and the flat
+accumulator cannot rebuild only the psq half.
+
+### The row kernel kept the accumulator in memory (done: +28 % nps)
+
+The kernel used to apply rows one at a time, reading the 2 KB accumulator, adding, and writing it
+back -- 4 KB of L1 traffic for every 1 KB of weights, and every load had to wait for the previous
+row's store to the same cache lines. A whole accumulator is now held in 32 zmm registers (16
+registers, 512 int16, at a time; 16 ymm at a time on the AVX2 path) while every row of the batch is
+applied, so the accumulator is stored twice per batch instead of once per row. Integer adds only, so
+the result is bit-identical: same node counts, `nnuecheck 2` and `nnuecheck 3` PASS on both kernel
+paths. **`bench 12`: 2,091,486 nodes in 9.90 s -> 7.71 s, 211k -> 271k nps (+28 %), and 7.7 s with
+the 2 MB pages below.**
+
+The weight tables (138 MB) are now also allocated with 2 MB pages where the kernel offers them
+(`madvise(MADV_HUGEPAGE)` plus one touch per 2 MB): a row is a random 1 KB read, so on 4 KB pages it
+can cost a TLB miss as well as a cache miss. Worth a few percent on its own, and it needs
+`/sys/kernel/mm/transparent_hugepage/enabled` to be `always` or `madvise` -- the code falls back to
+plain pages silently.
+
+Prefetch tuning was redone for the new kernel and left alone: 1 line per row 7.69 s, 2 lines 7.64 s,
+4 lines 7.62 s, 8 lines 7.84 s, all 16 lines 8.02 s (single runs, +-0.15 s). Four lines per row stays.
+
+### Pawn history (-5.2 Elo, reverted)
+
+Stockfish's `[pawn structure][piece][to]` history was implemented exactly (the 8192-entry structure
+index from `pawns.cpp`, the `depth*depth` bonus capped at 400, gravity terms over 4096, the same
+update sites as the other histories) and measured against the previous build: **400 games,
+W23 D348 L29, 49.2 %, -5.2 Elo [-17.5, +7.1]**. It cut the bench tree by 20 % (2,091,486 ->
+1,676,112 nodes) and changed the score by nothing. Reverted, with the prediction above in mind: at
+this ratio of bookkeeping to search, ordering information cannot pay for itself.
+
 ## Open: the gap that is left
 
 In rough order of what it is worth, and each one is a search-structure change rather than a constant:
@@ -182,7 +234,8 @@ In rough order of what it is worth, and each one is a search-structure change ra
    quiets) and stops when a cutoff happens; this engine sorts the whole list with insertion sort at
    every node, including in qsearch. At 30 ms/move the sort is a real share of the node cost.
 3. **Pawn history.** Stockfish keeps a `[pawn structure][piece][to]` history used for quiet-move
-   ordering and for pruning margins. This engine approximates part of it with correction history.
+   ordering and for pruning margins. Implemented and measured above: -5.2 Elo, reverted. The ordering
+   information is real but the search is too small a share of the clock for it to show.
 4. **Time management for clock games.** `timeman.cpp` scales the optimum time by best-move stability,
    by how much the score fell, and by the number of `movestogo` left; this engine only does the
    stability part, and only when the GUI sends a clock.
