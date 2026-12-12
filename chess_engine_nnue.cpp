@@ -28,6 +28,7 @@
 #include <mutex>
 #if defined(__linux__)
 #include <unistd.h>
+#include <sys/mman.h>      // madvise: huge pages for the weight tables
 #endif
 #ifdef USE_SYZYGY
 #include "tbprobe.h"      // Fathom (https://github.com/jdart1/Fathom): tbprobe.c/.h, tbchess.c, tbconfig.h, stdendian.h
@@ -616,6 +617,22 @@ namespace NNUE {
     // Reads one of Stockfish's containers: a header, one flat feature-transformer block and one
     // block per stored layer stack, all little-endian and uncompressed, so loading is a sequence of
     // reads plus the derivation of the stack table.
+    // See the comment at the call sites: 2 MB pages for the weight tables.
+    static void hintHugePages(void* raw, size_t bytes) {
+#if defined(__linux__)
+        const size_t align = 2u << 20;
+        uintptr_t start = ((uintptr_t)raw + 4095) & ~(uintptr_t)4095;
+        if (bytes <= (size_t)(start - (uintptr_t)raw)) return;
+        size_t len = (bytes - (size_t)(start - (uintptr_t)raw)) & ~(size_t)4095;
+        if (len < align) return;
+        if (madvise((void*)start, len, MADV_HUGEPAGE) != 0) return;
+        // One byte per 2 MB: the fault allocates a huge page in a MADV_HUGEPAGE region.
+        for (size_t o = 0; o < len; o += align) ((volatile char*)start)[o] = 0;
+#else
+        (void)raw; (void)bytes;
+#endif
+    }
+
     static bool loadSf19(FILE* f, long size, S19Net*& out, string& err) {
         uint32_t version = 0, arch = 0, descLen = 0;
         if (fread(&version, 4, 1, f) != 1 || fread(&arch, 4, 1, f) != 1 || fread(&descLen, 4, 1, f) != 1) {
@@ -672,6 +689,12 @@ namespace NNUE {
         n->threatW = new int8_t[(size_t)S19_THREATS * S19_L];
         n->pairW   = new int8_t[(size_t)S19_PAIRS * S19_L];
         n->psqW    = new int8_t[(size_t)S19_PSQ * S19_L];
+        // These three tables are 138 MB together and are read as one random 1 KB row at a time, so
+        // with 4 KB pages a row costs a TLB miss as well as a cache miss. Asking for huge pages and
+        // touching one byte per 2 MB makes the kernel back the whole thing with 2 MB pages up front.
+        hintHugePages(n->threatW, (size_t)S19_THREATS * S19_L);
+        hintHugePages(n->pairW,   (size_t)S19_PAIRS * S19_L);
+        hintHugePages(n->psqW,    (size_t)S19_PSQ * S19_L);
         const bool okW = fread(n->threatW, 1, (size_t)S19_THREATS * S19_L, f) == (size_t)S19_THREATS * S19_L
                       && fread(n->pairW, 1, (size_t)S19_PAIRS * S19_L, f) == (size_t)S19_PAIRS * S19_L
                       && fread(n->psqW, 1, (size_t)S19_PSQ * S19_L, f) == (size_t)S19_PSQ * S19_L;
@@ -1078,37 +1101,67 @@ namespace NNUE {
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                    const uint8_t* NN_RESTRICT add, int n) {
-        for (int i = 0; i < n; ++i) {
-            const int8_t* w = rows[i];
-            int16_t* NN_RESTRICT acc = accs[i];
-            if (add[i])
-                for (int j = 0; j < S19_L; j += 32)
-                    _mm512_storeu_si512((void*)(acc + j),
-                        _mm512_add_epi16(_mm512_loadu_si512((const void*)(acc + j)),
-                                         _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + j)))));
-            else
-                for (int j = 0; j < S19_L; j += 32)
-                    _mm512_storeu_si512((void*)(acc + j),
-                        _mm512_sub_epi16(_mm512_loadu_si512((const void*)(acc + j)),
-                                         _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + j)))));
+        // The obvious shape -- for each row, read the accumulator, add, write it back -- moves 4 KB of
+        // L1 traffic (2 KB read + 2 KB write) for every 1 KB of weights, and every read of a cache line
+        // has to wait for the previous row's store to the same line. Instead a whole 2 KB accumulator
+        // is loaded into 32 zmm registers (half of it, 512 int16 = 16 registers, at a time) and every
+        // row of the group is applied to it there, so the accumulator is stored twice per group rather
+        // than once per row. Integer adds, so the result is bit-identical.
+        int i = 0;
+        while (i < n) {
+            int k = i;
+            while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            for (int half = 0; half < 2; ++half) {
+                const int base = half * 512;
+                int16_t* NN_RESTRICT acc = accs[i] + base;
+                __m512i r[16];
+                for (int c = 0; c < 16; ++c) r[c] = _mm512_loadu_si512((const void*)(acc + c * 32));
+                for (int t = i; t <= k; ++t) {
+                    const int8_t* NN_RESTRICT w = rows[t] + base;
+                    if (add[t]) {
+                        for (int c = 0; c < 16; ++c)
+                            r[c] = _mm512_add_epi16(r[c], _mm512_cvtepi8_epi16(
+                                       _mm256_loadu_si256((const __m256i*)(w + c * 32))));
+                    } else {
+                        for (int c = 0; c < 16; ++c)
+                            r[c] = _mm512_sub_epi16(r[c], _mm512_cvtepi8_epi16(
+                                       _mm256_loadu_si256((const __m256i*)(w + c * 32))));
+                    }
+                }
+                for (int c = 0; c < 16; ++c) _mm512_storeu_si512((void*)(acc + c * 32), r[c]);
+            }
+            i = k + 1;
         }
     }
     __attribute__((target("avx2")))
     static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                  const uint8_t* NN_RESTRICT add, int n) {
-        for (int i = 0; i < n; ++i) {
-            const int8_t* w = rows[i];
-            int16_t* NN_RESTRICT acc = accs[i];
-            if (add[i])
-                for (int j = 0; j < S19_L; j += 16)
-                    _mm256_storeu_si256((__m256i*)(acc + j),
-                        _mm256_add_epi16(_mm256_loadu_si256((const __m256i*)(acc + j)),
-                                         _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + j)))));
-            else
-                for (int j = 0; j < S19_L; j += 16)
-                    _mm256_storeu_si256((__m256i*)(acc + j),
-                        _mm256_sub_epi16(_mm256_loadu_si256((const __m256i*)(acc + j)),
-                                         _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + j)))));
+        // Same trick as the 512-bit version: 16 ymm registers hold 256 int16, so a 1 KB accumulator
+        // is applied in four quarters that stay in registers across the whole group.
+        int i = 0;
+        while (i < n) {
+            int k = i;
+            while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            for (int quarter = 0; quarter < 4; ++quarter) {
+                const int base = quarter * 256;
+                int16_t* NN_RESTRICT acc = accs[i] + base;
+                __m256i r[16];
+                for (int c = 0; c < 16; ++c) r[c] = _mm256_loadu_si256((const __m256i*)(acc + c * 16));
+                for (int t = i; t <= k; ++t) {
+                    const int8_t* NN_RESTRICT w = rows[t] + base;
+                    if (add[t]) {
+                        for (int c = 0; c < 16; ++c)
+                            r[c] = _mm256_add_epi16(r[c], _mm256_cvtepi8_epi16(
+                                       _mm_loadu_si128((const __m128i*)(w + c * 16))));
+                    } else {
+                        for (int c = 0; c < 16; ++c)
+                            r[c] = _mm256_sub_epi16(r[c], _mm256_cvtepi8_epi16(
+                                       _mm_loadu_si128((const __m128i*)(w + c * 16))));
+                    }
+                }
+                for (int c = 0; c < 16; ++c) _mm256_storeu_si256((__m256i*)(acc + c * 16), r[c]);
+            }
+            i = k + 1;
         }
     }
     inline bool s19HasAvx2() {
