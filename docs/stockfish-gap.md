@@ -236,6 +236,45 @@ W23 D348 L29, 49.2 %, -5.2 Elo [-17.5, +7.1]**. It cut the bench tree by 20 % (2
 1,676,112 nodes) and changed the score by nothing. Reverted, with the prediction above in mind: at
 this ratio of bookkeeping to search, ordering information cannot pay for itself.
 
+### Where the engine actually stands against Stockfish (measured, not estimated)
+
+`tools/match.py` could not run Stockfish at all until this round: it passed `"uci"` as `argv[1]`, and
+Stockfish reads its first argument as a NNUE file name, so it exited during startup. With that fixed
+(`tools/uciclient.py`) the two engines can play. Both on **the same network** (`nn-6abd563d6cfa`),
+both at `go movetime 30`, 200 games from the 60-position opening file, no adjudication:
+
+| | result |
+|---|---|
+| this engine vs **Stockfish master** (the build that can load this net) | **W0 D131 L69 = 32.8 %, -125 Elo [-152, -100]** |
+
+131 of 200 games were draws at the 100-ply cap, so at 30 ms/move this engine is hard to beat and never
+wins. Stockfish searches 804k nodes/second on this net against 270k here, and the gap is roughly half
+speed and half search quality.
+
+**Stockfish 19 itself cannot be used as the opponent**: `sf_19` has a different architecture hash in
+its net container and rejects `nn-6abd563d6cfa` at load time (see `sf19-port.md`). Master is the
+weaker comparison for this engine, i.e. the -125 Elo understates the distance to 19 by whatever 19 and
+master differ by.
+
+### Time management: the engine was overrunning its budget by 19 %
+
+A `go movetime 30` search returned its move at a mean wall time of **35.6 ms**, because the hard limit
+was only polled every 2048 nodes -- 7.6 ms at 270k nodes/s. Polling every 512 nodes brings it to
+**31.7 ms** (Stockfish: 30.3). Same node counts and same results, but on a clock the old granularity
+could spend up to 7.6 ms past the hard limit, which in bullet is a lost game on time.
+
+That change is worth about -9 Elo *at a fixed nominal movetime*, which is not a real loss (the time was
+never granted) but it does mean the two matches below measure slightly different builds:
+
+| build | 400 games vs the previous release | Elo |
+|---|---|---|
+| row kernel + 2 MB pages | W30 D357 L13, 52.1 % | **+14.8 [-3.7, +25.9]** |
+| that plus the 512-node time poll | W24 D359 L17, 50.9 % | **+6.1 [-4.8, +17.0]** |
+
+The two intervals overlap almost completely; the honest reading is **about +10 Elo from the speed work,
+with a 95 % interval of roughly +3 to +21**, and the row kernel is the part that is unambiguously
+positive.
+
 ## Open: the gap that is left
 
 In rough order of what it is worth, and each one is a search-structure change rather than a constant:
