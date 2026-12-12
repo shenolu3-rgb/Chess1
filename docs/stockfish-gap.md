@@ -142,6 +142,33 @@ ordering loop skipped the SEE computation, so a losing capture that happened to 
 read as "not losing" by the move loop. It showed up as a 9% node-count change in `bench` -- exactly
 what a node-count invariant is for.)
 
+### Copying Stockfish's pruning aggressiveness (-16 Elo, stopped at 217 games)
+
+The audit left a measurable question: are this engine's pruning margins simply too timid? Converting
+Stockfish's is possible because both engines' margins are in units of a pawn -- Stockfish's internal
+unit is about 0.25 cp (`to_cp` divides by `win_rate_params`'s `a`, ~400), this engine's network
+measures 206 internal units as 73 cp, so one Stockfish unit is 0.35 of one of ours.
+
+Stockfish's static eval pruning margin is `(45 + 4 * depth) * depth` per 1024 minus `~0.95` of that
+when improving, which at depth 5 is **~114 cp**. This engine's was `120 * (depth - improving)`, i.e.
+**480-600 cp**: four to five times more conservative. Written out as Stockfish's curve, the depth-12
+tree fell from 2,091,486 nodes to 755,601 -- the engine pruned two thirds of the tree, reached the
+same nominal depth, and the match said:
+
+**217 games, W8 D191 L18 = 47.7%, -16.0 Elo** -- stopped there, reverted.
+
+### What the three negatives have in common
+
+All three attempts failed for one reason, and it is the useful conclusion of this whole exercise:
+**Stockfish's aggressiveness is paid for by its move ordering.** Its margins can be that tight because
+the move it needs is almost always first -- staged generation, pawn history, continuation history on
+every ply, capture history with the threatened piece. This engine's ordering is a single insertion
+sort with less information, so a node pruned on a tight margin is more often the wrong node. The two
+changes that *did* work were the ones that added information without adding aggressiveness (ttPv,
+which improves a decision at a node the PV already visited) and the one that removed work outright
+(the qsearch stalemate gate). Every attempt to import Stockfish's *numbers* made it weaker, which is
+the same lesson as its EvalFile: the net travels, the tuning does not.
+
 ## Open: the gap that is left
 
 In rough order of what it is worth, and each one is a search-structure change rather than a constant:
