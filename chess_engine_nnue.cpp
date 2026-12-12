@@ -134,8 +134,11 @@ struct S19Tuple {
 };
 // The same, with the attacked piece included, packed so that comparing two of them is one integer
 // compare. Those four fields are the whole input of a threat index, so equal keys give equal indices.
+// The field order is (attacker, from, to, attacked) on purpose: the enumeration walks attackers in
+// ascending code order and, within one, its squares and their targets in ascending order, so the list
+// comes out sorted already -- a whole list of keys needs no sort before it is merged with the other.
 static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
-    return ((uint32_t)t.attacker << 16) | ((uint32_t)attacked << 12) | ((uint32_t)t.from << 6) | (uint32_t)t.to;
+    return ((uint32_t)t.attacker << 17) | ((uint32_t)t.from << 11) | ((uint32_t)t.to << 5) | (uint32_t)attacked;
 }
 
 // The position before a move that has not been applied to the accumulators yet. This is deliberately
@@ -499,17 +502,13 @@ namespace NNUE {
     }
     // The material block: 2 when the opponent still has a queen, else 1 while any rook or queen is
     // on the board, else 0. It follows material, so a capture can invalidate every psq index.
-    inline int s19Block(const int* mb, int persp) {
-        int queens[2] = {0, 0}, rooksQueens = 0;
-        for (int sq = 0; sq < 64; ++sq) {
-            const int pc = mb[sq];
-            if (pc == EMPTY) continue;
-            const int t = typeOf(pc);
-            if (t == PT_QUEEN) { ++queens[colorOf(pc)]; ++rooksQueens; }
-            if (t == PT_ROOK) ++rooksQueens;
-        }
+    // The psq block: 2 if the opponent still has a queen, else 1 if there is a rook or queen left,
+    // else 0. Pure material, so it comes from the bitboards -- the mailbox walk this used to do runs
+    // on every accumulator update, three times over.
+    inline int s19Block(const Bitboard* pbb, int persp) {
+        const int queens[2] = {popcount(pbb[WQ]), popcount(pbb[BQ])};
         if (queens[1 - persp]) return 2;
-        return rooksQueens ? 1 : 0;
+        return (queens[0] + queens[1] + popcount(pbb[WR]) + popcount(pbb[BR])) ? 1 : 0;
     }
     // PP_3Wide: a pawn pairs with every pawn on its own or an adjacent file, each unordered pair
     // once. The ids are 48*colour + (square - A2) on the oriented board and the index is the
@@ -1008,6 +1007,38 @@ namespace NNUE {
         std::sort(out, out + m);
         return (int)(std::unique(out, out + m) - out);
     }
+    // A pawn pair, canonical (the two squares ascending). Which feature index it is depends on the
+    // perspective, so the set is enumerated once and indexed per side; the enumeration walks the
+    // lower square outwards, which makes the list sorted without any sorting.
+    // The colours belong to the pair: a capture can change one without changing the squares, and the
+    // index is computed from 48*colour + square, so the same two squares with a different colour on
+    // one of them are two different features.
+    struct S19Pair {
+        uint8_t a, b, ca, cb;
+    };
+    static inline uint32_t s19PairKey(const S19Pair& q) {
+        return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
+    }
+    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap) {
+        int n = 0;
+        Bitboard pawns = pos.bb[WP] | pos.bb[BP];
+        while (pawns) {
+            const int a = pop_lsb(pawns);
+            Bitboard rest = pawns;
+            while (rest) {
+                const int b = pop_lsb(rest);
+                const int df = fileOf(b) - fileOf(a);
+                if (df < -1 || df > 1) continue;
+                if (n >= cap) return n;
+                out[n].a = (uint8_t)a;
+                out[n].b = (uint8_t)b;
+                out[n].ca = (uint8_t)((pos.bb[WP] >> a) & 1 ? WHITE : BLACK);
+                out[n].cb = (uint8_t)((pos.bb[WP] >> b) & 1 ? WHITE : BLACK);
+                ++n;
+            }
+        }
+        return n;
+    }
     // Every active pawn-pair index for one perspective, sorted and unique.
     static int s19PairIndices(const S19Pos& pos, int persp, int ksq, int* out, int cap) {
         int n = 0;
@@ -1034,6 +1065,24 @@ namespace NNUE {
     // up front lets the loads overlap: the same work costs a fraction of that.
     static constexpr int S19_MAX_ROWS = 512;   // worst case: ~150 features per perspective
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx512bw,avx512vl")))
+    static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                   const uint8_t* NN_RESTRICT add, int n) {
+        for (int i = 0; i < n; ++i) {
+            const int8_t* w = rows[i];
+            int16_t* NN_RESTRICT acc = accs[i];
+            if (add[i])
+                for (int j = 0; j < S19_L; j += 32)
+                    _mm512_storeu_si512((void*)(acc + j),
+                        _mm512_add_epi16(_mm512_loadu_si512((const void*)(acc + j)),
+                                         _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + j)))));
+            else
+                for (int j = 0; j < S19_L; j += 32)
+                    _mm512_storeu_si512((void*)(acc + j),
+                        _mm512_sub_epi16(_mm512_loadu_si512((const void*)(acc + j)),
+                                         _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(w + j)))));
+        }
+    }
     __attribute__((target("avx2")))
     static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                  const uint8_t* NN_RESTRICT add, int n) {
@@ -1056,6 +1105,10 @@ namespace NNUE {
         static const bool ok = __builtin_cpu_supports("avx2");
         return ok;
     }
+    inline bool s19HasVNNI() {
+        static const bool ok = __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512bw");
+        return ok;
+    }
 #endif
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                     const uint8_t* NN_RESTRICT add, int n) {
@@ -1070,6 +1123,7 @@ namespace NNUE {
         for (int i = 0; i < n; ++i)
             for (int c = 0; c < 256; c += 64) __builtin_prefetch(rows[i] + c, 0, 3);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
 #endif
         for (int i = 0; i < n; ++i) {
@@ -1081,7 +1135,7 @@ namespace NNUE {
     // Rebuild one perspective's accumulator from scratch into `acc`.
     static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
         const int ksq = kingSquare(b, p);
-        const int block = s19Block(b.mailbox, p);
+        const int block = s19Block(b.pieceBB, p);
         const S19Pos pos = s19MakePos(b.mailbox);
         int16_t* accs[S19_MAX_ROWS];
         const int8_t* rows[S19_MAX_ROWS];
@@ -1093,7 +1147,6 @@ namespace NNUE {
             if (pc == EMPTY) continue;
             rows[n] = s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             accs[n] = acc; add[n++] = 1;
-            for (int c = 0; c < 256; c += 64) __builtin_prefetch(rows[n - 1] + c, 0, 3);
         }
         int idx[1024];
         int m = s19PairIndices(pos, p, ksq, idx, 1024);
@@ -1101,6 +1154,8 @@ namespace NNUE {
             rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
             accs[n] = acc; add[n++] = 1;
         }
+        for (int i = 0; i < n; ++i) __builtin_prefetch(rows[i], 0, 3), __builtin_prefetch(rows[i] + 64, 0, 3),
+                                    __builtin_prefetch(rows[i] + 128, 0, 3), __builtin_prefetch(rows[i] + 192, 0, 3);
         S19Tuple tuples[512];
         const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512);
         m = s19TupleIndices(tuples, t, b.mailbox, p, ksq, idx);
@@ -1161,11 +1216,17 @@ namespace NNUE {
         bool full[2];
         for (int p = 0; p < 2; ++p)
             full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
-                      s19Block(pre.mb, p) != s19Block(b.mailbox, p);
+                      s19Block(pre.pbb, p) != s19Block(b.pieceBB, p);
 
         // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
         // exactly what a threat index is made of) in one sort per side, and only the keys that
         // really changed are turned into feature indices, once per perspective.
+        S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
+        int pairBeforeN = 0, pairAfterN = 0;
+        if (pawnMoved) {
+            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL);
+            pairAfterN = s19PairTuples(posAfter, pairAfter, S19_MAX_LOCAL);
+        }
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
         if (!full[0] || !full[1]) {
@@ -1178,8 +1239,6 @@ namespace NNUE {
             k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
-            std::sort(keysBefore, keysBefore + keyBeforeN);
-            std::sort(keysAfter, keysAfter + keyAfterN);
         }
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
@@ -1193,7 +1252,7 @@ namespace NNUE {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
-            const int block = s19Block(pre.mb, p);
+            const int block = s19Block(pre.pbb, p);
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             };
@@ -1214,22 +1273,25 @@ namespace NNUE {
                 push(psqRow(rookPiece, rookTo), 1);
             }
             if (pawnMoved) {
-                int pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
-                const int n1 = s19PairIndices(posBefore, p, ksq, pairBefore, S19_MAX_LOCAL);
-                const int n2 = s19PairIndices(posAfter, p, ksq, pairAfter, S19_MAX_LOCAL);
+                auto pairRow = [&](const S19Pair& q) {
+                    return s19->pairW +
+                           (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
+                };
                 int i = 0, j = 0;
-                while (i < n1 || j < n2) {
-                    if (j < n2 && (i >= n1 || pairAfter[j] < pairBefore[i]))
-                        push(s19->pairW + (size_t)(pairAfter[j++] - S19_PAIR_BASE) * S19_L, 1);
-                    else if (i < n1 && (j >= n2 || pairBefore[i] < pairAfter[j]))
-                        push(s19->pairW + (size_t)(pairBefore[i++] - S19_PAIR_BASE) * S19_L, 0);
+                while (i < pairBeforeN || j < pairAfterN) {
+                    int cmp;
+                    if (i >= pairBeforeN) cmp = 1;
+                    else if (j >= pairAfterN) cmp = -1;
+                    else cmp = (int)s19PairKey(pairBefore[i]) - (int)s19PairKey(pairAfter[j]);
+                    if (cmp < 0)      { push(pairRow(pairBefore[i++]), 0); }
+                    else if (cmp > 0) { push(pairRow(pairAfter[j++]), 1); }
                     else { ++i; ++j; }
                 }
             }
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
             auto threatRow = [&](uint32_t key) {
-                const int index = s19ThreatIndex(p, (int)(key >> 16), (int)((key >> 6) & 63),
-                                                 (int)(key & 63), (int)((key >> 12) & 15), orient);
+                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
+                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
                 return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
             };
             int i = 0, j = 0;
@@ -1420,6 +1482,39 @@ namespace NNUE {
     // 127 and the weights at most 128, so the pairwise sums cannot saturate: the byte multiply and
     // add (VPMADDUBSW / PMADDUBSW) is exact here, and the horizontal reduce happens once per row.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    // AVX-512 VNNI does the byte multiply and the pairwise add in one instruction (VPDPBUSD), so
+    // the first layer is 16 of them per row instead of 32+32+32 AVX2 ops. This CPU has it; the
+    // runtime check keeps the AVX2 path for machines that do not.
+    // GCC 12 invents an uninitialised temporary while inlining the AVX-512 shuffles (a known false
+    // positive), so the two kernels below are compiled with that one warning off.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuninitialized"
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static void s19Fc0AllVNNI(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n) {
+        for (int o = 0; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * S19_L;
+            __m512i acc = _mm512_setzero_si512();
+            for (int j = 0; j < S19_L; j += 64)
+                acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512((const void*)(x + j)),
+                                               _mm512_loadu_si512((const void*)(row + j)));
+            out[o] = bias[o] + _mm512_reduce_add_epi32(acc);
+        }
+    }
+    // One input vector (64 bytes) and one weight vector, so a whole row is a single VPDPBUSD.
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static void s19Fc1AllVNNI(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
+        for (int o = 0; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * k;
+            __m512i acc = _mm512_setzero_si512();
+            for (int j = 0; j < k; j += 64)
+                acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512((const void*)(in + j)),
+                                               _mm512_loadu_si512((const void*)(row + j)));
+            out[o] = bias[o] + _mm512_reduce_add_epi32(acc);
+        }
+    }
+#pragma GCC diagnostic pop
     // All 32 rows in one call: the per-row version pays the (target-attributed, so not inlined)
     // call 32 times per evaluation, which is a few hundred cycles of pure overhead.
     __attribute__((target("avx2")))
@@ -1512,7 +1607,9 @@ namespace NNUE {
         int32_t l0[S19_L2];
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         const int fc0Variant = s19Fc0Variant();
-        if (fc0Variant == 2) {
+        if (s19HasVNNI()) {
+            s19Fc0AllVNNI(st->fc0w, x, st->fc0b, l0, S19_L2);
+        } else if (fc0Variant == 2) {
             s19Fc0AllAVX2(st->fc0w, x, st->fc0b, l0, S19_L2);
         } else
         for (int o = 0; o < S19_L2; ++o) {
@@ -1534,6 +1631,11 @@ namespace NNUE {
         for (int i = 0; i < S19_L2; ++i) { in1[i] = sq0[i]; in1[S19_L2 + i] = cl0[i]; }
 
         int32_t l1[S19_L3];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasVNNI())
+            s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+        else
+#endif
         for (int o = 0; o < S19_L3; ++o) {
             const int8_t* NN_RESTRICT row = &st->fc1w[o * 2 * S19_L2];
             int32_t sum = st->fc1b[o];
@@ -1552,6 +1654,14 @@ namespace NNUE {
         for (int i = 0; i < S19_L3; ++i) { in2[2 * S19_L2 + i] = sq1[i]; in2[2 * S19_L2 + S19_L3 + i] = cl1[i]; }
 
         int32_t fc2 = st->fc2b;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasVNNI()) {
+            const int32_t bias = 0;
+            int32_t out1 = 0;
+            s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+            fc2 = st->fc2b + out1;
+        } else
+#endif
         for (int j = 0; j < 2 * S19_L2 + 2 * S19_L3; ++j) fc2 += (int32_t)st->fc2w[j] * (int32_t)in2[j];
         const int32_t fwdOut = fc2 + (l0[S19_L2 - 2] - l0[S19_L2 - 1]);   // skip term
         constexpr int64_t multiplier = 600;
