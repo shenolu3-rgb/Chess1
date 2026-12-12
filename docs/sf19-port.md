@@ -261,7 +261,11 @@ were swapped in the output layer.
 | one full refresh | — | 10.1 µs | **4.9 µs** |
 
 So the port went from **7.9x slower than the shipped net to 2.5x** (490k / 194k nps), with `bench 12` still exactly
-2,378,871 nodes on the Renegade net (then) and every exactness check unchanged. `./engine sf19speed <net>`
+2,378,871 nodes on the Renegade net (then) and every exactness check unchanged. The register-blocked
+row kernel and the 2 MB weight pages in `stockfish-gap.md` took it further: **497k nps on the
+Renegade net and 270k on the Stockfish net, i.e. 1.84x**, with `bench 12` still 1,703,464 / 2,091,486
+nodes. That is the number that matters here, because it is the same network Stockfish master runs at
+804k nps on the same box. `./engine sf19speed <net>`
 is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
 batch of rows, the two enumerations, one index mapping and a full refresh.
 
