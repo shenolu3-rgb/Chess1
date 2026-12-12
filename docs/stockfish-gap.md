@@ -212,6 +212,21 @@ plain pages silently.
 Prefetch tuning was redone for the new kernel and left alone: 1 line per row 7.69 s, 2 lines 7.64 s,
 4 lines 7.62 s, 8 lines 7.84 s, all 16 lines 8.02 s (single runs, +-0.15 s). Four lines per row stays.
 
+**What it was worth, measured:** 400 games at 30 ms/move against the previous build, same net, same
+openings: **W30 D357 L13, 52.1 %, +14.8 Elo [+3.7, +25.9]** -- the first change since round 3 whose
+interval excludes zero, and it came entirely from speed, not from any search change.
+
+### The row path is now within ~20 % of this machine's memory ceiling
+
+A separate microbenchmark on the same box, reading random 1 KB rows out of a 138 MB buffer: 8 rows in
+flight 4.8 GB/s, 16 rows in flight 4.9 GB/s, pure streaming 12.4 GB/s. The engine applies its 50.4 M
+rows in 7.7 s = **6.5 GB/s**, i.e. it is already beating what a naive random-row loop manages and is
+within about 20 % of the streaming number. **The remaining row cost is the amount of data, not the
+way it is fetched**: 26.6 rows per update, of which 7 are refreshes forced by the architecture (a
+king move to another bucket or a capture that changes the psq material block invalidates every psq
+index of that perspective, and a flat accumulator cannot rebuild only the psq half). Stockfish pays
+the same refresh; the difference is that its accumulator is split into a psqt half and a threat half.
+
 ### Pawn history (-5.2 Elo, reverted)
 
 Stockfish's `[pawn structure][piece][to]` history was implemented exactly (the 8192-entry structure

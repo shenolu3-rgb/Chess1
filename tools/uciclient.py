@@ -12,7 +12,9 @@ import queue, subprocess, threading, time
 class UCI:
     def __init__(self, path, options=None, av=None, startup_timeout=60.0, ready_timeout=120.0):
         self.path = path
-        args = [path] + (av or ["uci"])
+        # No arguments by default: the protocol handshake below sends "uci" over stdin, and Stockfish
+        # reads argv[1] as a NNUE file name -- passing "uci" made it exit at startup.
+        args = [path] + (av or [])
         self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.q = queue.Queue()
