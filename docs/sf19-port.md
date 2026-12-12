@@ -241,15 +241,15 @@ were swapped in the output layer.
 
 | | Renegade (unchanged) | Stockfish 19, first working port | Stockfish 19, now |
 |---|---|---|---|
-| `bench 12` time | 4.7 s | 48.0 s | **12.1 s** |
-| nodes/second | 502–508k | 44.8k | **176k** |
+| `bench 12` time | 4.8 s | 48.0 s | **12.1 s** |
+| nodes/second | 496–499k | 44.8k | **178k** (three runs: 178, 178, 183) |
 | accumulator updates per run | — | 6,697,465 | **1,979,162** |
 | rebuilds (full refresh) per run | — | 558,192 | **321,151** |
-| one evaluation | ~0.3 µs | 1.68 µs | **1.22 µs** |
-| one make+unmake (eager) | — | 4.89 µs | **2.98 µs** |
-| one full refresh | — | 10.1 µs | **4.94 µs** |
+| one evaluation | ~0.3 µs | 1.68 µs | **1.18 µs** |
+| one make+unmake (eager) | — | 4.89 µs | **2.95 µs** |
+| one full refresh | — | 10.1 µs | **4.9 µs** |
 
-So the port went from **7.9x slower than the shipped net to 2.8x**, with `bench 12` still exactly
+So the port went from **7.9x slower than the shipped net to 2.8x** (498k / 178k nps), with `bench 12` still exactly
 2,378,871 nodes on the Renegade net and every exactness check unchanged. `./engine sf19speed <net>`
 is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
 batch of rows, the two enumerations, one index mapping and a full refresh.
@@ -276,8 +276,9 @@ more of them in flight:
    The prefetches are issued while the diff is still being computed, and both perspectives go into
    the same batch, so the second perspective's work overlaps the first's misses. Four cache lines
    per row measured best; one was clearly worse, eight the same.
-5. **The transform is vectorised** (1024 clamps and multiplies per position) and the layer-stack and
-   material lookups use popcounts instead of walking the mailbox. Evaluation went 1.83 -> 1.22 µs.
+5. **The transform is vectorised** (1024 clamps and multiplies per position), all 32 rows of the
+   first layer go through one call instead of 32, and the layer-stack and material lookups use
+   popcounts instead of walking the mailbox. Evaluation went 1.83 -> 1.18 µs.
 6. **Refreshes got cheaper and rarer**: 10.1 -> 5.0 µs (batched rows) and 558k -> 321k per run
    (because a move whose child is never evaluated does not need its rebuild either).
 
@@ -347,6 +348,14 @@ So the default stays Renegade. Two things would change it, in this order: the re
 accumulator speed listed above, and a match at longer time controls (the deficit is per *node*, so it
 does not shrink with more time — but the net's +81 at equal nodes does start to matter once the node
 ratio is closer to 2x).
+
+A third attempt, killed after 62 games, is worth recording as a trap rather than a result: at
+50 ms/move with adjudication at 600 cp for 6 plies, A scored 78%. That number is an artefact. The
+two networks convert their internal units to centipawns with *different* scales (this port's
+`s19CpScale` table is fitted to Stockfish's, the Renegade one is its own), so "ahead by 600" does not
+mean the same thing for both sides, and the adjudicator was mostly reading that difference. The block
+that had already finished, with A as white, scored 78%; the first two games of the block with A as
+black were losses. Adjudicate on material or on tablebase results, or not at all.
 
 A note on the harness, since it changes what a future run means: a game count larger than the number
 of openings used to replay each game in the *same* colours (the colour alternated every game, not

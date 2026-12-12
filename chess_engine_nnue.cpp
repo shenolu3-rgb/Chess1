@@ -1420,19 +1420,25 @@ namespace NNUE {
     // 127 and the weights at most 128, so the pairwise sums cannot saturate: the byte multiply and
     // add (VPMADDUBSW / PMADDUBSW) is exact here, and the horizontal reduce happens once per row.
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    // All 32 rows in one call: the per-row version pays the (target-attributed, so not inlined)
+    // call 32 times per evaluation, which is a few hundred cycles of pure overhead.
     __attribute__((target("avx2")))
-    static int32_t s19Fc0RowAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
-        __m256i acc = _mm256_setzero_si256();
+    static void s19Fc0AllAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n) {
         const __m256i ones = _mm256_set1_epi16(1);
-        for (int j = 0; j < S19_L; j += 32) {
-            const __m256i wv = _mm256_loadu_si256((const __m256i*)(w + j));
-            const __m256i xv = _mm256_loadu_si256((const __m256i*)(x + j));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones));
+        for (int o = 0; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * S19_L;
+            __m256i acc = _mm256_setzero_si256();
+            for (int j = 0; j < S19_L; j += 32) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i*)(row + j));
+                const __m256i xv = _mm256_loadu_si256((const __m256i*)(x + j));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones));
+            }
+            __m128i r = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+            out[o] = bias[o] + _mm_cvtsi128_si32(r);
         }
-        __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
-        s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
-        return _mm_cvtsi128_si32(s);
     }
     __attribute__((target("ssse3")))
     static int32_t s19Fc0RowSSSE3(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
@@ -1506,11 +1512,12 @@ namespace NNUE {
         int32_t l0[S19_L2];
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         const int fc0Variant = s19Fc0Variant();
+        if (fc0Variant == 2) {
+            s19Fc0AllAVX2(st->fc0w, x, st->fc0b, l0, S19_L2);
+        } else
         for (int o = 0; o < S19_L2; ++o) {
             const int8_t* row = &st->fc0w[o * S19_L];
-            const int32_t dot = fc0Variant == 2 ? s19Fc0RowAVX2(row, x)
-                              : fc0Variant == 1 ? s19Fc0RowSSSE3(row, x)
-                              : s19Fc0Row(row, x);
+            const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
             l0[o] = st->fc0b[o] + dot;
         }
 #else
