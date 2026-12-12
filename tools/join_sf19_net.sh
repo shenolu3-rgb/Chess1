@@ -3,7 +3,8 @@
 # The parts exist because GitHub refuses files over 100 MB; concatenating them must reproduce the
 # blob whose sha256 names the file.
 set -e
-OUT=${1:-/tmp/nn-6abd563d6cfa.nnue}
+# Default: next to the engine, which is where the engine looks for its default network.
+OUT=${1:-nn-6abd563d6cfa.nnue}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 git show origin/main:nn-6abd563d6cfa.part_aa > "$TMP/aa"

@@ -190,7 +190,9 @@ The engine now loads both network families. Nothing in the engine decides by fil
 reads the first word of the file, and `0x6A448AFA` means "Stockfish container" (the architecture
 hash is checked next, so an incompatible future network is rejected with a message instead of
 producing nonsense). The Renegade path, the 768-input path and the default network are untouched —
-`bench 12` is still exactly 2,378,871 nodes.
+`bench 12` node counts did not move while the port was being built (2,378,871 on the Renegade net,
+2,424,875 on this one); the search work in `stockfish-gap.md` later moved both, to 1,703,464 and
+2,091,486, which is the search tree shrinking and not the evaluation changing.
 
     ./engine bench 12 <file.nnue>                       # bench with another network
     setoption name EvalFile value <file.nnue>           # or select it at run time
@@ -228,8 +230,8 @@ the material block, in which case that perspective is rebuilt from scratch.
 | the six recorded acceptance values (+206/+2529/+1252/+14/+1570/−2542) | **exact** |
 | `nnuecheck <net> 2`, 7 positions, every make/unmake/null move | **PASS, 0 mismatches** |
 | `nnuecheck <net> 3`, 890k accumulator comparisons, perft(3) unchanged | **PASS, 0 mismatches** |
-| `bench 12` on the shipped Renegade net | **2,378,871 (unchanged)** |
-| `bench 12` with the Stockfish net | **2,424,875** (was 2,150,679 before the centipawn-scale fix below) |
+| `bench 12` on the shipped Renegade net | **2,378,871 (unchanged)** → 1,703,464 after the search round |
+| `bench 12` with the Stockfish net | **2,424,875** (was 2,150,679 before the centipawn-scale fix below) → 2,091,486 after the search round |
 
 The centipawn scale is a table indexed by a material count, and the count is the starting material's
 worth of pieces (16 pawns + 8 minors*3 + 4 rooks*5 + 2 queens*9 = 78). A promotion breaks it: a third
@@ -259,7 +261,7 @@ were swapped in the output layer.
 | one full refresh | — | 10.1 µs | **4.9 µs** |
 
 So the port went from **7.9x slower than the shipped net to 2.5x** (490k / 194k nps), with `bench 12` still exactly
-2,378,871 nodes on the Renegade net and every exactness check unchanged. `./engine sf19speed <net>`
+2,378,871 nodes on the Renegade net (then) and every exactness check unchanged. `./engine sf19speed <net>`
 is the profiler that produced the numbers above; it separates the evaluation, the snapshot, one
 batch of rows, the two enumerations, one index mapping and a full refresh.
 
@@ -320,7 +322,7 @@ built and all measured. The result is worth writing down, because it corrects th
 
 The split accumulator was not a guess: it was implemented to the point of passing `nnuecheck 2`,
 `nnuecheck 3` and `nnuelazy` with every evaluation bit-identical, at **17% fewer rows per update**
-(27.3 -> 22.7) and the same 2,424,875 `bench` nodes, and it still did not beat its own baseline by
+(27.3 -> 22.7) and the same `bench` node count, and it still did not beat its own baseline by
 anything a 4x-interleaved timing could resolve. Two conclusions follow, and they are the useful
 result of the round:
 
@@ -392,11 +394,10 @@ The 400-game run is the one that answers the question the smaller runs could onl
 measured above (+40..+60 Elo for A in the controls) would have to be wrong by more than that to hide
 an edge.
 
-So the default stays Renegade, and now it stays there on a measured level result rather than on an
-underpowered one. The Stockfish net remains fully supported and is one option away
-(`setoption name EvalFile value <path>`); what would change the default is accumulator work worth
-more than the 8% noise floor, which on this hardware means the architectural list above, not another
-row-removal trick.
+**The default was then flipped to this net anyway**, as a deliberate choice rather than a measured
+win: it is the stronger evaluator per node (+81 at equal nodes), so every improvement in this engine's
+node rate is worth more with it loaded than with Renegade. Renegade stays as the automatic fallback
+when the file is not present, and either can be chosen with `setoption name EvalFile value <path>`.
 
 | SF19 vs Renegade, after the VNNI round (two matches in parallel) | 120 | 30 ms/move, 100-ply cap, paired | **W10 D87 L23 = 44.6%** | **−37.8 [−70.5, −5.7]** |
 | the same, one match at a time | 100 | 30 ms/move, 100-ply cap, paired | **W4 D88 L8 = 48.0%** | **−13.9 [−37.5, +9.5]** |

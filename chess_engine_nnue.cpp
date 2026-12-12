@@ -1909,8 +1909,13 @@ namespace NNUE {
         size_t slash = executable.find_last_of("/\\");
         string err;
         string dir = slash == string::npos ? "" : executable.substr(0, slash+1);
-        // Prefer the requested Renegade net, while retaining the original as fallback.
-        for (const string& candidate : {dir + "renegade-net-36.bin", dir + "nnue_512.bin",
+        // The default is Stockfish's own dev network (built once by tools/join_sf19_net.sh, which
+        // writes it next to the engine); the shipped Renegade net is the fallback, then the older
+        // 512-net. A 400-game match at 30 ms/move put the two level (-5.2 Elo, CI -18..+8), so which
+        // one is the default is a choice; the Stockfish net is the default because it is the stronger
+        // evaluator per node, so it is the one that gains most from a faster node rate.
+        for (const string& candidate : {dir + "nn-6abd563d6cfa.nnue", string("nn-6abd563d6cfa.nnue"),
+                                        dir + "renegade-net-36.bin", dir + "nnue_512.bin",
                                         string("renegade-net-36.bin"), string("nnue_512.bin")})
             if (load(candidate, err)) { msg = "NNUE loaded from " + candidate; return true; }
         msg = "NNUE not loaded (" + err + "); using classical evaluation";
@@ -2630,6 +2635,7 @@ struct TTEntry {
     int8_t depth = -1;
     uint8_t flag = 0;
     uint16_t age = 0;
+    uint8_t pv = 0;         // this position has been searched with a full window (Stockfish's ttPv)
     int16_t eval = 32767;   // cached raw static eval of this position (32767 = none); costs no extra memory (struct padding)
 };
 const int EVAL_NONE = 32767;
@@ -2659,7 +2665,7 @@ inline TTEntry* probeTT(uint64_t key){ return &TT[key & ttMask]; }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
 inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[key & ttMask]); }
 
-inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE){
+inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
     TTEntry& e = TT[key & ttMask];
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
@@ -2668,6 +2674,7 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || e.key != key) e.best = best;
         if (eval != EVAL_NONE || e.key != key) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
+        if (pv || e.key != key) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
         e.key = key; 
         e.depth = (int8_t)(depth > 127 ? 127 : depth); 
         e.score = score; 
@@ -2933,8 +2940,6 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (inCheck && !hasLegalMove(b)) return -MATE_VALUE + ply;
         return 0;
     }
-    // Stand pat is illegal in stalemate, including when it would cause a cutoff.
-    if (!inCheck && !hasLegalMove(b)) return 0;
     int standPat = -INF_SCORE;
     
     uint64_t key = ttKey(b);
@@ -2988,8 +2993,24 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (score > alpha) alpha = score;
     }
     
-    if (inCheck && legalCount == 0) return -MATE_VALUE + ply;
-    
+    if (legalCount == 0) {
+        if (inCheck) return -MATE_VALUE + ply;
+        // Not in check, and captures-only generation found nothing legal: NOT a stalemate, just a
+        // quiet position. Stalemate needs a full legal-move test, which is only worth paying when
+        // the side to move could actually be stuck -- king and pawns only, with every pawn blocked.
+        // Up front, unconditionally, that test was a move generation plus a make/unmake per
+        // candidate on the majority of qsearch nodes; this is the same gate Stockfish uses.
+        const int us = b.side;
+        const bool kingAndPawnsOnly =
+            !(b.pieceBB[makePiece(us, PT_KNIGHT)] | b.pieceBB[makePiece(us, PT_BISHOP)] |
+              b.pieceBB[makePiece(us, PT_ROOK)]   | b.pieceBB[makePiece(us, PT_QUEEN)]);
+        if (kingAndPawnsOnly) {
+            const Bitboard ourPawns = b.pieceBB[makePiece(us, PT_PAWN)];
+            const Bitboard pushTo   = (us == WHITE) ? (ourPawns << 8) : (ourPawns >> 8);
+            if (!(pushTo & ~b.allBB) && !hasLegalMove(b)) return 0;
+        }
+    }
+
     int flag = (alpha <= origAlpha) ? TT_ALPHA : TT_EXACT;
     storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw);
     return alpha;
@@ -3022,6 +3043,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     TTEntry* tte = probeTT(key);
     Move ttMove = NO_MOVE;
     bool ttHit = (tte->key==key);
+    // "This position has been on a PV": our own call is a PV node, or the table remembers one. Used
+    // to reduce more in nodes a PV has already been through, and to extend earlier when singular.
+    bool ttPv = pvNode || (ttHit && tte->pv != 0);
     int ttDepthV = ttHit ? (int)tte->depth : -1;
     int ttFlagV = ttHit ? (int)tte->flag : 0;
     int ttScoreV = ttHit ? scoreFromTT(tte->score, ply) : 0;
@@ -3050,6 +3074,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Raw static eval: reuse the one cached in the TT when present (saves a network evaluation), then apply the 50-move scaling.
     int evalRaw = (ttHit && tte->eval != EVAL_NONE) ? (int)tte->eval : evaluate(b);
+    // Stockfish's "TT refinement": record that this position is on a PV before it is searched, so its
+    // children inherit ttPv instead of finding an empty slot.
+    if (!ttHit && pvNode) storeTT(key, -1, 0, TT_ALPHA, NO_MOVE, evalRaw, 1);
     int rawEval = scaleEval(evalRaw, b);
     int staticEval = rawEval;
     int corrIdx = corrIndex(b);
@@ -3060,8 +3087,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
 
     // Use the TT score as a better evaluation estimate when its bound points the right way.
+    // NOTE: this must ask whether the position was in the table *before* the refinement write above,
+    // not whether the slot now holds our key -- the refinement entry is an ALPHA bound of score 0 at
+    // depth -1, and reading that as a bound would drag every uncached PV node's eval to zero.
     int eval = staticEval;
-    if (!inCheck && !hasExcluded && tte->key==key) {
+    if (!inCheck && !hasExcluded && ttHit) {
         int ttS = scoreFromTT(tte->score, ply);
         if (abs(ttS) < MATE_THRESHOLD &&
             (tte->flag==TT_EXACT || (tte->flag==TT_BETA && ttS > eval) || (tte->flag==TT_ALPHA && ttS < eval)))
@@ -3088,7 +3118,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Null Move Pruning
     // Skip the null move when the TT already says this node is (probably) below beta.
-    bool ttSaysFailLow = (tte->key==key && tte->flag==TT_ALPHA && tte->depth >= depth-3 &&
+    bool ttSaysFailLow = (ttHit && tte->flag==TT_ALPHA && tte->depth >= depth-3 &&
                           scoreFromTT(tte->score, ply) < beta);
     if (allowNull && !inCheck && !pvNode && !hasExcluded && depth>=3 && ply>0 && hasNonPawnMaterial(b,b.side) &&
         eval>=beta && !ttSaysFailLow) {
@@ -3189,7 +3219,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
-        if (ply > 0 && !hasExcluded && depth >= 8 && ttHit && m == ttMove && ttFlagV != TT_ALPHA &&
+        if (ply > 0 && !hasExcluded && depth >= (ttPv ? 6 : 8) && ttHit && m == ttMove && ttFlagV != TT_ALPHA &&
             ttDepthV >= depth-3 && abs(ttScoreV) < MATE_THRESHOLD && ply < MAXPLY-2) {
             int sBeta = ttScoreV - 2*depth;
             excludedMove[ply] = m;
@@ -3244,6 +3274,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 if (pvNode) reduction--;
                 if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
                 if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
+                if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
                 if (!improving) reduction++;
                 if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
                 if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
@@ -3330,7 +3361,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
     // A search over only selected root moves is not a valid bound for the full position.
     if (!(ply == 0 && restrictRootMoves))
-        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw);
+        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
 
     return bestScore;
 }
@@ -4013,7 +4044,7 @@ void uciLoop(string pending = "") {
             cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
-            cout << "option name EvalFile type string default renegade-net-36.bin" << endl;
+            cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
             cout << "info string " << (NNUE::enabled ? "NNUE active: " + NNUE::loadedPath : "NNUE inactive: classical evaluation") << endl;
             cout << "uciok" << endl;
         } else if (token == "isready") {

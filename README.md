@@ -16,9 +16,10 @@ make syzygy         # with Syzygy tablebase support (needs Fathom's tbprobe.c/.h
 That is `g++ -O3 -std=c++17 -pthread -Wall -Wextra`. The engine builds warning-free and runs
 clean under `-fsanitize=address,undefined`.
 
-> **Keeping the network and book next to the binary.** `renegade-net-36.bin` and `book.bin` are
-> looked up in the executable's directory first, then in the working directory. Use
-> `setoption name EvalFile value <path>` to load a different network.
+> **Keeping the network and book next to the binary.** `nn-6abd563d6cfa.nnue` (the default),
+> `renegade-net-36.bin` (the fallback) and `book.bin` are looked up in the executable's directory
+> first, then in the working directory. Use `setoption name EvalFile value <path>` to load a
+> different network.
 
 On Windows, also link with `/STACK:8388608` — the search needs up to ~0.9 MB of stack and
 MSVC's `std::thread` defaults to 1 MB.
@@ -30,8 +31,14 @@ MSVC's `std::thread` defaults to 1 MB.
 ./engine uci        # UCI mode
 ```
 
-It loads `renegade-net-36.bin` automatically. Without a network it falls back to the classical
-evaluator and says so on stderr.
+It loads `nn-6abd563d6cfa.nnue` if that file is next to the binary, otherwise `renegade-net-36.bin`.
+The Stockfish net is not tracked in git (138 MB): build it once with
+
+```bash
+./tools/join_sf19_net.sh          # writes nn-6abd563d6cfa.nnue next to the engine, verifies sha256
+```
+
+Without either file it falls back to the classical evaluator and says so on stderr.
 
 ## Verification
 
@@ -43,20 +50,21 @@ make test
                                            # accumulators must equal a from-scratch recompute,
                                            # and the perft(3) counts must match
 ./engine nnuelazy  renegade-net-36.bin     # 300k random make/unmake/null/eval operations in lazy mode
-./engine bench 12                          # fixed node count: 2,378,871 (must not change)
+./engine bench 12                          # fixed node count: 1,703,464 (must not change)
 ./engine nnuetest  <net> <vectors.txt>     # compare against reference evaluations
-./engine bench 12 <net>                    # the same bench with another network (2424875 with the SF19 net)
+./engine bench 12 <net>                    # the same bench with another network (2091486 with the SF19 net)
 ./engine nnuecheck <sf19-net> 3            # the same accumulator check, on a Stockfish 19 network
 ./engine sf19eval <sf19-net> <fen...>      # Stockfish's own internal-unit value for a position
 ./engine sf19speed <sf19-net>              # cost of one evaluation vs one make/unmake
 ./engine randfen 200 8 7 > /tmp/opens.txt  # random positions, for a match that is not 4 games
 ```
 
-Two network families are supported: the shipped Renegade network (the default) and, when the file
-says so in its header, Stockfish 19's own container (`*.nnue`). The Stockfish family is the stronger
+Two network families are supported: Stockfish 19's own container (`*.nnue`, the default when the
+file is present) and the shipped Renegade network (the fallback). The Stockfish family is the stronger
 evaluator at a fixed node budget (about +81 Elo at 3000 nodes/move) but needs 2.5x the time per node,
 so at *equal time* the two are level: 400 self-play games at 30 ms/move gave 49.2% for the Stockfish
-net (-5.2 Elo, 95% CI -18.2..+7.7), which is why the default stays Renegade. Both are
+net (-5.2 Elo, 95% CI -18.2..+7.7). It is the default anyway, because it is the stronger evaluator per
+node and therefore the one that gains from the node-rate work. Both are
 single-threaded by default;
 `setoption name Threads value N` starts N-1 helpers that share the transposition table. Loading a Stockfish network never
 changes the default: `setoption name EvalFile value <file>` or `bench 12 <file>` selects it.
@@ -124,7 +132,7 @@ of games.
 | `Hash` | 96 | MB, rounded down to a power-of-two entry count |
 | `Ponder` | false | pondering is driven by `go ponder` / `ponderhit` |
 | `UseNNUE` | true | false = classical evaluation |
-| `EvalFile` | `renegade-net-36.bin` | any supported network file |
+| `EvalFile` | `nn-6abd563d6cfa.nnue` | any supported network file; falls back to `renegade-net-36.bin` |
 | `SyzygyPath` | — | only present in `make syzygy` builds |
 
 `info` lines carry `depth seldepth score nodes nps hashfull time pv`, with a PV reconstructed from
