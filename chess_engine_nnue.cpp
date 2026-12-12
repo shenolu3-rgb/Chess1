@@ -2985,7 +2985,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     if (ply > selDepth) selDepth = ply;
     nodeCount++;
     if (nodeLimit && nodeCount >= nodeLimit) { stopFlag = true; return 0; }
-    if ((nodeCount & 2047)==0) checkTime();
+    if ((nodeCount & 511)==0) checkTime();   // every ~512 nodes: at 270k nps that is 1.9 ms
     if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
@@ -3072,7 +3072,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
 int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, bool cutNode = false){
     if (stopFlag) return 0;
     if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
-    if ((nodeCount & 2047)==0) checkTime();
+    if ((nodeCount & 511)==0) checkTime();   // every ~512 nodes: at 270k nps that is 1.9 ms
     if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
