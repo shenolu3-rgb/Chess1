@@ -473,8 +473,8 @@ namespace NNUE {
     };
     static S19Net* s19 = nullptr;
     static bool isSf19 = false;
-    static uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0, s19StatMoves = 0,
-                s19StatRows = 0;
+    static thread_local uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0,
+                s19StatMoves = 0, s19StatRows = 0;
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
 
     // Stockfish numbers pieces 8*colour + type + 1 with the pawn at 1; this engine uses
@@ -1670,7 +1670,11 @@ namespace NNUE {
     }
     // Internal units -> the engine's centipawns.
     static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
-        const int32_t scale = s19CpScale[s19Material(mb, pbb)];
+        // The weights below add up to at most 78 for the starting material, but a promotion adds a
+        // piece without removing a pawn's worth of weight (a third queen is +9), which would index
+        // past the table. Stockfish clamps the material count to 78 before this fit, so clamp too.
+        const int matIdx = s19Material(mb, pbb);
+        const int32_t scale = s19CpScale[matIdx < 17 ? 17 : (matIdx > 78 ? 78 : matIdx)];
         const int64_t v = (int64_t)value * scale;
         return (int)((v + (v >= 0 ? 32768 : -32768)) >> 16);
     }
@@ -2656,40 +2660,43 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
 inline int scoreToTT(int score,int ply){ if (score>=MATE_THRESHOLD) return score+ply; if (score<=-MATE_THRESHOLD) return score-ply; return score; }
 inline int scoreFromTT(int score,int ply){ if (score>=MATE_THRESHOLD) return score-ply; if (score<=-MATE_THRESHOLD) return score+ply; return score; }
 
-Move killers[MAXPLY][2];
-int evalStack[MAXPLY+4];
-Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
-bool rootBestValid = false;
-Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
-Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
-int history[12][64];
+// Everything from here down to `undoStack` is mutable state of one search: it is thread_local so
+// that a helper thread (UCI 'Threads') can run its own search without a lock. The transposition
+// table is the only state the threads share.
+thread_local Move killers[MAXPLY][2];
+thread_local int evalStack[MAXPLY+4];
+thread_local Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
+thread_local bool rootBestValid = false;
+thread_local Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
+thread_local Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
+thread_local int history[12][64];
 // Continuation history: how good a quiet move [piece][to] is as a reply to the previous move [prevPiece][prevTo].
-int16_t contHist[12][64][12][64];
+thread_local int16_t contHist[12][64][12][64];
 // Follow-up continuation history: same idea, but keyed on OUR previous move (two plies back).
-int16_t contHist2[12][64][12][64];
+thread_local int16_t contHist2[12][64][12][64];
 
 // Correction history: running average of (search score - static eval), keyed by side to move and pawn structure.
 // Added to the static eval inside the search (the eval function itself is untouched).
 const int CORR_SIZE = 16384, CORR_GRAIN = 256, CORR_MAX = 48 * 256;
-int16_t corrHist[2][CORR_SIZE];
+thread_local int16_t corrHist[2][CORR_SIZE];
 inline int corrIndex(const Board& b){
     uint64_t h = b.pieceBB[WP] * 0x9E3779B97F4A7C15ULL ^ (b.pieceBB[BP] * 0xC2B2AE3D27D4EB4FULL + 0x165667B19E3779F9ULL);
     h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32;
     return (int)(h & (CORR_SIZE-1));
 }
 // Capture history: how good a capture [movingPiece][to][capturedType] has been (ordering only).
-int16_t capHist[12][64][6];
+thread_local int16_t capHist[12][64][6];
 // Move excluded from the search at a given ply (singular-extension verification search).
-Move excludedMove[MAXPLY+4];
+thread_local Move excludedMove[MAXPLY+4];
 // Scratch space for ProbCut (global per-ply, so it costs no stack in the recursion).
-MoveList pcLists[MAXPLY+4];
-Undo pcUndo[MAXPLY+4];
+thread_local MoveList pcLists[MAXPLY+4];
+thread_local Undo pcUndo[MAXPLY+4];
 // Per-ply Undo storage for the two recursive search functions. An Undo holds a full copy of the
 // NNUE accumulators (6.4 KB), so keeping one on every stack frame costs ~1.3 MB at MAXPLY and can
 // overflow a 1 MB thread stack (the Windows default). Indexing by ply instead makes the frames
 // small; same-ply re-entry (razoring, the singular verification search) is safe because both
 // happen before the move loop that owns this slot at that ply.
-Undo undoStack[MAXPLY+4];
+thread_local Undo undoStack[MAXPLY+4];
 
 inline void updateCapHist(const Move& m, int depth, bool good) {
     int bonus = depth * depth;
@@ -2839,10 +2846,10 @@ inline bool hasNonPawnMaterial(const Board& b, int side){
             b.pieceBB[makePiece(side,PT_ROOK)] | b.pieceBB[makePiece(side,PT_QUEEN)]) != 0;
 }
 
-uint64_t nodeCount = 0;
-int selDepth = 0;                        // deepest ply reached in the current iteration (UCI 'seldepth')
+thread_local uint64_t nodeCount = 0;
+thread_local int selDepth = 0;                        // deepest ply reached in the current iteration (UCI 'seldepth')
 uint64_t nodeLimit = 0;
-size_t repetitionFloor = 0;
+thread_local size_t repetitionFloor = 0;   // per search: a null move raises it
 size_t rootHistorySize = 0;
 vector<Move> rootSearchMoves;
 bool restrictRootMoves = false;
@@ -2854,9 +2861,10 @@ long long timeLimitMs = 1000;           // soft limit (planned time for this mov
 long long hardLimitMs = 1000;           // hard limit: the search is stopped even in the middle of an iteration
 long long nextHardLimitMs = 0;          // set by 'go' for clock games; 0 = hard limit equals the soft limit
 bool nextSoftScaling = false;           // set by 'go' for clock games: scale the soft limit by best-move stability
-int curRootDepth = 0;                   // depth of the iteration being searched (bounds double extensions)
+thread_local int curRootDepth = 0;                   // depth of the iteration being searched (bounds double extensions)
 std::atomic<long long> searchStartTimeMs{0};
-vector<uint64_t> positionHistory;
+thread_local vector<uint64_t> positionHistory;   // per search (pushed and popped at every node)
+vector<uint64_t> rootPositionHistory;            // the game line, for a helper thread to start from
 
 inline void checkTime(){
     if (stopFlag) return;
@@ -3535,21 +3543,45 @@ void extractPV(const Board& root, vector<Move>& pv, int maxLen) {
 
 int searchMaxDepth = MAX_SEARCH_DEPTH;   // only 'bench' lowers this
 
-Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
+// ---------------------------------------------------------------------------
+// Lazy SMP. 'Threads' > 1 starts helpers on the same position; they search with a full window
+// (no aspiration), which explores a different tree from the main thread's narrow one and leaves
+// bounds in the shared table for the main thread to cut with. The main thread's own search, and
+// therefore its answer, is exactly what a single thread would do -- helpers only fill the table.
+// ---------------------------------------------------------------------------
+const int MAX_THREADS = 8;
+int searchThreads = 1;
+thread_local int threadId = 0;
+std::atomic<uint64_t> threadPublishedNodes[MAX_THREADS];
+bool softScalingActive = false;          // current search scales the soft time limit (clock games)
+inline uint64_t totalSearchNodes() {
+    uint64_t n = nodeCount;
+    for (int i = 0; i < MAX_THREADS; ++i)
+        if (i != threadId) n += threadPublishedNodes[i].load(std::memory_order_relaxed);
+    return n;
+}
+
+// Everything that has to be decided once, before any thread of a search starts.
+void prepareSearch(long long timeMs){
     ttEnsure();
-    nodeCount = 0; 
-    // NOTE: stopFlag is deliberately NOT reset here. The caller ('go' / interactive mode) resets it
-    // before starting the search; resetting it here would swallow a 'stop' that arrives early.
-    searchAge++; 
+    searchAge++;
     searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     timeLimitMs = timeMs;
     hardLimitMs = (nextHardLimitMs > timeMs) ? nextHardLimitMs : timeMs;
-    const bool softScaling = nextSoftScaling;
+    softScalingActive = nextSoftScaling;
     nextHardLimitMs = 0; nextSoftScaling = false;
-    curRootDepth = 0;
     repetitionFloor = 0;
     rootHistorySize = positionHistory.size();
-    
+    for (int i = 0; i < MAX_THREADS; ++i) threadPublishedNodes[i].store(0, std::memory_order_relaxed);
+    rootPositionHistory = positionHistory;   // helpers need the game history to see repetitions
+}
+
+Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
+    nodeCount = 0;
+    if (!isMain) positionHistory = rootPositionHistory;
+    // NOTE: stopFlag is deliberately NOT reset here. The caller ('go' / interactive mode) resets it
+    // before starting the search; resetting it here would swallow a 'stop' that arrives early.
+    curRootDepth = 0;
     for (int p=0;p<MAXPLY;p++){ killers[p][0]=NO_MOVE; killers[p][1]=NO_MOVE; }
     for (int p=0;p<MAXPLY+4;p++) { moveStack[p]=NO_MOVE; excludedMove[p]=NO_MOVE; }
     for (int pc=0;pc<12;pc++) for (int sq=0;sq<64;sq++) counterMoves[pc][sq]=NO_MOVE;
@@ -3615,7 +3647,7 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
         rootBestValid = false;
         selDepth = 0;
         curRootDepth = depth;
-        if (depth<=2) {
+        if (depth<=2 || !isMain) {
             score = negamax(board, depth, -INF_SCORE, INF_SCORE, 0, true);
         } else {
             int window = 30;
@@ -3644,6 +3676,7 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
         // move from this completed root search, not whatever happens to be in it.
         if (rootBestValid) globalBestMove = rootBestMove;
 
+        if (!isMain) { threadPublishedNodes[threadId].store(nodeCount, std::memory_order_relaxed); continue; }
         auto now = chrono::steady_clock::now();
         long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
         if (uciMode) {
@@ -3663,7 +3696,7 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
                  << " nodes " << nodeCount << " time " << elapsed << "ms" << endl;
         }
 
-        if (softScaling) {
+        if (softScalingActive) {
             // Clock game: stop earlier when the best move has been stable, later when it just changed or the score dropped.
             if (lastIterBest.from != -1 && globalBestMove == lastIterBest) stableCount++; else stableCount = 0;
             lastIterBest = globalBestMove;
@@ -3702,6 +3735,28 @@ Move searchRoot(Board& board, long long timeMs, SearchStats& stats){
         }
     }
     return globalBestMove;
+}
+
+// One search, with (Threads - 1) helpers filling the table on the way. The answer and its score are
+// the main thread's own; the helpers leave their bounds and best moves in the shared table.
+Move runSearch(Board& board, long long timeMs, SearchStats& stats){
+    prepareSearch(timeMs);
+    std::vector<std::thread> helpers;
+    const int nThreads = searchThreads < 1 ? 1 : (searchThreads > MAX_THREADS ? MAX_THREADS : searchThreads);
+    for (int i = 1; i < nThreads; ++i) {
+        helpers.emplace_back([board, i]() mutable {
+            threadId = i;
+            board.nnLazy = false;         // nothing pending: a stale pointer here belongs to another thread
+            board.nnPend.valid = false;
+            SearchStats helperStats;
+            searchRoot(board, helperStats, false);
+        });
+    }
+    Move best = searchRoot(board, stats, true);
+    for (auto& t : helpers) t.join();
+    stats.nodes = totalSearchNodes();
+    stats.nps = stats.timeMs > 0 ? ((double)stats.nodes * 1000.0 / stats.timeMs) : (double)stats.nodes;
+    return best;
 }
 
 // ============================================================================
@@ -3883,7 +3938,7 @@ void searchThreadFunc(Board board, long long budgetMs) {
         return;
     }
     
-    best = searchRoot(board, budgetMs, stats);
+    best = runSearch(board, budgetMs, stats);
     
     // If search finished extremely fast or hit depth limit while pondering
     while (ponderFlag && !stopFlag) {
@@ -3936,6 +3991,7 @@ void uciLoop(string pending = "") {
             cout << "option name SyzygyPath type string default <empty>" << endl;
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
+            cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default renegade-net-36.bin" << endl;
@@ -3972,6 +4028,11 @@ void uciLoop(string pending = "") {
                 try { mb = max(1LL, min(4096LL, stoll(value))); } catch (...) {}
                 try { ttResize((size_t)mb); cout << "info string Hash set to " << ttSizeMB() << " MB" << endl; }
                 catch (const std::exception&) { cout << "info string Hash allocation failed, keeping " << ttSizeMB() << " MB" << endl; }
+            } else if (name == "Threads") {
+                int n = 1;
+                try { n = (int)max(1LL, min((long long)MAX_THREADS, stoll(value))); } catch (...) {}
+                searchThreads = n;
+                cout << "info string Threads set to " << n << endl;
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
@@ -4203,7 +4264,7 @@ int interactiveMain() {
                 cout << "\nBook move played: " << moveToStr(best) << "\n";
             } else {
                 cout << "\nEngine is thinking (" << timeSeconds << "s)...\n";
-                best = searchRoot(board, (long long)(timeSeconds*1000.0), stats);
+                best = runSearch(board, (long long)(timeSeconds*1000.0), stats);
                 cout << "\nEngine plays: " << moveToStr(best) << "\n";
                 cout << "----------------------------------------\n";
                 cout << "Depth reached : " << stats.depth << "\n";
@@ -4542,7 +4603,7 @@ int benchMain(int depth) {
         stopFlag = false; ponderFlag = false;
         SearchStats st;
         cout.rdbuf(sink.rdbuf());
-        searchRoot(b, 1000000000LL, st);
+        runSearch(b, 1000000000LL, st);
         cout.rdbuf(oldBuf);
         totalNodes += st.nodes;
         cout << "  nodes " << st.nodes << "  depth " << st.depth << "   " << f << endl;

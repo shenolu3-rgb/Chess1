@@ -45,7 +45,7 @@ make test
 ./engine nnuelazy  renegade-net-36.bin     # 300k random make/unmake/null/eval operations in lazy mode
 ./engine bench 12                          # fixed node count: 2,378,871 (must not change)
 ./engine nnuetest  <net> <vectors.txt>     # compare against reference evaluations
-./engine bench 12 <net>                    # the same node-count bench with another network
+./engine bench 12 <net>                    # the same bench with another network (2424875 with the SF19 net)
 ./engine nnuecheck <sf19-net> 3            # the same accumulator check, on a Stockfish 19 network
 ./engine sf19eval <sf19-net> <fen...>      # Stockfish's own internal-unit value for a position
 ./engine sf19speed <sf19-net>              # cost of one evaluation vs one make/unmake
@@ -53,7 +53,8 @@ make test
 ```
 
 Two network families are supported: the shipped Renegade network (the default) and, when the file
-says so in its header, Stockfish 19's own container (`*.nnue`). Loading a Stockfish network never
+says so in its header, Stockfish 19's own container (`*.nnue`). Both are single-threaded by default;
+`setoption name Threads value N` starts N-1 helpers that share the transposition table. Loading a Stockfish network never
 changes the default: `setoption name EvalFile value <file>` or `bench 12 <file>` selects it.
 `sf19eval` prints the value in Stockfish's internal units, which is the number
 `tools/sf19_ref.cpp` and the Stockfish oracle both report, so the port can be checked bit for bit.

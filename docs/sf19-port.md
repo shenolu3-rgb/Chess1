@@ -229,6 +229,15 @@ the material block, in which case that perspective is rebuilt from scratch.
 | `nnuecheck <net> 2`, 7 positions, every make/unmake/null move | **PASS, 0 mismatches** |
 | `nnuecheck <net> 3`, 890k accumulator comparisons, perft(3) unchanged | **PASS, 0 mismatches** |
 | `bench 12` on the shipped Renegade net | **2,378,871 (unchanged)** |
+| `bench 12` with the Stockfish net | **2,424,875** (was 2,150,679 before the centipawn-scale fix below) |
+
+The centipawn scale is a table indexed by a material count, and the count is the starting material's
+worth of pieces (16 pawns + 8 minors*3 + 4 rooks*5 + 2 queens*9 = 78). A promotion breaks it: a third
+queen is +9 without a pawn going missing, so the index ran past the table and the evaluation was
+multiplied by whatever global happened to follow it. AddressSanitizer found it as a
+`global-buffer-overflow` in `s19ToCp`; Stockfish clamps the material count to 78 before the fit, and
+so does the table lookup now. That changes play in every position that contains a promoted piece,
+which is why the bench node count moved by 13% -- it is a correctness fix, not a regression.
 
 One detail worth recording, because it is invisible until it bites: the transformed feature vector
 is ordered **side to move first**, while the feature indices are computed per *colour*. Everything
@@ -360,7 +369,9 @@ accumulator speed listed above, and a match at longer time controls (the deficit
 does not shrink with more time — but the net's +81 at equal nodes does start to matter once the node
 ratio is closer to 2x).
 
-| SF19 vs Renegade, after the VNNI round | 120 | 30 ms/move, 100-ply cap, paired (60 openings, both colours) | **W10 D87 L23 = 44.6%** | **−37.8 [−70.5, −5.7]** |
+| SF19 vs Renegade, after the VNNI round (two matches in parallel) | 120 | 30 ms/move, 100-ply cap, paired | **W10 D87 L23 = 44.6%** | **−37.8 [−70.5, −5.7]** |
+| the same, one match at a time | 100 | 30 ms/move, 100-ply cap, paired | **W4 D88 L8 = 48.0%** | **−13.9 [−37.5, +9.5]** |
+| the same, after the scale fix | 100 | 30 ms/move, 100-ply cap, paired | **W10 D80 L10 = 50.0%** | **−0.0 [−30.5, +30.5]** |
 
 A third attempt, killed after 62 games, is worth recording as a trap rather than a result: at
 50 ms/move with adjudication at 600 cp for 6 plies, A scored 78%. That number is an artefact. The
@@ -369,6 +380,33 @@ two networks convert their internal units to centipawns with *different* scales 
 mean the same thing for both sides, and the adjudicator was mostly reading that difference. The block
 that had already finished, with A as white, scored 78%; the first two games of the block with A as
 black were losses. Adjudicate on material or on tablebase results, or not at all.
+
+### Where the time actually goes, and why the last stretch is expensive
+
+One number explains why the gap is hard to close: the Renegade network is 34 MB and its rows are
+served from an L3 that the whole table fits in, while this network is 138 MB in three tables and
+every accumulator row is a DRAM round trip. Measured on this box, that is 71 ns for one 1 KB row;
+25 rows per node (16 for an update plus the amortised rebuild) is 25 KB of DRAM traffic per node, and
+that is ~1.8 us of a 5.1 us node before a single instruction is executed. Renegade pays a fraction of
+it for the same reason.
+
+That number is also a *hard* wall, which is worth writing down because it looks like a software
+problem and is not: one core can keep only about a dozen cache-line misses in flight, so a stream of
+random 64-byte lines tops out near 14 GB/s however the loop is written -- which is exactly what this
+engine measures. Two independent processes on the same core (two hyperthreads, no shared data) each
+keep their full speed, 196k and 194k nodes/s against 196k for one alone. So the memory pipeline has
+room for a second stream; the search does not have room for a second *thread*:
+
+`Threads` (lazy SMP) was implemented and measured rather than assumed. Helper threads share the
+transposition table, and on one physical core they thrash each other's L1 lines, so two threads
+produced 0.95x the nodes of one (though the pair reached depth 14 where one thread reached 12, so the
+table sharing does help the tree). The option ships, defaulting to 1, because on a machine with real
+cores lazy SMP is the usual gain -- it is not a way to win on this box.
+
+What is left on the single-thread side is real but small: the refresh triggered by a king move
+re-adds every threat and pawn-pair row it already had (~40 of its ~70 rows), which a split
+accumulator would avoid at the cost of a second 4 KB save/restore per flushed move; and the threat /
+pair enumeration still costs ~1.7 us per node, most of it tuple walking that could be tightened.
 
 A note on the harness, since it changes what a future run means: a game count larger than the number
 of openings used to replay each game in the *same* colours (the colour alternated every game, not
