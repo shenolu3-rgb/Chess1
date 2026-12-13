@@ -1,0 +1,6 @@
+/engine
+/evalprobe
+*.o
+*.su
+__pycache__/
+*.pyc

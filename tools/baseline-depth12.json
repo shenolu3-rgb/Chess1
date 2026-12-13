@@ -1,0 +1,65 @@
+{
+ "startpos": {
+  "depth": 12,
+  "seldepth": 21,
+  "nodes": 113741,
+  "nps": 524152,
+  "time": 217,
+  "score": "cp 25",
+  "bestmove": "e2e4"
+ },
+ "kiwipete": {
+  "depth": 12,
+  "seldepth": 26,
+  "nodes": 184713,
+  "nps": 372405,
+  "time": 496,
+  "score": "cp -93",
+  "bestmove": "e2a6"
+ },
+ "middlegame": {
+  "depth": 12,
+  "seldepth": 23,
+  "nodes": 490560,
+  "nps": 443544,
+  "time": 1106,
+  "score": "cp 579",
+  "bestmove": "d4c6"
+ },
+ "closed": {
+  "depth": 12,
+  "seldepth": 24,
+  "nodes": 182321,
+  "nps": 495437,
+  "time": 368,
+  "score": "cp 175",
+  "bestmove": "c3d5"
+ },
+ "tactical": {
+  "depth": 12,
+  "seldepth": 29,
+  "nodes": 652658,
+  "nps": 456723,
+  "time": 1429,
+  "score": "cp -419",
+  "bestmove": "c4c5"
+ },
+ "endgame": {
+  "depth": 12,
+  "seldepth": 23,
+  "nodes": 103294,
+  "nps": 641577,
+  "time": 161,
+  "score": "cp 99",
+  "bestmove": "b4f4"
+ },
+ "rook endgame": {
+  "depth": 12,
+  "seldepth": 18,
+  "nodes": 87887,
+  "nps": 720385,
+  "time": 122,
+  "score": "cp 426",
+  "bestmove": "e1e2"
+ }
+}
