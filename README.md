@@ -48,7 +48,7 @@ position fen 8/7P/3k1K2/8/8/8/8/8 w - - 1 98
 go movetime 1000
 ```
 
-Look for `Syzygy: detected up to 5 pieces`, `Syzygy root DTZ`, `tbhits 1`
+Look for `Syzygy: detected up to 5 pieces`, `Syzygy root DTZ`, a positive `tbhits` count
 and `bestmove h7h8q`. The detected maximum does not guarantee every file is
 present. For a persistent default (also for `play`), set the environment variable
 `SYZYGY_PATH` before starting Chess1. UCI settings override it for that session.
@@ -62,10 +62,16 @@ Use `setoption name SyzygyPath value <empty>` to unload the tables.
 | Syzygy50MoveRule | true | Use the halfmove clock for tablebase results. False is for theoretical analysis, not competitive play. |
 
 At the root the engine ranks legal moves, including any `searchmoves` restriction,
-by outcome, then prefers fast winning progress or longer resistance. DTZ is **not**
-a shortest-mate guarantee. The UCI values `cp 20000` and `cp -20000` mark a
+by outcome. For DTZ wins it checks for forced mates among winning moves, including
+quiet moves and sacrifices. It verifies all legal replies before reporting mate.
+The proof search is limited to six moves to mate (11 plies), 1,536 nodes and
+one eighth of the planned time (up to 750 ms), subject to tighter UCI limits.
+If no mate is proven it falls back to shortest winning DTZ. In losses it prefers
+longer resistance. This does **not** require DTM files or guarantee shortest mate.
+
+The UCI values `cp 20000` and `cp -20000` mark a
 probed win and loss, not a literal material evaluation. `tbhits` counts successful
-root decisions and in-search probes, not files read. The non-thread-safe root
+root, conversion and in-search probes, not files read. The non-thread-safe root
 probe runs before helpers start. Workers use WDL to recognize transitions into
 covered endings. With only WDL and a fresh clock, the engine can filter root moves
 and search ties; with a running clock it needs DTZ for a rule-aware root result.
@@ -77,7 +83,7 @@ From the repository root, with both parts available:
 
 ```sh
 python3 tests/regression.py ./engine
-# Optional: requires real 3–4 piece files; also checks KQQQvK if available.
+# Optional: requires real 3–4 piece files; also checks KQQQvK and KQRBvK if available.
 python3 tests/syzygy.py ./engine /path/to/syzygy
 g++ -std=c++17 -O2 -pthread tests/search.cpp -o /tmp/chess1-search-test
 /tmp/chess1-search-test

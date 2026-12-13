@@ -3877,6 +3877,15 @@ void prepareSearch(long long timeMs){
     rootPositionHistory = positionHistory;   // helpers need the game history to see repetitions
 }
 
+struct LazyNN {
+    Board& b;
+    explicit LazyNN(Board& x) : b(x) { b.nnLazy = NNUE::enabled; }
+    // nnPend.save points at the Undo of the move that recorded the pending update, which lives in
+    // the search stack and is gone once we return. Leaving it marked valid would let a later
+    // flush() write 6.4 KB through that dangling pointer.
+    ~LazyNN() { b.nnLazy = false; b.nnPend.valid = false; }
+};
+
 // Changed only with workers idle. Each worker clears its own TLS on next use.
 uint64_t historyEpoch = 0;
 Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOutcome = EVAL_NONE){
@@ -3920,14 +3929,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         }
     }
 
-    struct LazyNN {
-        Board& b;
-        explicit LazyNN(Board& x) : b(x) { b.nnLazy = NNUE::enabled; }
-        // nnPend.save points at the Undo of the move that recorded the pending update, which lives in
-        // the search stack and is gone once we return. Leaving it marked valid would let a later
-        // flush() write 6.4 KB through that dangling pointer.
-        ~LazyNN() { b.nnLazy = false; b.nnPend.valid = false; }
-    } lazyNN(board);
+    LazyNN lazyNN(board);
 
     int depthReached = 0;
     int prevScore = 0;
@@ -4043,11 +4045,15 @@ static bool tbMatches(unsigned result, const Move& m) {
     return TB_GET_PROMOTES(result) == promotion && bool(TB_GET_EP(result)) == (m.flag == EP_CAPTURE);
 }
 
-// Root DTZ is not thread-safe. Probe once before starting helpers. Rank the
-// permitted moves, not just Fathom's unrestricted best move. Without DTZ,
-// filter by exact WDL and let the normal search break ties to avoid shuffling.
-static vector<Move> tbRoot(Board& b, SearchStats& stats) {
-    if (!tbUsable(b) || insufficientMaterial(b) || (tbRule50 && b.halfmoveClock >= 100)) return {};
+// Fathom root probes (including conversion search) run before helpers start.
+struct TbCandidate {
+    Move move;
+    int distance;
+};
+
+// Keep every move with the best outcome. DTZ orders the candidates, but a
+// capture (even of our own queen) is not the same thing as a checkmate.
+static vector<TbCandidate> tbCandidates(Board& b, bool root, bool& dtz, int& score) {
     vector<Move> legal;
     generateLegalMoves(b, legal);
     if (legal.empty()) return {};
@@ -4056,13 +4062,13 @@ static vector<Move> tbRoot(Board& b, SearchStats& stats) {
         b.pieceBB[WK]|b.pieceBB[BK], b.pieceBB[WQ]|b.pieceBB[BQ], b.pieceBB[WR]|b.pieceBB[BR],
         b.pieceBB[WB]|b.pieceBB[BB], b.pieceBB[WN]|b.pieceBB[BN], b.pieceBB[WP]|b.pieceBB[BP],
         tbRule50 ? b.halfmoveClock : 0, 0, tbEpSquare(b), b.side == WHITE, results);
-    const bool dtz = result != TB_RESULT_FAILED;
+    dtz = result != TB_RESULT_FAILED;
     // With a running clock WDL alone cannot tell us which moves beat the deadline.
-    if (!dtz && ((tbRule50 && b.halfmoveClock != 0) || tbProbeWDL(b) == TB_RESULT_FAILED)) return {};
-    vector<Move> best;
-    pair<int,int> bestRank{-1, 0};
+    if (!dtz && (!root || (tbRule50 && b.halfmoveClock != 0) || tbProbeWDL(b) == TB_RESULT_FAILED)) return {};
+    vector<TbCandidate> best;
+    int bestRank = -1;
     for (const Move& m : legal) {
-        if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
+        if (root && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         int wdl = TB_DRAW, distance = 0;
         if (dtz) {
             const unsigned* entry = results;
@@ -4083,21 +4089,125 @@ static vector<Move> tbRoot(Board& b, SearchStats& stats) {
             wdl = TB_WIN - child; // side to move has changed
         }
         unmakeMove(b, m, u);
-        // Mate first, then WDL, then fastest winning progress or longest resistance.
-        // A move completing a threefold repetition is a draw even if the board alone wins.
-        pair<int,int> rank{mate ? TB_WIN + 1 : wdl, wdl > TB_DRAW ? -distance : distance};
+        int rank = mate ? TB_WIN + 1 : wdl;
         if (rank > bestRank) {
             bestRank = rank;
             best.clear();
-            stats.score = mate ? MATE_VALUE - 1 : tbScore(wdl);
+            score = mate ? MATE_VALUE - 1 : tbScore(wdl);
         }
-        if (rank == bestRank) best.push_back(m);
+        if (rank == bestRank) best.push_back({m, distance});
     }
     if (best.empty()) return {};
     tbHits.fetch_add(1, memory_order_relaxed);
-    if (uciMode) cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl;
-    if (dtz || stats.score == MATE_VALUE - 1) best.resize(1);
+    stable_sort(best.begin(), best.end(), [bestRank](const TbCandidate& a, const TbCandidate& b) {
+        return bestRank > TB_DRAW ? a.distance < b.distance : a.distance > b.distance;
+    });
     return best;
+}
+
+// Bounded AND/OR proof, independent of NNUE, TT bounds and WDL cutoffs.
+// A single legal escape refutes a candidate. Only actual mate ends a proof;
+// otherwise we retain the original DTZ fallback, even on stop or missing data.
+struct TbMateSearch {
+    SearchStats& stats;
+    const chrono::steady_clock::time_point deadline;
+    const uint64_t limit;
+
+    bool expired() const {
+        return stopFlag || stats.nodes >= limit || chrono::steady_clock::now() >= deadline;
+    }
+
+    Move solution = NO_MOVE;
+
+    bool prove(Board& b, int left, bool attacking, const vector<TbCandidate>* root = nullptr) {
+        if (expired()) return false;
+        ++stats.nodes;
+        if (!attacking && isInCheck(b, b.side) && !hasLegalMove(b)) return true;
+        if (!left || (tbRule50 && b.halfmoveClock >= 100) || isRepetition(b)) return false;
+
+        auto child = [&](const Move& move) {
+            Undo undo;
+            makeMove(b, move, undo);
+            positionHistory.push_back(b.hash);
+            bool forced = prove(b, left - 1, !attacking);
+            positionHistory.pop_back();
+            unmakeMove(b, move, undo);
+            return forced;
+        };
+        if (!attacking) {
+            vector<Move> replies;
+            generateLegalMoves(b, replies);
+            // Try captures first: a defender can often refute the short mate
+            // immediately by taking an offered piece. Still verify every reply.
+            partition(replies.begin(), replies.end(), [](Move m) { return m.captured != EMPTY; });
+            for (const Move& reply : replies)
+                if (!child(reply)) return false;
+            return !replies.empty(); // stalemate
+        }
+
+        // The last attacking move only needs a legality and mate test. Avoid
+        // probing all successor tables, especially on slow storage.
+        if (left == 1) {
+            MoveList list;
+            generateMoves(b, list, false);
+            for (int i = 0; i < list.count && !expired(); ++i) {
+                Undo undo;
+                makeMove(b, list.moves[i], undo);
+                bool mate = !isInCheck(b, 1-b.side) && isInCheck(b, b.side) && !hasLegalMove(b);
+                unmakeMove(b, list.moves[i], undo);
+                if (mate) return true;
+            }
+            return false;
+        }
+        bool dtz;
+        int score = 0;
+        vector<TbCandidate> moves;
+        if (!root) {
+            moves = tbCandidates(b, false, dtz, score);
+            if (score <= 0) return false;
+        }
+        for (const auto& candidate : root ? *root : moves) {
+            // A mate must reach a reset or mate within the remaining horizon.
+            if (candidate.distance > left || expired()) break;
+            if (child(candidate.move)) {
+                if (root) solution = candidate.move;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+static vector<Move> tbRoot(Board& b, SearchStats& stats) {
+    if (!tbUsable(b) || insufficientMaterial(b) || (tbRule50 && b.halfmoveClock >= 100)) return {};
+    LazyNN lazyNN(b);
+    bool dtz = false;
+    auto candidates = tbCandidates(b, true, dtz, stats.score);
+    if (candidates.empty()) return {};
+    if (uciMode) cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl;
+    if (!dtz) {
+        // WDL only: let the ordinary search break ties between eligible moves.
+        vector<Move> moves;
+        for (const auto& c : candidates) moves.push_back(c.move);
+        return moves;
+    }
+    if (stats.score == TB_WIN_SCORE) {
+        // At most six moves to mate, an eighth of the planned time, and a small
+        // node cap even for untimed searches. Never start parallel helpers here.
+        auto deadline = chrono::steady_clock::time_point(chrono::milliseconds(
+            searchStartTimeMs.load() + min(750LL, timeLimitMs / 8)));
+        constexpr uint64_t maxNodes = 1536;
+        TbMateSearch search{stats, deadline, nodeLimit ? min(nodeLimit, maxNodes) : maxNodes};
+        for (int depth = 3; depth <= min(11, searchMaxDepth) && !search.expired(); depth += 2) {
+            if (candidates.front().distance > depth) continue;
+            if (search.prove(b, depth, true, &candidates)) {
+                stats.depth = depth;
+                stats.score = MATE_VALUE - depth;
+                return {search.solution};
+            }
+        }
+    }
+    return {candidates.front().move};
 }
 #endif
 
@@ -4110,10 +4220,11 @@ Move runSearch(Board& board, long long timeMs, SearchStats& stats){
     stats = SearchStats{};
     auto candidates = tbRoot(board, stats);
     if (candidates.size() == 1) {
-        stats.depth = 1;
+        stats.depth = max(1, stats.depth);
         stats.timeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
-        if (uciMode) cout << "info depth 1 score " << formatUciScore(stats.score) << " time " << stats.timeMs
-                          << " nodes 0 tbhits 1 pv " << moveToStr(candidates.front()) << endl;
+        stats.nps = stats.nodes * 1000.0 / max(1LL, stats.timeMs);
+        if (uciMode) cout << "info depth " << stats.depth << " score " << formatUciScore(stats.score) << " time " << stats.timeMs
+                          << " nodes " << stats.nodes << " tbhits " << tbHits.load() << " pv " << moveToStr(candidates.front()) << endl;
         return candidates.front();
     }
     const bool filtered = !candidates.empty();

@@ -64,6 +64,29 @@ def test():
         print('PASS: five-piece root')
     print('PASS: DTZ, draws, defence, repetition, promotion, en passant, rule 50')
 
+    # After 63.Kc7, shortest DTZ offers the bishop. Prove a faster finish.
+    bishop = '8/2K5/8/8/3kb3/8/8/6r1 b - - 2 63'
+    out = check(bishop, 'score mate 6', limits='movetime 10000')
+    assert out.split()[-1] in ('g1c1', 'd4d5', 'g1g6'), out
+    check(push, 'bestmove h6h7', limits='depth 11')
+    check(promote, 'bestmove h7h8q', limits='depth 11')
+    check('8/k1P5/2K5/8/8/8/8/8 w - - 0 1', 'score mate 2', 'bestmove c7c8r', limits='mate 2')
+    print('PASS: conversion search, bishop and promotions')
+    if all(any((d / ('KQRBvK.' + ext)).exists() for d in dirs) for ext in ('rtbw', 'rtbz')):
+        queen = '8/2K5/8/5b2/3k4/8/8/1q4r1 b - - 3 61'
+        check(queen, 'score mate 2', 'bestmove b1b5', limits='movetime 10000')
+        check(queen + ' moves b1b5 c7d8', 'score mate 1', 'bestmove b5d7')
+        out = check(queen + ' moves b1b5 c7d6', 'score mate 1')
+        assert out.split()[-1] in ('b5d7', 'b5c5'), out
+        # No false mate when interrupted, restricted, or too near the draw deadline.
+        check(queen, 'nodes 1 ', 'score cp 20000', 'bestmove b1b6', limits='nodes 1')
+        check(queen, 'score cp 20000', 'bestmove b1b6', limits='mate 2 searchmoves b1b6')
+        check(queen.replace(' 3 61', ' 98 61'), 'score cp 20000', 'bestmove b1b6', limits='mate 2')
+        # A real sacrifice is still allowed: Qa8+ Kxa8 Ra1#.
+        check('4Q3/k1K5/8/8/8/8/7B/7R w - - 0 1', 'score mate 2', 'bestmove e8a8',
+              limits='mate 2 searchmoves e8a8')
+        print('PASS: Qb5 mate in two, DTZ fallback and genuine sacrifice')
+
     # Root outside configured limit. Only a capture into a three-man position hits.
     option('SyzygyProbeLimit', 3)
     capture = '7k/8/8/8/2q5/8/8/2R1K3 w - - 0 1'
