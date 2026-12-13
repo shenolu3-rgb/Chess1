@@ -1,9 +1,9 @@
 # Chess1
 
-Build with GCC and C++17 (Linux, for the current CPU):
+Build with GCC and GNU Make (for the current CPU, Syzygy enabled):
 
 ```sh
-g++ -std=c++17 -O3 -march=native -pthread chess_engine_nnueSF.cpp -o engine
+make
 ./engine
 ```
 
@@ -13,12 +13,72 @@ its working directory. The engine reads them directly, without writing a
 combined network. A joined `nn-6abd563d6cfa.nnue` in the same location takes
 precedence. Check for `NNUE active` in the response to `uci`.
 
+On Windows with MinGW-w64, run `mingw32-make CC=gcc CXX=g++` in the
+repository folder and use `engine.exe`. If building manually, compile the C
+probe separately and link it with the C++ engine:
+
+```sh
+gcc -std=gnu11 -O3 -march=native -pthread -Ithird_party/fathom -DTB_NO_HELPER_API -c third_party/fathom/tbprobe.c -o tbprobe.o
+g++ -std=c++17 -O3 -march=native -pthread -Ithird_party/fathom -DTB_NO_HELPER_API -DUSE_SYZYGY chess_engine_nnueSF.cpp tbprobe.o -o engine
+```
+
+Compiling just `chess_engine_nnueSF.cpp` still builds a standalone engine
+**without** Syzygy. The default Makefile uses the bundled, unmodified
+[Fathom sources](https://github.com/jdart1/Fathom/tree/c9c6fef0dddc05d2e242c183acf5833149ab676d/src)
+([MIT license](third_party/fathom/LICENSE)); no external library installation is needed.
+
+## Using local Syzygy endgames
+
+1. Leave the **extracted** `.rtbw` (win/draw/loss) and `.rtbz` (distance to
+   zeroing move) files on your computer. No uploads are needed. Use trusted
+   files and include the smaller piece counts too.
+2. In your chess GUI's engine settings, select **SyzygyPath** and enter the
+   directory containing the files, **not** a filename. Spaces are fine; do
+   not add quotation marks in the GUI. Subfolders aren't scanned: list all
+   directories, separated by `;` on Windows or `:` on Linux/macOS.
+3. Keep the defaults below for 3–5 pieces. To verify the setup directly,
+   start `./engine` (Windows: `engine.exe`) and enter these lines, replacing
+   the sample path with your own:
+
+```text
+uci
+setoption name SyzygyPath value C:\Users\YourName\Downloads\Syzygy
+isready
+position fen 8/7P/3k1K2/8/8/8/8/8 w - - 1 98
+go movetime 1000
+```
+
+Look for `Syzygy: detected up to 5 pieces`, `Syzygy root DTZ`, `tbhits 1`
+and `bestmove h7h8q`. The detected maximum does not guarantee every file is
+present. For a persistent default (also for `play`), set the environment variable
+`SYZYGY_PATH` before starting Chess1. UCI settings override it for that session.
+Use `setoption name SyzygyPath value <empty>` to unload the tables.
+
+| UCI option | Default | Meaning |
+| --- | --- | --- |
+| SyzygyPath | `<empty>` | Directory or list of directories. |
+| SyzygyProbeLimit | 5 | Maximum total pieces including both kings (0–7; 0 disables probes). |
+| SyzygyProbeDepth | 1 | Minimum remaining search depth for WDL probes (0–64; 0 includes quiescence). Does not limit root probes. |
+| Syzygy50MoveRule | true | Use the halfmove clock for tablebase results. False is for theoretical analysis, not competitive play. |
+
+At the root the engine ranks legal moves, including any `searchmoves` restriction,
+by outcome, then prefers fast winning progress or longer resistance. DTZ is **not**
+a shortest-mate guarantee. The UCI values `cp 20000` and `cp -20000` mark a
+probed win and loss, not a literal material evaluation. `tbhits` counts successful
+root decisions and in-search probes, not files read. The non-thread-safe root
+probe runs before helpers start. Workers use WDL to recognize transitions into
+covered endings. With only WDL and a fresh clock, the engine can filter root moves
+and search ties; with a running clock it needs DTZ for a rule-aware root result.
+Missing coverage and castling rights fall back to normal search.
+
 ## Regression checks
 
 From the repository root, with both parts available:
 
 ```sh
 python3 tests/regression.py ./engine
+# Optional: requires real 3–4 piece files; also checks KQQQvK if available.
+python3 tests/syzygy.py ./engine /path/to/syzygy
 g++ -std=c++17 -O2 -pthread tests/search.cpp -o /tmp/chess1-search-test
 /tmp/chess1-search-test
 ./engine nnuelazy nn-6abd563d6cfa.nnue

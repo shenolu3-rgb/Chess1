@@ -29,6 +29,7 @@
 #include <memory>
 #include <condition_variable>
 #include <functional>
+#include <iterator>
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/mman.h>      // madvise: huge pages for the weight tables
@@ -3004,21 +3005,70 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
 // ---------------------------------------------------------------------------
 // Syzygy tablebase glue (compiled only with -DUSE_SYZYGY)
 // ---------------------------------------------------------------------------
-static int tbLargest = 0;                 // largest tablebase found (0 = none loaded)
-static const int TB_WIN_SCORE = 20000;    // below MATE_THRESHOLD, above any normal eval
+static int tbLargest = 0, tbLimit = 5, tbDepth = 1;
+static bool tbRule50 = true;
+static atomic<uint64_t> tbHits{0};
+static constexpr int TB_WIN_SCORE = 20000; // outside NNUE range, not a mate distance
 
-static inline bool tbUsable(const Board& b){
-    return tbLargest > 0 && b.castleRights == 0 && popcount(b.allBB) <= tbLargest;
+static inline bool tbUsable(const Board& b) {
+    return tbLargest && tbLimit && !b.castleRights && popcount(b.allBB) <= min(tbLargest, tbLimit);
 }
-static inline unsigned tbEpSquare(const Board& b){ return b.epSquare == -1 ? 0u : (unsigned)b.epSquare; }
 
-// WDL probe (only valid with a zero halfmove clock; the caller checks that)
+// Fathom scans each directory, not its subdirectories. Never pass empty
+// components (e.g. a trailing separator) to its path-list parser.
+static string tbSetPath(const string& value) {
+#ifdef _WIN32
+    const char separator = ';';
+#else
+    const char separator = ':';
+#endif
+    string paths, part;
+    istringstream input(value);
+    while (getline(input, part, separator)) {
+        if (part.empty() || part == "<empty>") continue;
+        if (!paths.empty()) paths += separator;
+        paths += part;
+    }
+    tbLargest = tb_init(paths.c_str()) ? (int)TB_LARGEST : 0;
+    if (paths.empty()) return "Syzygy disabled";
+    if (!tbLargest) return "Syzygy: no usable WDL tables found; using normal search";
+    return "Syzygy: detected up to " + to_string(tbLargest) + " pieces";
+}
+
+static int tbScore(unsigned wdl) {
+    if (wdl == TB_WIN || (!tbRule50 && wdl == TB_CURSED_WIN)) return TB_WIN_SCORE;
+    if (wdl == TB_LOSS || (!tbRule50 && wdl == TB_BLESSED_LOSS)) return -TB_WIN_SCORE;
+    return 0;
+}
+
+static inline unsigned tbEpSquare(const Board& b){ return hasLegalEnPassant(b) ? (unsigned)b.epSquare : 0u; }
+
+// WDL assumes a fresh clock. Never pass a spurious en passant target.
 static inline unsigned tbProbeWDL(const Board& b){
     return tb_probe_wdl(b.colorBB[WHITE], b.colorBB[BLACK],
         b.pieceBB[WK]|b.pieceBB[BK], b.pieceBB[WQ]|b.pieceBB[BQ], b.pieceBB[WR]|b.pieceBB[BR],
         b.pieceBB[WB]|b.pieceBB[BB], b.pieceBB[WN]|b.pieceBB[BN], b.pieceBB[WP]|b.pieceBB[BP],
         0, 0, tbEpSquare(b), b.side == WHITE);
 }
+
+// Only this thread-safe WDL API is called inside the parallel search.
+static bool tbSearch(Board& b, int depth, int ply, bool inCheck, int& score) {
+    if (!tbLargest || !ply || depth < tbDepth || (tbRule50 && b.halfmoveClock != 0)
+        || !tbUsable(b)) return false;
+    if (inCheck && !hasLegalMove(b)) {
+        score = -MATE_VALUE + ply;
+        return true;
+    }
+    unsigned wdl = tbProbeWDL(b);
+    if (wdl == TB_RESULT_FAILED) return false;
+    tbHits.fetch_add(1, memory_order_relaxed);
+    score = tbScore(wdl);
+    // WDL is independent of root ply. Never invent a mate distance here.
+    storeTT(ttKey(b), MAX_SEARCH_DEPTH, score, TT_EXACT, NO_MOVE);
+    return true;
+}
+#else
+static inline bool tbUsable(const Board&) { return false; }
 #endif
 
 inline bool hasNonPawnMaterial(const Board& b, int side){
@@ -3123,6 +3173,10 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (tte.flag == TT_BETA && ttScore >= beta) return beta;
     }
     
+#ifdef USE_SYZYGY
+    int tbValue;
+    if (tbSearch(b, 0, ply, inCheck, tbValue)) return tbValue;
+#endif
     int origAlpha = alpha;
     int qEvalRaw = EVAL_NONE;
     if (!inCheck) {
@@ -3217,16 +3271,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
 
 #ifdef USE_SYZYGY
-    // Tablebase WDL probe: exact result for small endings. Only with a zero halfmove clock and no castling
-    // rights; cursed wins / blessed losses are scored as draws. Not in check, so mates keep their mate scores.
-    if (ply > 0 && !inCheck && b.halfmoveClock == 0 && tbUsable(b)) {
-        unsigned wdl = tbProbeWDL(b);
-        if (wdl != TB_RESULT_FAILED) {
-            int tbScore = (wdl == TB_WIN) ? TB_WIN_SCORE - ply : (wdl == TB_LOSS) ? -TB_WIN_SCORE + ply : 0;
-            storeTT(key, MAX_SEARCH_DEPTH, scoreToTT(tbScore, ply), TT_EXACT, NO_MOVE);
-            return tbScore;
-        }
-    }
+    int tbValue;
+    if (!hasExcluded && tbSearch(b, depth, ply, inCheck, tbValue)) return tbValue;
 #endif
 
     // Raw static eval: reuse the one cached in the TT when present (saves a network evaluation), then apply the 50-move scaling.
@@ -3823,6 +3869,9 @@ void prepareSearch(long long timeMs){
     nextHardLimitMs = 0; nextSoftScaling = false;
     repetitionFloor = 0;
     rootHistorySize = positionHistory.size();
+#ifdef USE_SYZYGY
+    tbHits.store(0, memory_order_relaxed);
+#endif
     budgetUsed.store(0, memory_order_relaxed);
     for (auto& worker : published) worker.count.store(0, memory_order_relaxed);
     rootPositionHistory = positionHistory;   // helpers need the game history to see repetitions
@@ -3830,7 +3879,12 @@ void prepareSearch(long long timeMs){
 
 // Changed only with workers idle. Each worker clears its own TLS on next use.
 uint64_t historyEpoch = 0;
-Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
+Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOutcome = EVAL_NONE){
+    // WDL-only root filtering: use the search to choose a move among ties,
+    // but do not report a heuristic score in place of the known outcome.
+    auto reported = [rootOutcome](int score) {
+        return rootOutcome == EVAL_NONE || abs(score) >= MATE_THRESHOLD ? score : rootOutcome;
+    };
     static thread_local uint64_t localEpoch = 0;
     if (localEpoch != historyEpoch) {
         memset(history, 0, sizeof(history));
@@ -3864,31 +3918,6 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
             stats.score = isInCheck(board, board.side) ? -MATE_VALUE : 0;
             return NO_MOVE;
         }
-#ifdef USE_SYZYGY
-        // Root tablebase probe: in a won position play the DTZ-optimal move (makes progress, respects the
-        // 50-move rule). Draws and losses are left to the search, which can still look for swindles.
-        if (isMain && tbUsable(board)) {
-            unsigned results[256];
-            unsigned res = tb_probe_root(board.colorBB[WHITE], board.colorBB[BLACK],
-                board.pieceBB[WK]|board.pieceBB[BK], board.pieceBB[WQ]|board.pieceBB[BQ], board.pieceBB[WR]|board.pieceBB[BR],
-                board.pieceBB[WB]|board.pieceBB[BB], board.pieceBB[WN]|board.pieceBB[BN], board.pieceBB[WP]|board.pieceBB[BP],
-                (unsigned)board.halfmoveClock, 0, tbEpSquare(board), board.side == WHITE, results);
-            if (res != TB_RESULT_FAILED && TB_GET_WDL(res) == TB_WIN) {
-                unsigned from = TB_GET_FROM(res), to = TB_GET_TO(res), pr = TB_GET_PROMOTES(res);
-                int wantPromo = (pr == TB_PROMOTES_QUEEN) ? PT_QUEEN : (pr == TB_PROMOTES_ROOK) ? PT_ROOK :
-                                (pr == TB_PROMOTES_BISHOP) ? PT_BISHOP : (pr == TB_PROMOTES_KNIGHT) ? PT_KNIGHT : -1;
-                for (const Move& m : rootMoves) {
-                    if ((unsigned)m.from != from || (unsigned)m.to != to) continue;
-                    int mp = (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) ? typeOf(m.promo) : -1;
-                    if (mp != wantPromo) continue;
-                    stats = SearchStats();
-                    stats.score = TB_WIN_SCORE;
-                    if (uciMode) cout << "info depth 1 score cp " << TB_WIN_SCORE << " time 0 nodes 0 pv " << moveToStr(m) << endl;
-                    return m;
-                }
-            }
-        }
-#endif
     }
 
     struct LazyNN {
@@ -3948,16 +3977,19 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
             vector<Move> pv;
             extractPV(board, globalBestMove, pv, 32);
             cout << "info depth " << depth << " seldepth " << selDepth
-                 << " score " << formatUciScore(score)
+                 << " score " << formatUciScore(reported(score))
                  << " nodes " << nodes;
             if (elapsed > 0) cout << " nps " << (nodes * 1000 / elapsed);
+#ifdef USE_SYZYGY
+            cout << " tbhits " << tbHits.load(memory_order_relaxed);
+#endif
             cout << " hashfull " << hashfullPerMille();
             cout << " time " << elapsed;
             if (!pv.empty()) { cout << " pv"; for (const Move& m : pv) cout << ' ' << moveToStr(m); }
             else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
             cout << endl;
         } else {
-            cout << "  info depth " << depth << " score " << formatScore(score)
+            cout << "  info depth " << depth << " score " << formatScore(reported(score))
                  << " nodes " << nodes << " time " << elapsed << "ms" << endl;
         }
 
@@ -3986,7 +4018,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
     stats.depth = depthReached;
     stats.timeMs = elapsed;
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
-    stats.score = prevScore;
+    stats.score = reported(prevScore);
 
     if (globalBestMove.from < 0) {
         MoveList ml; generateMoves(board, ml, false);
@@ -4002,10 +4034,96 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true){
     return globalBestMove;
 }
 
+#ifdef USE_SYZYGY
+// Match Fathom results to the engine's legal moves, including underpromotions.
+static bool tbMatches(unsigned result, const Move& m) {
+    if (TB_GET_FROM(result) != unsigned(m.from) || TB_GET_TO(result) != unsigned(m.to)) return false;
+    unsigned promotion = (m.flag == PROMOTION || m.flag == PROMO_CAPTURE)
+        ? TB_PROMOTES_QUEEN + PT_QUEEN - typeOf(m.promo) : TB_PROMOTES_NONE;
+    return TB_GET_PROMOTES(result) == promotion && bool(TB_GET_EP(result)) == (m.flag == EP_CAPTURE);
+}
+
+// Root DTZ is not thread-safe. Probe once before starting helpers. Rank the
+// permitted moves, not just Fathom's unrestricted best move. Without DTZ,
+// filter by exact WDL and let the normal search break ties to avoid shuffling.
+static vector<Move> tbRoot(Board& b, SearchStats& stats) {
+    if (!tbUsable(b) || insufficientMaterial(b) || (tbRule50 && b.halfmoveClock >= 100)) return {};
+    vector<Move> legal;
+    generateLegalMoves(b, legal);
+    if (legal.empty()) return {};
+    unsigned results[TB_MAX_MOVES];
+    const unsigned result = tb_probe_root(b.colorBB[WHITE], b.colorBB[BLACK],
+        b.pieceBB[WK]|b.pieceBB[BK], b.pieceBB[WQ]|b.pieceBB[BQ], b.pieceBB[WR]|b.pieceBB[BR],
+        b.pieceBB[WB]|b.pieceBB[BB], b.pieceBB[WN]|b.pieceBB[BN], b.pieceBB[WP]|b.pieceBB[BP],
+        tbRule50 ? b.halfmoveClock : 0, 0, tbEpSquare(b), b.side == WHITE, results);
+    const bool dtz = result != TB_RESULT_FAILED;
+    // With a running clock WDL alone cannot tell us which moves beat the deadline.
+    if (!dtz && ((tbRule50 && b.halfmoveClock != 0) || tbProbeWDL(b) == TB_RESULT_FAILED)) return {};
+    vector<Move> best;
+    pair<int,int> bestRank{-1, 0};
+    for (const Move& m : legal) {
+        if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
+        int wdl = TB_DRAW, distance = 0;
+        if (dtz) {
+            const unsigned* entry = results;
+            while (entry != end(results) && *entry != TB_RESULT_FAILED && !tbMatches(*entry, m)) ++entry;
+            if (entry == end(results) || *entry == TB_RESULT_FAILED) return {};
+            wdl = TB_GET_WDL(*entry);
+            distance = TB_GET_DTZ(*entry);
+        }
+        Undo u;
+        makeMove(b, m, u);
+        const bool mate = isInCheck(b, b.side) && !hasLegalMove(b);
+        const bool repetition = count(positionHistory.begin(), positionHistory.end(), b.hash) >= 2;
+        if (mate) wdl = TB_WIN;
+        else if (repetition) wdl = TB_DRAW;
+        else if (!dtz) {
+            unsigned child = tbProbeWDL(b);
+            if (child == TB_RESULT_FAILED) { unmakeMove(b, m, u); return {}; }
+            wdl = TB_WIN - child; // side to move has changed
+        }
+        unmakeMove(b, m, u);
+        // Mate first, then WDL, then fastest winning progress or longest resistance.
+        // A move completing a threefold repetition is a draw even if the board alone wins.
+        pair<int,int> rank{mate ? TB_WIN + 1 : wdl, wdl > TB_DRAW ? -distance : distance};
+        if (rank > bestRank) {
+            bestRank = rank;
+            best.clear();
+            stats.score = mate ? MATE_VALUE - 1 : tbScore(wdl);
+        }
+        if (rank == bestRank) best.push_back(m);
+    }
+    if (best.empty()) return {};
+    tbHits.fetch_add(1, memory_order_relaxed);
+    if (uciMode) cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl;
+    if (dtz || stats.score == MATE_VALUE - 1) best.resize(1);
+    return best;
+}
+#endif
+
 // One search, with (Threads - 1) helpers filling the table on the way. The answer and its score are
 // the main thread's own; the helpers leave their bounds and best moves in the shared table.
 Move runSearch(Board& board, long long timeMs, SearchStats& stats){
     prepareSearch(timeMs);
+    int rootOutcome = EVAL_NONE;
+#ifdef USE_SYZYGY
+    stats = SearchStats{};
+    auto candidates = tbRoot(board, stats);
+    if (candidates.size() == 1) {
+        stats.depth = 1;
+        stats.timeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+        if (uciMode) cout << "info depth 1 score " << formatUciScore(stats.score) << " time " << stats.timeMs
+                          << " nodes 0 tbhits 1 pv " << moveToStr(candidates.front()) << endl;
+        return candidates.front();
+    }
+    const bool filtered = !candidates.empty();
+    const bool previouslyRestricted = restrictRootMoves;
+    if (filtered) {
+        rootOutcome = stats.score;
+        restrictRootMoves = true;
+        rootSearchMoves.swap(candidates);
+    }
+#endif
     const int nThreads = searchThreads < 1 ? 1 : (searchThreads > MAX_THREADS ? MAX_THREADS : searchThreads);
     for (int i = 1; i < nThreads; ++i) {
         workers[i].start([board, i]() mutable {
@@ -4016,11 +4134,17 @@ Move runSearch(Board& board, long long timeMs, SearchStats& stats){
             searchRoot(board, helperStats, false);
         });
     }
-    Move best = searchRoot(board, stats, true);
+    Move best = searchRoot(board, stats, true, rootOutcome);
     if (nThreads > 1) {
         stopFlag = true; // main search finished (mate, soft budget, or depth)
         for (int i = 1; i < nThreads; ++i) workers[i].wait();
     }
+#ifdef USE_SYZYGY
+    if (filtered) {
+        rootSearchMoves.swap(candidates);
+        restrictRootMoves = previouslyRestricted;
+    }
+#endif
     stats.nodes = totalSearchNodes();
     stats.nps = stats.timeMs > 0 ? ((double)stats.nodes * 1000.0 / stats.timeMs) : (double)stats.nodes;
     return best;
@@ -4188,7 +4312,7 @@ bool parseFen(Board& b, const string& fen) {
 void searchThreadFunc(Board board, long long budgetMs) {
     SearchStats stats;
     // Explicit search limits and searchmoves must not be bypassed by the book.
-    Move best = bypassBook ? NO_MOVE : probeBook(board);
+    Move best = (bypassBook || tbUsable(board)) ? NO_MOVE : probeBook(board);
     if (best.from != -1) {
         // Wait if pondering
         while (ponderFlag) {
@@ -4211,7 +4335,13 @@ void searchThreadFunc(Board board, long long budgetMs) {
     }
     
     if (uciMode) {
-        if (nodeLimit) cout << "info nodes " << stats.nodes << endl;
+        if (nodeLimit) {
+            cout << "info nodes " << stats.nodes;
+#ifdef USE_SYZYGY
+            cout << " tbhits " << tbHits.load(memory_order_relaxed);
+#endif
+            cout << endl;
+        }
         cout << "bestmove " << moveToStr(best) << endl;
     } else {
         cout << "\nEngine plays: " << moveToStr(best) << "\n";
@@ -4258,6 +4388,9 @@ void uciLoop(string pending = "") {
             cout << "id author You" << endl;
 #ifdef USE_SYZYGY
             cout << "option name SyzygyPath type string default <empty>" << endl;
+            cout << "option name SyzygyProbeLimit type spin default 5 min 0 max 7" << endl;
+            cout << "option name SyzygyProbeDepth type spin default 1 min 0 max 64" << endl;
+            cout << "option name Syzygy50MoveRule type check default true" << endl;
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
             cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
@@ -4283,10 +4416,25 @@ void uciLoop(string pending = "") {
             size_t a = value.find_first_not_of(" \t");
             value = (a == string::npos) ? "" : value.substr(a);
 #ifdef USE_SYZYGY
-            if (name == "SyzygyPath") {
-                if (value.empty() || value == "<empty>") { tb_free(); tbLargest = 0; }
-                else { tb_init(value.c_str()); tbLargest = (int)TB_LARGEST; }
-                cout << "info string Syzygy tablebases: " << tbLargest << "-man" << endl;
+            if (name == "SyzygyPath" || name == "SyzygyProbeLimit" ||
+                name == "SyzygyProbeDepth" || name == "Syzygy50MoveRule") {
+                try {
+                    if (name == "SyzygyPath") {
+                        const string message = tbSetPath(value);
+                        cout << "info string " << message << endl;
+                    }
+                    else if (name == "SyzygyProbeLimit") tbLimit = clamp(stoi(value), 0, 7);
+                    else if (name == "SyzygyProbeDepth") tbDepth = clamp(stoi(value), 0, 64);
+                    else {
+                        for (char& c : value) c = tolower((unsigned char)c);
+                        if (value != "true" && value != "false" && value != "1" && value != "0") continue;
+                        tbRule50 = value == "true" || value == "1";
+                    }
+                } catch (const exception&) { cout << "info string Invalid " << name << endl; continue; }
+                // Cached bounds and learned corrections may depend on the old TB policy.
+                for (auto& e : TT) e.key = 0;
+                ++historyEpoch;
+                continue;
             }
 #endif
             if (name == "Hash") {
@@ -4550,7 +4698,7 @@ int interactiveMain() {
             stopFlag = false;
             // Run search synchronously in interactive mode for simplicity
             SearchStats stats;
-            Move best = probeBook(board);
+            Move best = tbUsable(board) ? NO_MOVE : probeBook(board);
             if (best.from != -1) {
                 cout << "\nBook move played: " << moveToStr(best) << "\n";
             } else {
@@ -4942,6 +5090,10 @@ int main(int argc, char* argv[]) {
         return benchMain(argc > 2 ? atoi(argv[2]) : 11);
     }
 
+#ifdef USE_SYZYGY
+    atexit(tb_free);
+    if (const char* path = getenv("SYZYGY_PATH")) cerr << tbSetPath(path) << endl;
+#endif
     if (argc > 1 && string(argv[1]) == "uci") {
         uciLoop();
         return 0;
