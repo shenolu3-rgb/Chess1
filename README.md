@@ -77,6 +77,42 @@ covered endings. With only WDL and a fresh clock, the engine can filter root mov
 and search ties; with a running clock it needs DTZ for a rule-aware root result.
 Missing coverage and castling rights fall back to normal search.
 
+## Tactical search
+
+Late move reductions still apply to most late quiet moves. At the root, a pawn
+attacking a minor or major piece, a minor attacking a rook or queen, or a rook
+attacking a queen gets an unreduced trial. This changes depth, not evaluation.
+At the first quiescence ply, checking captures survive delta and exchange
+pruning. Deeper quiescence reverts to ordinary pruning; in-check evasions and
+promotions remain protected. Exchange evaluation checks slider pins with the
+updated occupancy after each hypothetical recapture.
+
+## Search diagnostics
+
+To see why a specific candidate was or was not re-searched, use a fixed depth
+or node budget and a fresh game. Unlike `searchmoves`, `TraceMove` only filters
+output. It does not restrict candidates. For example, trace ...Ne5 in BK.10:
+
+```text
+setoption name SearchDiagnostics value true
+setoption name TraceMove value c6e5
+ucinewgame
+position fen 3rr1k1/pp3pp1/1qn2np1/8/3p4/PP1R1P2/2P1NQPP/R1B3K1 b - - 0 1
+go depth 11
+```
+
+`info string trace` records completed root attempts: legal order, alpha/beta
+window, reduction in plies, initial score, whether a reduced move got a
+full-depth recheck, resulting score and main-thread subtree nodes. There can
+be multiple attempts at one depth (aspiration retries). Scores outside the
+window can be bounds, **not** exact evaluations. Use `setoption name TraceMove value <empty>`
+to trace all root moves. `info string main` summarizes
+main-thread search including quiescence nodes, pruned and rescued checking
+captures, mate-window cutoffs, main-search TT hits, move-loop beta cutoffs
+and first-move cutoffs, reductions and re-searches. Direct book and Syzygy
+returns bypass normal search. Disable with `setoption name SearchDiagnostics
+value false` for timed games; output costs time.
+
 ## Regression checks
 
 From the repository root, with both parts available:
@@ -95,9 +131,11 @@ g++ -std=c++17 -O2 -pthread tests/search.cpp -o /tmp/chess1-search-test
 `tests/regression.py` exercises the UCI process and checks resident memory
 on Linux. Set `SANITIZER=1` to skip only the RSS threshold under a sanitizer.
 The C++ test covers eval-only transposition entries, stalemate at a stand-pat
-cutoff and concurrent writers to the same table slot.
+cutoff, pin-aware exchanges, checking captures, mate windows, move-picker
+completeness and concurrent writers to the same table slot.
 
 ## Comparing revisions
+See [Search experiments](SEARCH_RESULTS.md) for the ablation and paired game results.
 
 `tests/match.py` needs the Python `chess` package and an opening file such as
 [`popularpos_lichess.epd`](https://github.com/official-stockfish/books/blob/master/popularpos_lichess.epd.zip)
@@ -108,6 +146,7 @@ require a joined file, place it next to the baseline binary, outside Git:
 cat nn-6abd563d6cfa.part_aa nn-6abd563d6cfa.part_ab > /tmp/nn-6abd563d6cfa.nnue
 python3 tests/match.py /tmp/baseline ./engine popularpos_lichess.epd --pairs 100 --nodes 1500
 python3 tests/match.py /tmp/baseline ./engine popularpos_lichess.epd --offset 100 --pairs 50
+python3 tests/match.py /tmp/baseline ./engine popularpos_lichess.epd --pairs 150 --movetime 100 --jobs 2
 ```
 
 Each opening is played twice with colours reversed, one thread and 16 MiB
@@ -117,3 +156,21 @@ two CPUs are available. A result is adjudicated after ply 40 if both engines
 score the same side ahead by over 650 cp for eight consecutive plies. Draws
 include claimable threefold/50-move positions and a 280-ply cap. These short
 matches are regression screens, not an absolute Elo rating or proof of parity.
+
+`--movetime 100` requests 100 ms on **each move**, without clock flags or
+increment. For search-only comparisons, unset `SYZYGY_PATH` and remove any
+`book.bin` from the working and binary directories. The relative Elo estimate
+uses mean score and a normal-approximation interval across opening pairs.
+
+For fixed-node and fixed-time reference move comparisons, supply a standard
+EPD with `bm` answers such as [Bratko-Kopec](https://github.com/niklasf/python-chess/blob/main/examples/bratko_kopec/bratko-kopec.epd):
+
+```sh
+python3 tests/quality.py /tmp/baseline ./engine bratko-kopec.epd --repeats 5
+python3 tests/quality.py /tmp/baseline ./engine wacnew.epd --nodes 5000 --repeats 1
+```
+
+Use [Win at Chess](https://github.com/jdart1/arasan-chess/blob/master/tests/wacnew.epd) for the second command.
+The runner uses `python-chess`, alternates engine order, clears history/hash per
+position and runs one engine at a time. Timed repeats measure timing variability,
+not independent puzzles. Reference move agreement is not a strength rating.

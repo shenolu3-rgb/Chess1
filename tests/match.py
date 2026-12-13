@@ -33,7 +33,7 @@ def engine(path):
     raise RuntimeError(f'{path} did not start with NNUE')
 
 
-def play(players, fen, candidate_white, nodes):
+def play(players, fen, candidate_white, nodes, movetime):
     board = chess.Board(fen)
     assert board.is_valid(), fen
     moves, scores = [], []
@@ -51,7 +51,7 @@ def play(players, fen, candidate_white, nodes):
             return float(result.winner == candidate_white), 'mate'
         candidate = board.turn == candidate_white
         p = players[int(candidate)]
-        limits = (f'nodes {nodes}' if nodes else
+        limits = (f'movetime {movetime}' if movetime else f'nodes {nodes}' if nodes else
                   f'wtime {int(clocks[True])} btime {int(clocks[False])} winc 5 binc 5')
         score = 0
         start = time.monotonic()
@@ -64,7 +64,7 @@ def play(players, fen, candidate_white, nodes):
                 break
         else:
             raise RuntimeError('engine exited')
-        if not nodes:
+        if not nodes and not movetime:
             clocks[board.turn] -= 1000 * (time.monotonic() - start)
             if clocks[board.turn] <= 0:
                 return float(not candidate), 'time'
@@ -84,7 +84,7 @@ def run(indices):
         for path in (args.baseline, args.candidate):
             players.append(engine(path))
         for i in indices:
-            pair = [play(players, openings[i], colour, args.nodes) for colour in (True, False)]
+            pair = [play(players, openings[i], colour, args.nodes, args.movetime) for colour in (True, False)]
             print(i, pair, flush=True)
             pairs.append(pair)
     finally:
@@ -100,8 +100,14 @@ if __name__ == '__main__':
     parser.add_argument('--pairs', type=int, default=50)
     parser.add_argument('--offset', type=int, default=0)
     parser.add_argument('--jobs', type=int, default=1)
-    parser.add_argument('--nodes', type=int, help='nodes per move instead of 1s + 5ms')
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument('--movetime', type=int, help='fixed milliseconds per move, no game clock')
+    limits.add_argument('--nodes', type=int, help='nodes per move instead of 1s + 5ms')
     args = parser.parse_args()
+    if args.movetime is not None and args.movetime < 1:
+        parser.error('--movetime must be positive')
+    if args.nodes is not None and args.nodes < 1:
+        parser.error('--nodes must be positive')
     with args.epd.open() as epd:
         pool = list(dict.fromkeys(' '.join(l.split()[:4]) for l in epd if l.strip()))
     openings = random.Random(9923).sample(pool, min(len(pool), max(500, args.offset + args.pairs)))
@@ -113,6 +119,20 @@ if __name__ == '__main__':
     print('Endings:', Counter(reason for pair in pairs for _, reason in pair))
     # The two games from an opening are correlated. Estimate uncertainty by pair.
     points = [statistics.mean(score for score, _ in pair) for pair in pairs]
-    if len(points) > 1:
+    if len(points) > 1 and min(points) == max(points):
+        print(f'Candidate score {points[0]:.2%}; no variation across opening pairs, '
+              'cannot estimate a useful confidence interval')
+    elif len(points) > 1:
         margin = 1.96 * statistics.stdev(points) / math.sqrt(len(points))
         print(f'Candidate score {statistics.mean(points):.2%} +/- {margin:.2%} (approx. 95%)')
+        # Logistic Elo is relative only to this opponent and time control.
+        def elo(score):
+            if score <= 0:
+                return -math.inf
+            if score >= 1:
+                return math.inf
+            return 400 * math.log10(score / (1 - score))
+
+        mean = statistics.mean(points)
+        print(f'Relative Elo {elo(mean):+.1f} (approx. paired 95% CI '
+              f'[{elo(mean-margin):+.1f}, {elo(mean+margin):+.1f}])')

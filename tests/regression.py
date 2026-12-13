@@ -63,6 +63,22 @@ def test():
         assert 'load failed' in command(f'setoption name EvalFile value {bad}\nisready', 'readyok')
         assert 'NNUE active:' in command('uci', 'uciok')
 
+    # Depth one reaches the mating capture only through quiescence.
+    out = command('position fen 5rkr/5p1n/p3B1p1/6Q1/8/8/8/K7 b - - 0 1\n'
+                  'go depth 1 searchmoves a6a5')
+    assert 'score mate -1' in out and 'info string trace' not in out, out
+    trace = ('setoption name SearchDiagnostics value true\n'
+             'setoption name TraceMove value c6e5\nucinewgame\n'
+             'position fen 3rr1k1/pp3pp1/1qn2np1/8/3p4/PP1R1P2/2P1NQPP/R1B3K1 b - - 0 1\n'
+             'go nodes 100000')
+    out = command(trace)
+    traces = [line for line in out.splitlines() if line.startswith('info string trace')]
+    assert traces and all('move c6e5 ' in line and ' reduction ' in line for line in traces), out
+    assert 'info string main nodes' in out and ' qnodes ' in out, out
+    assert all(' reduction 0 ' in line for line in traces), out
+    assert out.endswith('bestmove c6e5'), out
+    command('setoption name SearchDiagnostics value false\nisready', 'readyok')
+
     repetition = ('position fen 4k1n1/8/8/8/8/8/8/3QK1N1 w - - 0 1 moves '
                   'g1f3 g8f6 f3g1 f6g8 g1f3 g8f6 f3g1')
     # A pseudo-legal replay move that uncovers check must be undone. The
