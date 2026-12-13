@@ -1,0 +1,519 @@
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "1"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bq1rk1/1pp1ppbp/p1np1np1/3P4/2P5/2N2NP1/PP2PPBP/R1BQ1RK1 b - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Na5 2. b3 Bd7 3. Bb2 b5 4. Nd4 bxc4 5. b4 Qb8 6. Ba3 Nb7 7. Bb2 Nd8 8. a3 Qa7 9. Rc1 Rc8 10. Nc2 c6 11. Ne3 Bh6 12. Qd2 Re8 13. h3 cxd5 14. Ncxd5 Nxd5 15. Bxd5 Bxh3 16. Qc3 e5 17. Rfd1 Be6 18. a4 Nc6 19. Bxc6 Rxc6 20. b5 axb5 21. axb5 Rc5 22. Ra1 Qb7 23. Bc1 Bg7 24. Ba3 e4 25. Qc2 Rxb5 26. Rab1 Rxb1 27. Rxb1 Qc6 28. Bb2 c3 29. Qc1 d5 30. Bxc3 Qxc3 31. Qd1 d4 32. Nf5 Bxf5 33. Rc1 Qb4 34. Rb1 Qe7 35. Ra1 e3 36. f4 d3 37. Rc1 Qd8 38. exd3 Qxd3 39. Qa4 Qd7 40. Qb4 Qd2 41. Qxd2 exd2 42. Rf1 Bd4+ 43. Kh1 Re2 44. Rg1 d1=Q 45. Rxd1 Be4# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "1"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bq1rk1/1pp1ppbp/p1np1np1/3P4/2P5/2N2NP1/PP2PPBP/R1BQ1RK1 b - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Nb8 2. Bf4 a5 3. Qd2 Na6 4. Bh6 e5 5. dxe6 Bxh6 6. Qxh6 fxe6 7. a3 Rb8 8. Rab1 Nc5 9. b4 axb4 10. axb4 Nce4 11. Nxe4 Nxe4 12. c5 Nc3 13. Rb2 Qe7 14. h4 Qg7 15. Qc1 d5 16. Rc2 Nb5 17. c6 bxc6 18. Rxc6 Bd7 19. Rc5 c6 20. Qe3 Nd6 21. Bh3 Nc4 22. Rxc4 dxc4 23. Ne5 Bc8 24. Nxc6 e5 25. Bxc8 Rbxc8 26. b5 Rc7 27. Qc5 Qf6 28. Qxc4+ Kg7 29. Qd5 Re8 30. Rd1 e4 31. e3 h5 32. Nd4 Kh7 33. Qa2 Qf7 34. Qb1 Rb7 35. Rd2 Rb6 36. Nc6 Kh6 37. Qb4 Qf8 38. Qc4 Rb7 39. Nd4 Qf7 40. Qc5 Rc7 41. Nc6 Re6 42. Rd8 Rf6 43. Qe5 Kh7 44. Re8 Kh6 45. Rd8 Kh7 46. Re8 Kh6 47. Rh8+ Kg7 48. Ra8 Kh7 49. Rd8 Rb7 50. Qb2 Qg7 51. Rd2 g5 52. Qe5 gxh4 53. Qxe4+ Kh6 54. Nd4 hxg3 55. Nf5+ Rxf5 56. Qxf5 gxf2+ 57. Kxf2 Qf7 58. Qxf7 Rxf7+ 59. Kg3 Rg7+ 60. Kf3 Rf7+ 61. Ke4 Re7+ 62. Kd3 Rd7+ 63. Kc3 Rc7+ 64. Kd3 Rd7+ 65. Ke2 Rb7 66. Rb2 Rb6 67. Kd3 h4 68. Kc4 Kg5 69. Kc5 Re6 70. Rb3 h3 71. b6 h2 72. Rb1 Re7 73. Rh1 Rh7 74. Kc6 Rh6+ 75. Kb5 Rh8 76. b7 Kg4 77. e4 Kg3 78. Kc6 Kg2 79. Rc1 Rh6+ 80. Kc7 Rh7+ 81. Kb6 Rh8 82. e5 Re8 83. Kc7 Re7+ 84. Kc6 Re8 85. Kc7 Re7+ 86. Kc6 Re8 87. Kd7 Rg8 88. Kc7 Rg7+ 89. Kb6 Rg8 90. Ka7 Rg7 91. Ka8 Rg4 92. b8=Q Ra4+ 93. Kb7 Rb4+ 94. Kc8 Rf4 95. Qb7+ Kg3 96. e6 Rf8+ 97. Kc7 Rf4 98. e7 Rg4 99. Rc3+ Kh4 100. Qf3 Kg5 101. e8=Q h1=Q 102. Qg8+ Kh6 103. Qxh1+ Rh4 104. Qxh4# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "2"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "rnbqkbnr/1p3ppp/4p3/pP1pP3/2p5/2P2N2/P2P1PPP/RNBQKB1R b KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Nd7 2. d3 Qc7 3. d4 f6 4. Bf4 a4 5. g3 fxe5 6. Nxe5 Nxe5 7. Bxe5 Bd6 8. b6 Qe7 9. Nd2 Nf6 10. f4 O-O 11. Bh3 Ra6 12. Rb1 Bxe5 13. dxe5 Nd7 14. Nf3 Nc5 15. O-O Ne4 16. Qc2 Rxb6 17. Rxb6 Qc5+ 18. Nd4 Qxb6 19. Rb1 Qa7 20. Bg2 Bd7 21. Bxe4 dxe4 22. Kf1 e3 23. Qe4 b5 24. Qxe3 Qc5 25. Kf2 Bc6 26. Rd1 Bd5 27. Nc2 Qe7 28. Kg1 g5 29. Rf1 Ba8 30. Qb6 gxf4 31. Nd4 Bd5 32. Qd6 Qxd6 33. exd6 fxg3 34. hxg3 Rxf1+ 35. Kxf1 Kf7 36. Ke2 e5 37. Nxb5 Ke6 38. Ke3 Kd7 39. Na3 Kxd6 40. Nc2 Ke6 41. Nb4 Bh1 42. Nc2 Kf5 43. Ke2 Ke4 44. Ne1 a3 45. Kf2 Kd5 46. Nc2 Be4 47. Nxa3 Kc5 48. Ke3 Bd3 49. Kd2 Kb6 50. Kd1 Ka5 51. Nc2 Bxc2+ 52. Kxc2 Ka4 53. Kb2 e4 54. g4 e3 55. Kc1 Ka3 56. Kd1 Kxa2 57. Kc2 h6 58. Kd1 Kb3 59. Ke2 Kxc3 60. Kxe3 Kb3 61. Kf4 c3 62. Ke4 c2 63. Kf5 c1=Q 64. Kf6 Qf4+ 65. Ke6 Qxg4+ 66. Kd6 h5 67. Kc6 Qd4 68. Kc7 h4 69. Kb7 h3 70. Kc7 h2 71. Kb7 h1=Q+ 72. Kc7 Qh7+ 73. Kb8 Qdh8# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "2"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rnbqkbnr/1p3ppp/4p3/pP1pP3/2p5/2P2N2/P2P1PPP/RNBQKB1R b KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Nd7 2. d4 f6 3. exf6 Ngxf6 4. g3 Bd6 5. Bh3 Qe7 6. O-O O-O 7. Re1 Ne4 8. a4 h6 9. Bg2 Qf7 10. Ba3 Bxa3 11. Nxa3 Ng5 12. Re3 e5 13. h4 exd4 14. Qxd4 Nxf3+ 15. Bxf3 Nf6 16. Rae1 Bd7 17. Re5 Rae8 18. Rxe8 Bxe8 19. Re5 Qg6 20. Bxd5+ Nxd5 21. Rxd5 Bf7 22. Rd6 Qd3 23. Qxd3 cxd3 24. Rxd3 Re8 25. Nc2 Bg6 26. Re3 Rc8 27. Na3 Bf7 28. c4 Bxc4 29. Rc3 Be6 30. Rxc8+ Bxc8 31. Nc4 Be6 32. Nxa5 Bd5 33. f4 g5 34. Kf2 gxh4 35. gxh4 b6 36. Nc6 Kf7 37. Ke3 Ke6 38. a5 bxa5 39. Nxa5 Bh1 40. b6 Kd6 41. b7 Kc7 42. Kd4 Bf3 43. Ke5 Bd1 44. f5 Bh5 45. f6 Bg6 46. Ke6 Bb1 47. Ke7 Bg6 48. f7 Bxf7 49. Kxf7 Kb6 50. Kg6 Kc5 51. Kxh6 Kd6 52. h5 Ke6 53. Nc4 Ke7 54. Kg5 Kd8 55. b8=Q+ Ke7 56. Qc8 Kf7 57. Qd7+ Kg8 58. Kf6 Kh8 59. Qg7# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "3"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bqk1nr/ppp2ppp/2np4/2b1p3/4P3/2PP1N2/PP3PPP/RNBQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. d4 Bb6 2. dxe5 Nxe5 3. Nxe5 dxe5 4. Qxd8+ Kxd8 5. a4 a5 6. Na3 Nf6 7. f3 Bc5 8. Nc4 Nd7 9. h4 h5 10. g3 f6 11. b3 Ke7 12. Rh2 Nb6 13. Nxb6 cxb6 14. Bc4 Be6 15. Bd5 Bxd5 16. exd5 Rae8 17. Ke2 Kd6 18. c4 e4 19. Bf4+ Kd7 20. Rf1 Rhg8 21. fxe4 Rxe4+ 22. Kd3 Rge8 23. Rg2 Rd4+ 24. Kc2 Rde4 25. Kd3 Rd4+ 26. Kc3 Re7 27. Bd2 Rg4 28. Rf4 Re4 29. Rxe4 Rxe4 30. Bf4 Re1 31. Kc2 Rf1 32. Re2 Rf3 33. Re6 Bf2 34. Rd6+ Ke7 35. Re6+ Kd7 36. Bd6 Bc5 37. Bf4 Bf2 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "3"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bqk1nr/ppp2ppp/2np4/2b1p3/4P3/2PP1N2/PP3PPP/RNBQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. d4 Bb6 2. dxe5 dxe5 3. Qxd8+ Kxd8 4. Nbd2 Nf6 5. b4 Ng4 6. Bc4 Nxf2 7. Rf1 Ng4 8. Ng5 f6 9. Nf7+ Ke8 10. Nxh8 Ne3 11. Bb3 Nxg2+ 12. Ke2 Bg4+ 13. Nf3 Nh4 14. a4 Nxf3 15. Rxf3 a5 16. b5 Nd8 17. h3 Bh5 18. Bg8 Kd7 19. Bxh7 Ne6 20. Ng6 Ke8 21. Nh4 Kf7 22. Bf5 Rh8 23. Bd2 g5 24. Ng2 Nf4+ 25. Bxf4 exf4 26. Ne1 Ke8 27. Rd1 Be3 28. Kf1 c6 29. bxc6 bxc6 30. Rd6 g4 31. hxg4 Bxg4 32. Bxg4 Rh2 33. Rxf6 Rh1+ 34. Ke2 Rh4 35. R6xf4 Bxf4 36. Rxf4 Rh2+ 37. Ke3 c5 38. Bf3 Ke7 39. e5 c4 40. Bg4 Ke8 41. Rxc4 Rh1 42. Nd3 Rg1 43. Bf3 Rg3 44. Rh4 Kf8 45. Rd4 Ke7 46. Rh4 Kf8 47. c4 Ke7 48. Rh8 Kf7 49. Rh1 Kf8 50. c5 Ke7 51. Rh8 Kf7 52. c6 Ke7 53. c7 Kf7 54. c8=Q Rh3 55. Qe8+ Kg7 56. Qg8# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "4"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "rnbqkb1r/pp3ppp/3ppn2/2p5/2B1PP2/2N5/PPPP2PP/R1BQK1NR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bb5+ Bd7 2. Bxd7+ Qxd7 3. Nf3 Nc6 4. O-O d5 5. d3 Be7 6. a4 O-O 7. Ne5 Qc7 8. Nxc6 Qxc6 9. Qf3 c4 10. e5 Nd7 11. d4 f6 12. Qg4 fxe5 13. Be3 exd4 14. Bxd4 Bf6 15. Ne2 Rae8 16. a5 Bxd4+ 17. Nxd4 Qc5 18. c3 Nf6 19. Qh3 Ne4 20. Kh1 b5 21. Rae1 Qd6 22. g3 b4 23. Kg1 h6 24. Kg2 bxc3 25. bxc3 e5 26. fxe5 Rxe5 27. Rf3 Ng5 28. Rxe5 Nxh3 29. Rxf8+ Kxf8 30. Re6 Qa3 31. Kxh3 Qxc3 32. Nb5 Qxa5 33. Nd4 Qc5 34. Rf6+ Kg8 35. Rf4 c3 36. Nc2 d4 37. Nxd4 c2 38. Nb3 c1=Q 39. Nxc1 Qxc1 40. Kg2 Qc6+ 41. Kg1 Qc3 42. Kg2 Qc6+ 43. Rf3 h5 44. h3 g5 45. Kf2 a6 46. Kg2 g4 47. hxg4 hxg4 48. Kf2 Qxf3+ 49. Ke1 a5 50. Kd2 a4 51. Kc2 a3 52. Kd2 a2 53. Kc2 a1=Q 54. Kd2 Qad1# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "4"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rnbqkb1r/pp3ppp/3ppn2/2p5/2B1PP2/2N5/PPPP2PP/R1BQK1NR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bb5+ Bd7 2. Bxd7+ Qxd7 3. Nf3 Nc6 4. d3 Be7 5. O-O O-O 6. Ne2 c4 7. Kh1 Rac8 8. Bd2 a5 9. Nc3 cxd3 10. cxd3 d5 11. e5 Ne8 12. d4 b5 13. Qe2 Na7 14. a4 b4 15. Nd1 Nc6 16. Rc1 Nc7 17. Nf2 b3 18. Rc3 Na8 19. Rxb3 Rb8 20. Rb5 Nc7 21. Rxb8 Rxb8 22. Rb1 Bb4 23. g4 Bxd2 24. Qxd2 Na6 25. Rc1 Nab4 26. Rc5 Na6 27. Rb5 Nab4 28. Nd3 Nxd3 29. Qxd3 Rxb5 30. Qxb5 h6 31. Kg2 g6 32. Qc5 Kg7 33. Kg3 Qc8 34. h3 Qa6 35. f5 exf5 36. gxf5 gxf5 37. Qd6 Qc4 38. Qf6+ Kg8 39. e6 fxe6 40. Qxe6+ Kg7 41. h4 Qxa4 42. Qd7+ Kf6 43. Qxd5 Qc2 44. Qd6+ Kg7 45. h5 Qe4 46. Qg6+ Kf8 47. Qxh6+ Ke8 48. Qf4 Ne7 49. h6 Qxf4+ 50. Kxf4 Kf7 51. Ke5 Nc8 52. d5 Nb6 53. Ng5+ Kg6 54. h7 Kg7 55. d6 f4 56. Kxf4 Kh8 57. Kf5 Kg7 58. Ke6 Kh8 59. d7 Nxd7 60. Kxd7 Kg7 61. Ke6 Kg6 62. h8=Q Kxg5 63. Qd4 Kh5 64. Kf5 Kh6 65. Qh8# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "5"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bqk2r/pppnnpbp/3pp1p1/8/2PPP3/2N2N2/PP2BPPP/R1BQK2R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Be3 f5 2. Ng5 Nf8 3. Qc2 h6 4. Nf3 Nd7 5. exf5 exf5 6. O-O-O Nf6 7. h3 O-O 8. Rhe1 c6 9. d5 c5 10. Bd3 a6 11. Bf4 g5 12. Bd2 b5 13. cxb5 Ne4 14. Bxe4 fxe4 15. Qxe4 Nf5 16. g4 axb5 17. Nxb5 Rxa2 18. Bc3 Qb6 19. Qb1 Qa6 20. Kd2 Qxb5 21. Qxa2 Nd4 22. Bxd4 cxd4 23. Qa3 Qxd5 24. Rc1 Bd7 25. Qa7 Qb5 26. Re7 Rxf3 27. Ke1 Qxb2 28. Rc8+ Bf8 29. Rxd7 Qxf2+ 30. Kd1 Rd3+ 31. Kc1 Qd2+ 32. Kb1 Rb3+ 33. Ka1 Qb2# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "5"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bqk2r/pppnnpbp/3pp1p1/8/2PPP3/2N2N2/PP2BPPP/R1BQK2R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Be3 O-O 2. h4 Nf6 3. Qd2 h5 4. Bh6 Bxh6 5. Qxh6 Ng4 6. Qf4 Nc6 7. Qd2 Qf6 8. O-O e5 9. dxe5 dxe5 10. Nd5 Qd8 11. Rad1 a5 12. Qc3 Be6 13. Nb6 Nd4 14. Nxd4 exd4 15. Rxd4 Qxh4 16. Bxg4 cxb6 17. Bxe6 fxe6 18. Rd6 Qxe4 19. Rxb6 Rad8 20. Re1 Qf4 21. f3 Rf6 22. Rxb7 h4 23. Rxe6 h3 24. Qe1 Kf8 25. Re4 Qg5 26. Rg4 Qc5+ 27. Kh2 hxg2 28. Kxg2 Re8 29. Qd2 g5 30. Re4 Qc6 31. Rxe8+ Kxe8 32. Qe3+ Re6 33. Rb8+ Kf7 34. Qd3 Kg7 35. Qd8 Qxc4 36. Qh8+ Kg6 37. Rg8+ Kf5 38. Rf8+ Kg6 39. Qg8+ Kh6 40. Rf6+ Rxf6 41. Qxc4 Rd6 42. Qc3 Rb6 43. Kg3 Kg6 44. a4 Kh5 45. Qxa5 Rf6 46. Qc7 Kh6 47. Kf2 Re6 48. Qd8 Kg6 49. Qg8+ Kf5 50. Qh7+ Rg6 51. a5 Kf6 52. a6 g4 53. Qxg6+ Kxg6 54. fxg4 Kf6 55. a7 Kg5 56. Kf3 Kg6 57. a8=Q Kf7 58. Qc6 Ke7 59. g5 Kf8 60. Qd7 Kg8 61. g6 Kf8 62. Qf7# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "6"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bqkb1r/pppp1ppp/2nn4/4p3/2BP4/5N2/PPP2PPP/RNBQ1RK1 w kq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bd5 exd4 2. Re1+ Be7 3. Qe2 Nb4 4. Bb3 Nc6 5. Bd5 Nb4 6. Bb3 Nc6 7. Bd5 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "6"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bqkb1r/pppp1ppp/2nn4/4p3/2BP4/5N2/PPP2PPP/RNBQ1RK1 w kq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bb3 exd4 2. Re1+ Be7 3. c3 O-O 4. cxd4 b6 5. Nc3 Bb7 6. Bf4 Bf6 7. Bd5 Rb8 8. Bxd6 cxd6 9. Ne4 Be7 10. Qd2 Ba8 11. Rad1 a5 12. a3 b5 13. Qf4 Na7 14. Bxa8 Rxa8 15. d5 Nc8 16. Nd4 Kh8 17. Nf5 Bf6 18. Qg4 Bxb2 19. Rd2 Be5 20. f4 Bf6 21. Qh5 g6 22. Qh6 Rg8 23. Rd3 Bh4 24. Nxh4 Ne7 25. f5 Qf8 26. Qxf8 Rgxf8 27. Nxd6 b4 28. Rxe7 Rab8 29. Nf3 b3 30. Rd1 Kg7 31. Ree1 f6 32. Rb1 a4 33. Nd2 Kg8 34. Kf2 b2 35. N2c4 gxf5 36. Rxb2 Rbc8 37. Nxc8 Rxc8 38. Nd6 Rd8 39. Nxf5 Kf8 40. Rb7 Kg8 41. Re7 h5 42. Rbxd7 Rxd7 43. Rxd7 Kf8 44. Re7 Kg8 45. d6 Kf8 46. d7 Kg8 47. d8=Q# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "7"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "rnbqkb1r/ppp2ppp/4pn2/3p4/2PPP3/8/PP3PPP/RNBQKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. e5 Bb4+ 2. Nd2 Ne4 3. Nf3 c5 4. Bd3 Nc6 5. cxd5 exd5 6. O-O Nxd2 7. Bxd2 c4 8. Bxb4 Nxb4 9. Bb1 Nc6 10. b3 Be6 11. bxc4 dxc4 12. Be4 Bd5 13. Re1 O-O 14. Qc2 h6 15. Rab1 a6 16. Rxb7 Nxd4 17. Nxd4 Bxb7 18. Bxb7 Qxd4 19. Bxa8 Rxa8 20. h3 c3 21. Re4 Qc5 22. e6 fxe6 23. Rxe6 Rc8 24. Re1 Qb4 25. Qe2 Qb7 26. Qc2 Qb2 27. Rc1 Rc5 28. Qb3+ Kh7 29. Rc2 Qa1+ 30. Kh2 Qe1 31. h4 Qe5+ 32. g3 a5 33. Rc1 Qe2 34. Rxc3 Qxf2+ 35. Kh3 Qf5+ 36. g4 Qf1+ 37. Kh2 Qe2+ 38. Kh3 Qf1+ 39. Kh2 Qe2+ 40. Kh3 Rxc3+ 41. Qxc3 Qxa2 42. Qd3+ Kh8 43. Qd8+ Kh7 44. Qd3+ Kg8 45. Qd8+ Kf7 46. Qd7+ Kg8 47. Qd8+ Kf7 48. Qd7+ Kf6 49. Qd8+ Ke5 50. Qc7+ Ke4 51. Qe7+ Kf3 52. Qb7+ Kf4 53. Qc7+ Ke4 54. Qe7+ Kf3 55. Qb7+ Kf4 56. Qc7+ Ke3 57. Qe5+ Kf3 58. Qf5+ Ke3 59. Qe5+ Kd3 60. Qf5+ Kc3 61. Qe5+ Kd3 62. Qd6+ Ke4 63. Qe7+ 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "7"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "rnbqkb1r/ppp2ppp/4pn2/3p4/2PPP3/8/PP3PPP/RNBQKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "ply cap"]
+
+1. e5 Ne4 2. Bd3 c5 3. cxd5 exd5 4. Bxe4 dxe4 5. d5 Na6 6. a3 c4 7. b4 cxb3 8. Ne2 g6 9. Nbc3 Bg7 10. Qxb3 O-O 11. Be3 b6 12. Nxe4 Bxe5 13. Rd1 Nc5 14. Nxc5 bxc5 15. O-O Qa5 16. d6 Ba6 17. Qd5 Bxe2 18. Qxe5 Rae8 19. Qxc5 Qxc5 20. Bxc5 Bxd1 21. d7 Be2 22. dxe8=N Rxe8 23. Re1 a6 24. Rc1 Re6 25. Be3 Rd6 26. a4 Kg7 27. h3 h6 28. Rc7 Rd1+ 29. Kh2 g5 30. Rc2 Bf1 31. Bc1 Rd6 32. f4 gxf4 33. Bxf4 Re6 34. Bd2 Kg6 35. Rc1 Re2 36. Rxf1 Rxd2 37. Rc1 f6 38. Rc6 a5 39. Ra6 Rd5 40. h4 Kg7 41. Kg1 Rd1+ 42. Kf2 Rd5 43. Ke3 Re5+ 44. Kd4 Rf5 45. g3 Kg6 46. Ke4 Re5+ 47. Kf3 h5 48. Kg2 Rf5 49. Kh3 Re5 50. Ra8 Rf5 51. Rc8 Kh7 52. Ra8 Kh6 53. Rb8 Rd5 54. Rh8+ Kg7 55. Rb8 Kg6 56. Ra8 Rd4 57. Rxa5 Re4 58. Kg2 Rd4 59. Kf3 Rd3+ 60. Kf4 Rd4+ 61. Ke3 Rg4 62. Kf2 Rb4 63. Kf3 Rb3+ 64. Kf4 Rb4+ 65. Ke3 Rb3+ 66. Kf2 Ra3 67. Kg2 Ra2+ 68. Kf3 Ra3+ 69. Kf4 Rc3 70. Ra8 Rc4+ 71. Ke3 Kf5 72. a5 Rc3+ 73. Kf2 Kg6 74. a6 Ra3 75. Ke2 Kg7 76. a7 Ra2+ 77. Kd3 Ra6 78. Kc4 Ra4+ 79. Kc5 Ra1 80. Kb5 Rb1+ 81. Kc4 Rc1+ 82. Kb4 Rb1+ 83. Ka3 Ra1+ 84. Kb4 Kh7 85. Kb5 Kg7 86. Kb6 Rb1+ 87. Ka5 Ra1+ 88. Kb6 Rb1+ 89. Ka5 Ra1+ 90. Kb4 Ra6 91. Kc5 Ra1 92. Kc6 Rc1+ 93. Kb7 Rb1+ 94. Ka6 Ra1+ 95. Kb5 Ra2 96. Kb6 Rb2+ 97. Ka5 Ra2+ 98. Kb6 Rb2+ 99. Ka5 Ra2+ 100. Kb4 Ra6 101. Kb5 Ra2 102. Kc6 Rc2+ 103. Kd7 Ra2 104. Kc8 Rc2+ 105. Kb7 Rb2+ 106. Ka6 Ra2+ 107. Kb7 Rb2+ 108. Kc7 Ra2 109. Kc6 Rc2+ 110. Kd5 Ra2 111. Ke6 Ra6+ 112. Ke7 Ra2 113. Kd7 Rd2+ 114. Kc7 Ra2 115. Kd6 Ra6+ 116. Kd7 Ra2 117. Kc7 Ra1 118. Kd6 Rd1+ 119. Kc7 Ra1 120. Kb7 Rb1+ 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "8"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "rn1qkb1r/pp3ppp/2p1pnb1/3p4/3P1BP1/2N1PP2/PPP4P/R2QKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h4 h5 2. g5 Nfd7 3. Nge2 Nb6 4. Bh3 a5 5. O-O Bb4 6. a3 Bxc3 7. Nxc3 a4 8. Rf2 O-O 9. Bf1 N8d7 10. e4 Nc8 11. Qd2 Ndb6 12. Re1 Nd6 13. Qc1 Nbc4 14. Nd1 Qd7 15. c3 b5 16. exd5 cxd5 17. Ne3 Nc8 18. Bh2 Ne7 19. Ng2 Rfe8 20. Qd1 Qc6 21. Nf4 Nf5 22. Ng2 Rec8 23. Be5 Nxe5 24. Rxe5 b4 25. cxb4 Qb6 26. Nf4 Nxh4 27. Kh1 Rc7 28. Rh2 Rac8 29. Re1 Rc1 30. Qxc1 Rxc1 31. Rxc1 Nxf3 32. Nxg6 fxg6 33. Rc8+ Kh7 34. Rf2 Nxg5 35. Rff8 Kh6 36. Rh8+ Nh7 37. b5 Qxd4 38. Rce8 Qe3 39. Ref8 e5 40. Re8 h4 41. Rd8 e4 42. Rdf8 Qb3 43. Be2 Qh3+ 44. Kg1 Qg3+ 45. Kh1 h3 46. Bf1 e3 47. Bxh3 e2 48. Re8 Qxh3+ 49. Kg1 Qg3+ 50. Kh1 e1=Q+ 51. Rxe1 Qxe1+ 52. Kg2 Qe2+ 53. Kg3 g5 54. b4 axb3 55. b6 b2 56. Re8 Qxe8 57. b7 Qe3+ 58. Kg2 b1=Q 59. b8=R Qbg1# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "8"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rn1qkb1r/pp3ppp/2p1pnb1/3p4/3P1BP1/2N1PP2/PPP4P/R2QKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h4 h5 2. g5 Ng8 3. Qd2 Bd6 4. Bxd6 Qxd6 5. Qh2 Qd8 6. Qe5 Kf8 7. Nh3 Ne7 8. Qh2 Ke8 9. Nf4 Nd7 10. e4 dxe4 11. fxe4 b5 12. Nxg6 Nxg6 13. O-O-O b4 14. Ne2 Qe7 15. Ng3 a5 16. e5 Nb6 17. Ne4 a4 18. Nd6+ Kd7 19. Bg2 Rhf8 20. Rhf1 a3 21. b3 Ra7 22. Qh3 Rc7 23. Be4 Nd5 24. Bxg6 fxg6 25. Rxf8 Qxf8 26. Rf1 Qg8 27. Rf7+ Qxf7 28. Nxf7 Rc8 29. Qd3 Nc3 30. Nd6 Nxa2+ 31. Kd2 Nc3 32. Qa6 Rc7 33. Qa8 Ne4+ 34. Nxe4 a2 35. Nd6 Rb7 36. Qc8+ Ke7 37. Qe8# 1-0
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "9"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bqkb1r/pp3ppp/2np1n2/4p3/4P3/1NN5/PPP2PPP/R1BQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Be3 Ng4 2. Bc4 Nxe3 3. fxe3 Be7 4. Qe2 O-O 5. a3 a6 6. O-O Bd7 7. Nd2 Rc8 8. h3 b5 9. Ba2 Na5 10. Qd3 Be6 11. Nd5 Bg5 12. Kh1 Nc6 13. c4 Ne7 14. cxb5 Bxd5 15. Bxd5 Nxd5 16. Qxd5 axb5 17. Qxb5 Bxe3 18. Qe2 Ba7 19. b4 Rc2 20. Qd1 Qc7 21. a4 Be3 22. Nf3 Qc4 23. a5 Rb2 24. Qxd6 Qe2 25. Nh4 Bf2 26. Qd1 Qxd1 27. Rfxd1 Bxh4 28. Rdb1 Rxb1+ 29. Rxb1 f5 30. g3 Bd8 31. exf5 Rxf5 32. Ra1 Rf7 33. b5 Ra7 34. a6 Kf7 35. Rc1 Ke7 36. Kg2 Bb6 37. Kf3 Kd7 38. Ke4 Bd4 39. Kd5 Rc7 40. Rc6 Rxc6 41. bxc6+ Kc7 42. h4 h5 43. a7 Bxa7 44. Kxe5 Kxc6 45. Ke6 Bd4 46. Ke7 Kd5 47. Kf7 Ke4 48. Ke6 Bf6 49. Kf7 Ba1 50. Kg6 Kf3 51. Kg5 Kxg3 52. Kf5 Bc3 53. Kg5 Bd4 54. Kg6 Kg4 55. Kf7 Kh3 56. Ke6 Kxh4 57. Kf5 Be5 58. Ke4 Bc3 59. Kf4 Bf6 60. Kf5 Be5 61. Ke6 Kg4 62. Kd5 Kf4 63. Kc6 Ba1 64. Kd6 Be5+ 65. Ke6 g5 66. Kf7 Ba1 67. Kg8 Bd4 68. Kf7 h4 69. Ke6 g4 70. Kd6 h3 71. Kd7 h2 72. Ke8 h1=Q 73. Kf8 Qb7 74. Ke8 g3 75. Kf8 Bf6 76. Kg8 Qg7# 0-1
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "9"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "r1bqkb1r/pp3ppp/2np1n2/4p3/4P3/1NN5/PPP2PPP/R1BQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bc4 Be6 2. Qe2 Be7 3. Nd5 O-O 4. O-O Rc8 5. Rd1 Bxd5 6. exd5 Nb4 7. a3 Nxc2 8. Rb1 Nd4 9. Nxd4 exd4 10. Rxd4 Nd7 11. Bd3 Bg5 12. Bxg5 Qxg5 13. h4 Qf6 14. Qd2 g6 15. Rf4 Qe5 16. Bc4 Rfe8 17. Bb5 Rc7 18. Bxd7 Rxd7 19. Rc1 Qe2 20. Qd4 Qe5 21. Qd2 Qe2 22. Qd4 Qe5 23. Qd2 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "10"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bq1rk1/ppp2pp1/1bnp1n1p/4p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 w - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h3 Na5 2. Bb3 c6 3. Bxb6 axb6 4. Ne2 Re8 5. Ng3 b5 6. Rad1 Qc7 7. Rfe1 c5 8. c3 Nxb3 9. axb3 Be6 10. b4 cxb4 11. cxb4 d5 12. d4 Nxe4 13. Nxe4 dxe4 14. Rxe4 exd4 15. Qd3 Qc4 16. Qd2 Rac8 17. Qxd4 Bd7 18. Ne5 Qxd4 19. Rexd4 Rxe5 20. Rxd7 Rc2 21. Rd8+ Kh7 22. R8d5 Re6 23. b3 Rf6 24. f3 Rb2 25. R1d2 Rxd2 26. Rxd2 Rf4 27. Rd7 Kg6 28. Rd6+ f6 29. Rd7 b6 30. Rb7 h5 31. Rxb6 Rxb4 32. h4 Kf5 33. g3 Rxb3 34. Kf2 Rb1 35. Rb8 Ke5 36. Rg8 b4 37. Rxg7 b3 38. Rb7 Kd4 39. g4 hxg4 40. fxg4 b2 41. Kg2 Kc3 42. Rc7+ Kd2 43. Rd7+ Kc1 44. Rc7+ Kd1 45. Rb7 Kc2 46. Rc7+ Kd1 47. Rd7+ Kc2 48. Rc7+ Kd2 49. Rb7 Kc3 50. Rc7+ Kb3 51. Rb7+ Ka2 52. Ra7+ Kb3 53. Rb7+ Ka3 54. Ra7+ Kb4 55. Rb7+ Ka3 56. Ra7+ Kb4 57. Rb7+ Kc3 1/2-1/2
+
+[Event "V7 audit: 40 ms per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "10"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bq1rk1/ppp2pp1/1bnp1n1p/4p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 w - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h3 Na5 2. Bb3 Nxb3 3. axb3 c5 4. Ne2 a5 5. c4 Nh7 6. Nh2 f5 7. f4 Bc7 8. Rf2 Be6 9. Nc3 b6 10. Nf1 Qd7 11. Ng3 Bd8 12. exf5 Bxf5 13. Nxf5 Rxf5 14. Nd5 Rb8 15. fxe5 dxe5 16. Raf1 Rxf2 17. Qxf2 Rb7 18. Qf3 Ra7 19. Qe4 Qd6 20. Rf5 Nf6 21. Qxe5 Qxe5 22. Rxe5 Nxd5 23. Rxd5 Bf6 24. d4 Bxd4 25. Bxd4 cxd4 26. Rxd4 Re7 27. Kf2 Re6 28. Kf3 Kf7 29. Rf4+ Kg6 30. Rd4 Kf7 31. h4 g5 32. hxg5 hxg5 33. Rd5 Kg6 34. g4 Kh6 35. Rb5 Kg6 36. b4 a4 37. c5 bxc5 38. bxc5 Re5 39. Ra5 Kg7 40. Rxa4 Rxc5 41. Re4 Kf6 42. b4 Rd5 43. Ke3 Rd1 44. Ke2 Rd5 45. Rc4 Ke6 46. Ke3 Rd1 47. Rc6+ Kf7 48. b5 Rg1 49. Rc4 Rg3+ 50. Kd2 Ke6 51. Kc2 Kd5 52. Rb4 Kc5 53. b6 Rg2+ 54. Kd3 Kxb4 55. b7 Rg3+ 56. Kd2 Rg2+ 57. Ke1 Kc3 58. b8=Q Rxg4 59. Qe5+ Rd4 60. Ke2 Kc4 61. Ke3 Rh4 62. Qe6+ Kc5 63. Kd3 Rd4+ 64. Ke3 Rh4 65. Qf6 Rh3+ 66. Kd2 g4 67. Qf5+ Kd6 68. Qxg4 Rh2+ 69. Ke3 Ke7 70. Qe4+ Kf7 71. Qf5+ Kg8 72. Qc8+ Kf7 73. Qc7+ Ke6 74. Qxh2 Kf7 75. Qd6 Ke8 76. Kf3 Kf7 77. Kg4 Kg8 78. Kg5 Kf7 79. Qd7+ Kg8 80. Kg6 Kh8 81. Qe8# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "1"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bq1rk1/1pp1ppbp/p1np1np1/3P4/2P5/2N2NP1/PP2PPBP/R1BQ1RK1 b - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Na5 2. b3 Bd7 3. Bb2 b5 4. Nd4 bxc4 5. b4 Qb8 6. Ba3 Nb7 7. Rb1 Nd8 8. Nc2 c6 9. Ne3 Ng4 10. Nxg4 Bxg4 11. Bb2 Qxb4 12. Na4 Bxb2 13. Rxb2 Qa5 14. h3 c3 15. Nxc3 Qxc3 16. Rb3 Qc5 17. hxg4 cxd5 18. Bxd5 Nc6 19. Re3 e6 20. Bxc6 Qxc6 21. Qd2 Rac8 22. Ra3 d5 23. Rb1 Qd6 24. Ra4 Rc6 25. Kg2 Qc7 26. Qh6 Qe5 27. Rh1 Qg7 28. Qe3 Rfc8 29. Rb1 g5 30. Rb3 Qh6 31. Rb1 Qf6 32. Qa7 Qe5 33. Rb7 Rf8 34. Qd4 Qxd4 35. Rxd4 Rfc8 36. Ra4 Kg7 37. Ra7 Rc2 38. e4 R2c4 39. R7xa6 dxe4 40. Ra7 Kg6 41. Ra8 e3 42. Rxc4 Rxc4 43. fxe3 Rxg4 44. a4 h5 45. Kf3 Rc4 46. Rg8+ Kf6 47. Rh8 g4+ 48. Ke2 Kg6 49. Ra8 Kf5 50. Rf8 f6 51. a5 Ra4 52. a6 Ra2+ 53. Kd3 Rxa6 54. Rh8 Ra3+ 55. Ke2 Ra2+ 56. Kd3 Ra3+ 57. Ke2 Ke4 58. Rc8 Ra2+ 59. Kf1 Kf3 60. Rc1 Kxg3 61. Kg1 Re2 62. Kh1 Rxe3 63. Rf1 Rf3 64. Ra1 e5 65. Rd1 Kh4 66. Kg2 Kg5 67. Rg1 f5 68. Re1 Kf4 69. Kh1 Rh3+ 70. Kg2 h4 71. Rf1+ Kg5 72. Re1 e4 73. Kg1 Rf3 74. Kh1 e3 75. Kg2 h3+ 76. Kg1 g3 77. Re2 Kg4 78. Rc2 h2+ 79. Kg2 f4 80. Rc1 Rf2+ 81. Kh1 e2 82. Rb1 Rf1+ 83. Rxf1 exf1=Q# 0-1
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "1"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bq1rk1/1pp1ppbp/p1np1np1/3P4/2P5/2N2NP1/PP2PPBP/R1BQ1RK1 b - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Nb8 2. e4 e5 3. a3 a5 4. Rb1 a4 5. Ne1 Bd7 6. Nd3 Qe8 7. c5 Na6 8. b4 axb3 9. cxd6 cxd6 10. Qxb3 Qe7 11. a4 Rfc8 12. Qa3 Be8 13. Bd2 h5 14. Rb6 Qd8 15. Rxb7 Rc4 16. Rc1 h4 17. Bg5 hxg3 18. hxg3 Qa5 19. Be3 Rac8 20. Rb3 Nc5 21. Nxc5 dxc5 22. Rcb1 Rb4 23. Bf1 Bf8 24. Bd2 Qa7 25. Qa2 Ra8 26. Kg2 Rxb3 27. Qxb3 Bxa4 28. Qb6 Qxb6 29. Rxb6 Kg7 30. Bg5 Nh7 31. Bc1 Bd7 32. f4 c4 33. fxe5 Bc5 34. Rb7 Bc8 35. Rc7 Bb6 36. Re7 Bd8 37. d6 Bxe7 38. dxe7 Bd7 39. Bxc4 Be8 40. Nb5 f6 41. e6 f5 42. Bb2+ Kg8 43. Nd6 Ng5 44. Nxe8 Rxe8 45. exf5 gxf5 46. Ba3 Ne4 47. Bb5 Nf6 48. Bxe8 Nxe8 49. Bb2 Kh7 50. Kf3 Nc7 51. Bf6 Kh6 52. Be5 Ne8 53. Kf4 Kg6 54. Bb2 Nd6 55. Ke5 Ne8 56. Kd5 f4 57. gxf4 Kh5 58. Be5 Kg6 59. Kc6 Kf5 60. Kd7 Nf6+ 61. Bxf6 Kxf4 62. e8=Q Kf3 63. Kd6 Kf2 64. Qg8 Ke2 65. Qg4+ Kd2 66. e7 Kd3 67. e8=Q Kc2 68. Qc4+ Kd1 69. Qee2# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "2"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "rnbqkbnr/1p3ppp/4p3/pP1pP3/2p5/2P2N2/P2P1PPP/RNBQKB1R b KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Qc7 2. d4 cxd3 3. Bxd3 Nd7 4. Qe2 b6 5. O-O Ne7 6. Re1 Bb7 7. Ba3 Ng6 8. Bxg6 hxg6 9. Bxf8 Nxf8 10. Nbd2 Nd7 11. Rac1 Nc5 12. Qe3 Qd7 13. Nd4 Rc8 14. Rc2 Rc7 15. Rec1 O-O 16. N2b3 Rfc8 17. h4 a4 18. Nd2 Ne4 19. f3 Ng3 20. f4 Ne4 21. Qh3 Qe7 22. Kh2 Rc5 23. Kg1 R5c7 24. Kh2 Rxc3 25. Rxc3 Rxc3 26. Rxc3 Nxc3 27. h5 gxh5 28. Qxc3 Qh4+ 29. Kg1 Qe1+ 30. Kh2 Qh4+ 31. Kg1 Qe1+ 32. Kh2 Qh4+ 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "2"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rnbqkbnr/1p3ppp/4p3/pP1pP3/2p5/2P2N2/P2P1PPP/RNBQKB1R b KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1... Nd7 2. d4 f6 3. Bf4 Nh6 4. exf6 gxf6 5. Nh4 Nf7 6. Be2 Bg7 7. a4 O-O 8. Be3 f5 9. g3 Nf6 10. O-O e5 11. dxe5 Nxe5 12. Bd4 Ng6 13. Nxg6 hxg6 14. Nd2 Be6 15. Nf3 Re8 16. Ne5 Bf7 17. Ra2 Rc8 18. Nxf7 Kxf7 19. Bf3 Ne4 20. Bxe4 Rxe4 21. Bxg7 Kxg7 22. Rd2 Rc5 23. Rd4 b6 24. Kg2 Qd6 25. Rxe4 fxe4 26. Qd4+ Qf6 27. Rd1 Kf7 28. Qe3 Kg7 29. Rd2 Qe5 30. h4 Qf6 31. f3 exf3+ 32. Qxf3 Qe6 33. Re2 Qd7 34. Rf2 Qe7 35. Qg4 Qe5 36. Re2 Qxc3 37. Qd7+ Kh6 38. Qd8 Qg7 39. Qg5+ Kh7 40. Re7 d4 41. Qf6 Qxe7 42. Qxe7+ Kh6 43. Qd8 Kh7 44. Qxb6 d3 45. Qxc5 d2 46. Qc7+ Kg8 47. Qxc4+ Kh7 48. Qc7+ Kg8 49. Qd8+ Kg7 50. Qxd2 Kf8 51. h5 Kg7 52. hxg6 Kxg6 53. Qxa5 Kf5 54. Kf3 Ke6 55. Qd8 Ke5 56. b6 Ke6 57. Qd4 Ke7 58. Qd5 Ke8 59. Qd6 Kf7 60. b7 Kg7 61. b8=R Kf7 62. Rb7+ Kg8 63. Qb8# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "3"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bqk1nr/ppp2ppp/2np4/2b1p3/4P3/2PP1N2/PP3PPP/RNBQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. d4 Bb6 2. dxe5 Nxe5 3. Nxe5 dxe5 4. Qxd8+ Kxd8 5. a4 a5 6. Na3 Nf6 7. f3 Bc5 8. Nc4 Nd7 9. h4 h5 10. g3 f6 11. b3 Ke7 12. Rh2 Nb6 13. Nxb6 cxb6 14. Kd1 Be6 15. Kc2 Rad8 16. f4 exf4 17. gxf4 Bg4 18. Bd2 Bf3 19. Re1 Bg1 20. Rhe2 Rhe8 21. e5 Bxe2 22. Rxe2 Kf8 23. Bg2 Bh2 24. Bf3 Rxd2+ 25. Rxd2 Bxf4 26. Rd6 Rxe5 27. Rxb6 Bg3 28. b4 Bxh4 29. Rxb7 Bg3 30. Rb5 Rxb5 31. axb5 axb4 32. Bxh5 Ke7 33. Kb3 Bd6 34. Bg6 Ke6 35. cxb4 f5 36. Kc4 Kf6 37. Be8 Ke5 38. Bg6 Bb8 39. Kd3 Ba7 40. b6 Bxb6 41. Ke2 Kf4 42. Kf1 Bc7 43. Kg2 Ke5 44. b5 Kf6 45. Be8 Bb6 46. Bd7 g5 47. Bc6 g4 48. Bd7 Ke5 49. Bc8 Kf4 50. Be6 Ke4 51. Bd7 Ba7 52. b6 Bxb6 53. Bc8 Bd8 54. Bb7+ Kf4 55. Ba6 Bh4 56. Bb5 Kg5 57. Be2 f4 58. Bd1 Kh5 59. Be2 Bf6 60. Bd1 Kh4 61. Be2 Kh5 62. Bd1 Kh4 63. Be2 Bc3 64. Bd1 Bd4 65. Be2 Ba1 66. Bd1 Be5 67. Be2 Bd6 68. Bd1 Be7 69. Be2 Bd6 70. Bd1 Bc5 71. Be2 Be7 72. Bd1 Ba3 73. Be2 Bb4 74. Bd1 Ba5 75. Be2 Bc7 76. Bd1 Bb6 77. Be2 Bc7 78. Bd1 Ba5 79. Be2 Bd2 80. Bd1 Be1 81. Be2 Bb4 82. Bd1 Be7 83. Be2 Bc5 84. Bd1 Bd4 85. Be2 Be3 86. Bd1 Bc1 87. Be2 Ba3 88. Bd1 Bb2 89. Be2 Bd4 90. Bd1 Be3 91. Be2 Bc1 92. Bd1 Be3 93. Be2 Bd4 94. Bd1 Be5 95. Be2 Bf6 96. Bd1 Bc3 97. Be2 Be5 98. Bd1 Bd6 99. Be2 Bc5 100. Bd1 Bd6 101. Be2 Ba3 102. Bd1 Bb2 103. Be2 Bg7 104. Bd1 Ba1 105. Be2 Bf6 106. Bd1 Ba1 107. Be2 f3+ 108. Bxf3 gxf3+ 109. Kxf3 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "3"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "r1bqk1nr/ppp2ppp/2np4/2b1p3/4P3/2PP1N2/PP3PPP/RNBQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. d4 Bb6 2. Bb5 Bd7 3. O-O Nf6 4. Bg5 h6 5. Bxf6 Qxf6 6. d5 Nb8 7. Bxd7+ Nxd7 8. Nbd2 O-O 9. g3 a5 10. Kg2 Qe7 11. a4 g6 12. Nc4 f5 13. exf5 Rxf5 14. Nfd2 Ba7 15. f3 Nf6 16. Qb3 Rb8 17. Qb5 Bc5 18. Nxa5 Qf7 19. c4 Ba7 20. Nab3 c6 21. Qa5 b6 22. Qa6 cxd5 23. cxd5 Rd8 24. Qe2 Nxd5 25. Nc4 Ne7 26. Rac1 Bb8 27. Rc3 Nd5 28. Rcc1 Kg7 29. Nbd2 Qe6 30. Qd3 Rf7 31. Ne4 Bc7 32. Na3 Bb8 33. Nc4 Rb7 34. Rfd1 Ne7 35. a5 Ba7 36. Qc3 d5 37. a6 Rc7 38. Qxe5+ Qxe5 39. Nxe5 Rxc1 40. Rxc1 Bb8 41. Ng4 dxe4 42. a7 Bd6 43. Rd1 exf3+ 44. Kxf3 Rf8+ 45. Ke4 Nf5 46. Ra1 h5 47. Ne3 Nxe3 48. Kxe3 Ra8 49. Ke4 Bb4 50. Ra6 Bc5 51. Kd5 Bg1 52. Kc6 Bxh2 53. Kb7 Rxa7+ 54. Rxa7 Bxg3 55. Kxb6+ Kf6 56. Rh7 h4 57. Kc5 Kf5 58. Kd4 Kg4 59. Ke3 h3 60. Ke2 h2 61. Kf1 Kf3 62. Rf7+ Bf4 63. Rxf4+ Kxf4 64. Kg2 g5 65. Kxh2 g4 66. Kg2 Kf5 67. Kg3 Ke5 68. Kxg4 Ke6 69. b3 Kd5 70. Kf3 Kd6 71. Ke2 Kc6 72. Kd3 Kb6 73. b4 Kc7 74. Kd4 Kd6 75. b5 Kd7 76. Kd5 Kc7 77. Kc5 Kb7 78. b6 Kb8 79. Kb5 Kb7 80. Kc5 Kb8 81. Kb4 Kb7 82. Ka5 Kb8 83. Ka6 Ka8 84. Kb5 Kb7 85. Ka5 Kb8 86. Kb4 Ka8 87. Ka4 Kb7 88. Kb5 Kb8 89. Ka4 Kb7 90. Kb5 Kb8 91. Ka5 Kb7 92. Kb5 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "4"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1-0"]
+[FEN "rnbqkb1r/pp3ppp/3ppn2/2p5/2B1PP2/2N5/PPPP2PP/R1BQK1NR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bb5+ Bd7 2. Bxd7+ Qxd7 3. Nf3 Be7 4. O-O O-O 5. d3 Nc6 6. Bd2 d5 7. Ne5 Qc7 8. Nxc6 Qxc6 9. Qf3 c4 10. e5 Nd7 11. d4 Qb6 12. Rad1 Qxd4+ 13. Be3 Qxe3+ 14. Qxe3 Bc5 15. Rd4 Rae8 16. Na4 Bb4 17. a3 Be7 18. b4 cxb3 19. Qxb3 Nc5 20. Qb1 f6 21. Nc3 fxe5 22. Rdd1 exf4 23. Kh1 Rd8 24. h3 Bf6 25. Qb5 Rc8 26. Rf3 Bxc3 27. Rxc3 a6 28. Qxc5 Rxc5 29. Rxc5 g5 30. Rc7 Rf7 31. Rc8+ Kg7 32. Re8 Kf6 33. Kg1 Rc7 34. Re1 Rc6 35. Rf8+ Ke7 36. Rh8 Kf6 37. h4 Rxc2 38. hxg5+ Kf5 39. Kf1 e5 40. Rf8+ Kg4 41. Rxe5 Kg3 42. g6 Rc1+ 43. Ke2 hxg6 44. Rg5+ Kh2 45. Rxg6 Rc2+ 46. Kf3 Rc1 47. Rxf4 Rf1+ 48. Kg4 Rc1 49. Kf5 Rc5 50. Rd4 Kg1 51. g4 Rc3 52. g5 Re3 53. Rh6 Kf1 54. Rb4 Kg1 55. g6 d4 56. Rb1+ Kf2 57. Rb2+ Kg3 58. g7 Rf3+ 59. Ke6 Re3+ 60. Kd7 Kf3 61. g8=Q Re8 62. Qf7+ Ke4 63. Rh4+ Ke3 64. Qf4+ Kd3 65. Qxd4# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "4"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rnbqkb1r/pp3ppp/3ppn2/2p5/2B1PP2/2N5/PPPP2PP/R1BQK1NR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. e5 d5 2. Bb5+ Nfd7 3. Nf3 a6 4. Bxd7+ Bxd7 5. d4 Nc6 6. Ne2 cxd4 7. Nexd4 Bc5 8. Be3 Qb6 9. Rb1 Nxd4 10. Bxd4 Bxd4 11. Nxd4 Qa5+ 12. c3 Qxa2 13. O-O O-O 14. Qe1 Qa5 15. Rf3 f5 16. h3 Qc5 17. g4 a5 18. Kg2 fxg4 19. hxg4 Qe7 20. Qg3 a4 21. Rbf1 Rf7 22. f5 Raf8 23. Qh2 Qg5 24. Qf4 Qxf4 25. Rxf4 Bc8 26. g5 exf5 27. e6 Rc7 28. Nxf5 Re8 29. Nd6 Rd8 30. Rf7 Rxf7 31. Nxf7 Re8 32. Nd6 Rxe6 33. Nxc8 h5 34. gxh6 gxh6 35. Rf4 a3 36. bxa3 Kg7 37. Rb4 Kf6 38. Na7 Ke5 39. Kf2 Kd6 40. Rb6+ Ke5 41. Rxb7 d4 42. c4 Ra6 43. c5 Rxa3 44. c6 Ra2+ 45. Ke1 Ke4 46. Re7+ Kd3 47. Kf1 Ra1+ 48. Kf2 Ra2+ 49. Kf3 Ra3 50. c7 Rc3 51. c8=Q Rxc8 52. Nxc8 Kc2 53. Nd6 Kb1 54. Ke4 h5 55. Nc4 Kc2 56. Kxd4 h4 57. Re2+ Kd1 58. Kd3 h3 59. Ra2 Ke1 60. Ne3 h2 61. Re2# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "5"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bqk2r/pppnnpbp/3pp1p1/8/2PPP3/2N2N2/PP2BPPP/R1BQK2R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Be3 O-O 2. Qd2 d5 3. h4 dxe4 4. Nxe4 Nf5 5. Bg5 f6 6. Bf4 e5 7. dxe5 fxe5 8. Bg5 Qe8 9. c5 Nb8 10. h5 gxh5 11. Nh4 Nc6 12. Nxf5 Bxf5 13. Ng3 Nd4 14. Bc4+ Kh8 15. Nxf5 Rxf5 16. Be3 Rd8 17. O-O-O e4 18. Kb1 b6 19. Bg5 Rc8 20. Bh6 Bf6 21. cxb6 cxb6 22. Rc1 Rd8 23. Be3 b5 24. Be2 Nb3 25. Qxd8 Bxd8 26. axb3 Bb6 27. Rc2 Bxe3 28. fxe3 Rg5 29. Rc7 Qg8 30. Ka2 Rxg2 31. Bxh5 Rxb2+ 32. Ka1 Ra2+ 33. Kxa2 Qg2+ 34. Be2 Qxh1 35. Rc8+ Kg7 36. Bxb5 Qh2+ 37. Kb1 Qg1+ 38. Kb2 Qg3 39. Bc4 Qxe3 40. Rg8+ Kf6 41. Kc2 h5 42. Rf8+ Kg6 43. Rg8+ Kh7 44. Rd8 h4 45. Rf8 h3 46. Rf7+ Kg6 47. Rf8 Qd4 48. Rf1 h2 49. Kb1 e3 50. Ka2 e2 51. Rh1 e1=Q 52. Rxe1 Qd2+ 53. Ka3 Qxe1 54. Bd3+ Kg5 55. Ka4 h1=Q 56. Bb5 a5 57. Bc4 Qb4# 0-1
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "5"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bqk2r/pppnnpbp/3pp1p1/8/2PPP3/2N2N2/PP2BPPP/R1BQK2R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Be3 O-O 2. h4 Nf6 3. Qd2 b5 4. cxb5 Bb7 5. Bd3 a6 6. h5 axb5 7. hxg6 b4 8. gxf7+ Rxf7 9. Ne2 Nxe4 10. Qc2 d5 11. Bxe4 dxe4 12. Ng5 Rf6 13. Nxh7 Rf5 14. Ng3 Nd5 15. Nxf5 exf5 16. Qb3 Qd6 17. Rh4 Qc6 18. a4 Ra5 19. Ng5 Ba6 20. Rc1 Qxa4 21. Qxa4 Rxa4 22. Ne6 Ra2 23. Nxc7 Nxc7 24. Rxc7 Rxb2 25. Rh5 Re2+ 26. Kd1 b3 27. Rg5 Kf8 28. Bc1 b2 29. Bxb2 Rxb2 30. Rgxg7 Bc4 31. Rh7 Kg8 32. Rhd7 Rb1+ 33. Kd2 Rb8 34. Rxc4 Ra8 35. Ke3 f4+ 36. Kxf4 e3 37. fxe3 Kh8 38. Rc1 Re8 39. Rf7 Kg8 40. Rfc7 Rf8+ 41. Ke4 Rf6 42. d5 Kf8 43. Rb1 Rf7 44. Rb8+ Kg7 45. d6 Rd7 46. Rxd7+ Kf6 47. Rdb7 Kg5 48. Rh8 Kg6 49. Ke5 Kg5 50. Rg7# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "6"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bqkb1r/pppp1ppp/2nn4/4p3/2BP4/5N2/PPP2PPP/RNBQ1RK1 w kq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bd5 exd4 2. Qe2+ Be7 3. Re1 Kf8 4. Nbd2 Bf6 5. Nc4 Nxc4 6. Qxc4 Ne7 7. Bg5 d6 8. Bxf6 gxf6 9. Nxd4 c6 10. Bf3 Kg7 11. Rad1 d5 12. Qb4 Ng6 13. h3 Qb6 14. Qa3 a5 15. Bg4 c5 16. Ne2 Qb4 17. Ng3 Qxa3 18. bxa3 d4 19. Rb1 Rd8 20. Bxc8 Raxc8 21. Nf5+ Kf8 22. Rxb7 Rd5 23. Nh6 Ne5 24. Ra7 c4 25. f4 Nd7 26. Kf2 d3 27. cxd3 cxd3 28. Nf5 d2 29. Rd1 Re8 30. Ne3 Rd3 31. Nc4 Nc5 32. Rxd2 Re4 33. Rc2 Rxf4+ 34. Ke2 Re4+ 35. Kf2 Ne6 36. Rxa5 Nd4 37. Rb2 Kg7 38. Nd6 Rf4+ 39. Ke1 Re3+ 40. Kd2 Rg3 41. Ke1 Re3+ 42. Kd2 Rg3 43. Ke1 Re3+ 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "6"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "r1bqkb1r/pppp1ppp/2nn4/4p3/2BP4/5N2/PPP2PPP/RNBQ1RK1 w kq - 0 1"]
+[SetUp "1"]
+[Termination "ply cap"]
+
+1. Bb3 e4 2. Ne5 Be7 3. Nc3 O-O 4. a4 Kh8 5. Re1 f5 6. Re3 Nxe5 7. dxe5 Nf7 8. Bxf7 Rxf7 9. Nd5 d6 10. Nxe7 Rxe7 11. exd6 Re6 12. Re2 Rxd6 13. Rd2 Rxd2 14. Bxd2 Be6 15. Bc3 h6 16. f3 Qg5 17. fxe4 f4 18. Qf3 Rf8 19. h3 Rf7 20. Rf1 Kh7 21. Rf2 b6 22. Bd2 Qe5 23. Bc3 Qc5 24. b4 Qc6 25. a5 bxa5 26. bxa5 Qc5 27. Be1 g5 28. Qc3 Qxc3 29. Bxc3 Bd7 30. Rd2 Bc6 31. Rd4 Re7 32. Rc4 Re6 33. Kf2 Kg6 34. e5 Kh5 35. g3 fxg3+ 36. Kxg3 a6 37. Bb2 Rg6 38. Bd4 Re6 39. Ba1 Rg6 40. Bd4 Re6 41. Bb2 Kg6 42. h4 Bd5 43. Rxc7 Rc6 44. Rxc6+ Bxc6 45. e6 gxh4+ 46. Kxh4 Kf5 47. e7 Ke6 48. Kh5 Kxe7 49. Ba3+ Ke6 50. Kxh6 Be8 51. Kg5 Bf7 52. c4 Kd7 53. Bb2 Bxc4 54. Kf5 Kd8 55. Bf6+ Kd7 56. Bh4 Be6+ 57. Ke5 Kc6 58. Kxe6 Kb5 59. Bd8 Kc6 60. Bb6 Kb7 61. Kd7 Kb8 62. Kc6 Ka8 63. Bg1 Kb8 64. Be3 Ka8 65. Kb6 Kb8 66. Kxa6 Ka8 67. Bc1 Kb8 68. Bh6 Ka8 69. Bc1 Kb8 70. Be3 Ka8 71. Kb6 Kb8 72. Bf2 Ka8 73. Bg1 Kb8 74. Bd4 Ka8 75. a6 Kb8 76. Be5+ Ka8 77. Bd4 Kb8 78. Bg1 Ka8 79. Kb5 Kb8 80. Bf2 Ka8 81. Bg1 Kb8 82. Ka5 Ka8 83. Bf2 Kb8 84. Be3 Ka8 85. a7 Kb7 86. Kb4 Ka8 87. Bf2 Kb7 88. Bc5 Ka8 89. Ka5 Kb7 90. Be3 Ka8 91. Kb5 Kb7 92. Kb4 Ka8 93. Bf2 Kb7 94. Ka5 Ka8 95. Ka4 Kb7 96. Bd4 Ka8 97. Kb4 Kb7 98. Ka3 Ka8 99. Kb3 Kb7 100. Kc2 Ka8 101. Kd1 Kb7 102. Bg1 Ka8 103. Ke2 Kb7 104. Bf2 Ka8 105. Kd1 Kb7 106. Kd2 Ka8 107. Kc1 Kb7 108. Bd4 Ka8 109. Kb2 Kb7 110. Bg1 Ka8 111. Ka1 Kb7 112. Ka2 Ka8 113. Kb2 Kb7 114. Bf2 Ka8 115. Bb6 Kb7 116. Bg1 Ka8 117. Be3 Kb7 118. Kc3 Ka8 119. Kc4 Kb7 120. Kd3 Ka8 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "7"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "rnbqkb1r/ppp2ppp/4pn2/3p4/2PPP3/8/PP3PPP/RNBQKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. e5 Bb4+ 2. Bd2 Bxd2+ 3. Nxd2 Nfd7 4. Qh5 Nc6 5. Ngf3 Nb4 6. cxd5 exd5 7. e6 Qe7 8. Qxf7+ Qxf7 9. exf7+ Kxf7 10. Kd1 Nf8 11. a3 Nc6 12. Rc1 Ne6 13. Bb5 Ncd8 14. Re1 c6 15. Bd3 Ke7 16. Bf5 Kd6 17. Rc3 Nf4 18. Bxc8 Rxc8 19. g3 Nfe6 20. Re2 g5 21. Nb3 Rc7 22. h4 g4 23. Ne5 h5 24. f3 gxf3 25. Rxf3 Rg7 26. Ree3 b6 27. a4 Rhg8 28. Rd3 Rf8 29. Rxf8 Nxf8 30. g4 c5 31. gxh5 c4 32. Rf3 Nfe6 33. Nc1 Nxd4 34. Re3 Rg1+ 35. Kd2 Rg2+ 36. Kd1 Rg1+ 37. Kd2 Rg2+ 38. Kd1 Nf5 39. Re1 Rxb2 40. Nf3 Nc6 41. Re2 c3 42. Nd3 Rb3 43. Re8 Kd7 44. Re1 Nfd4 45. Nxd4 Nxd4 46. Re3 Kd6 47. h6 Rb2 48. Nxb2 cxb2 49. Rb3 Nxb3 50. Kc2 Nd2 51. Kxb2 Nc4+ 52. Kb3 Ne5 53. h7 Nf7 54. Kb4 Kc6 55. Kb3 Kc5 56. h5 Nh8 57. Kc3 a6 58. Kd2 b5 59. axb5 Kxb5 60. Kd3 Kc5 61. Kc3 d4+ 62. Kb3 Kb5 63. h6 a5 64. Kc2 Kc5 65. Kb3 Kb5 66. Kb2 a4 67. Kb1 d3 68. Kc1 Kc4 69. Kd2 Kd4 70. Ke1 Ke3 71. Kd1 Kd4 72. Ke1 a3 73. Kf2 a2 74. Kf3 a1=Q 75. Kf4 Kd5 76. Ke3 Kc4 77. Kd2 Qd4 78. Ke1 Qf4 79. Kd1 Qf2 80. Kc1 Qc2# 0-1
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "7"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "rnbqkb1r/ppp2ppp/4pn2/3p4/2PPP3/8/PP3PPP/RNBQKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. e5 Ne4 2. Bd3 c5 3. cxd5 exd5 4. Bxe4 dxe4 5. d5 Na6 6. Ne2 Nb4 7. Nf4 g5 8. Nh5 Nd3+ 9. Kf1 Nxe5 10. h4 h6 11. hxg5 hxg5 12. Qa4+ Bd7 13. Qxe4 Qe7 14. f4 gxf4 15. Bxf4 f6 16. Nxf6+ Qxf6 17. Rxh8 Qxh8 18. Qxe5+ Qxe5 19. Bxe5 O-O-O 20. Bf6 Re8 21. Nc3 Bh6 22. g4 Bxg4 23. Kg2 Re3 24. Rg1 Kd7 25. Kf2 Rf3+ 26. Ke1 Bh5 27. Bg5 Bg7 28. Kd2 Bd4 29. Re1 Rf2+ 30. Kc1 Rg2 31. Re7+ Kd6 32. Re6+ Kc7 33. Nb5+ Kc8 34. Bf6 Rg4 35. Nxa7+ Kb8 36. Bxd4 Rxd4 37. Nb5 Rd1+ 38. Kc2 Rxd5 39. Rh6 Bd1+ 40. Kc3 Rd8 41. Kc4 Be2+ 42. Kxc5 Bxb5 43. Kxb5 Ka7 44. b3 Rg8 45. Rh5 Re8 46. a3 Rf8 47. Ka4 Re8 48. Ka5 Rf8 49. Ka4 Re8 50. Kb4 Rf8 51. a4 Rf4+ 52. Ka3 Rf8 53. a5 Kb8 54. a6 bxa6 55. Ka2 Rf4 56. Rh8+ Kc7 57. Ka3 Kd7 58. Rh7+ Kc6 59. Ra7 Kb6 60. Rh7 Kc6 61. Rh6+ Kc7 62. Rxa6 Kb8 63. Rb6+ Ka7 64. Rh6 Rf8 65. Kb4 Rf4+ 66. Kc3 Rf8 67. Rh7+ Kb8 68. Rh4 Rf3+ 69. Kb4 Kc7 70. Ka5 Rxb3 71. Rc4+ Kb8 72. Rc6 Rf3 73. Kb4 Rf8 74. Rh6 Re8 75. Kb5 Kc7 76. Rh5 Kb8 77. Rh6 Rf8 78. Kb6 Re8 79. Rd6 Kc8 80. Kc6 Kb8 81. Kb6 Rf8 82. Rh6 Re8 83. Kb5 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "8"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "rn1qkb1r/pp3ppp/2p1pnb1/3p4/3P1BP1/2N1PP2/PPP4P/R2QKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h4 h5 2. g5 Ng8 3. Nge2 Bd6 4. Qd2 Ne7 5. e4 Bb4 6. a3 Ba5 7. Qe3 O-O 8. Bg3 Nd7 9. Bh3 Re8 10. O-O-O b5 11. Nf4 b4 12. Nce2 Nb6 13. a4 Nxa4 14. Rhf1 Bc7 15. Nxg6 Nxg6 16. e5 Qd7 17. b3 Nc3 18. Nxc3 bxc3 19. f4 Ne7 20. Qxc3 a5 21. Kd2 a4 22. b4 Reb8 23. Rb1 c5 24. dxc5 a3 25. Rb3 a2 26. g6 fxg6 27. Ra1 Ra4 28. Qd3 Kh7 29. Kc1 Raxb4 30. Rxb4 Rxb4 31. Rxa2 Qc6 32. Bf2 Rxf4 33. Ra6 Qb7 34. Rxe6 Rxf2 35. Rxe7 Qa8 36. Qc3 Ba5 37. Qd4 Rh2 38. Bf5 Rh1+ 39. Qd1 Rxd1+ 40. Kxd1 gxf5 41. Ke2 d4 42. c6 Qxc6 43. Kf2 Bd8 44. Rxg7+ Kxg7 45. Kg1 Qxc2 46. e6 Qe2 47. e7 Bxe7 48. Kh1 Qf1+ 49. Kh2 Bd6# 0-1
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "8"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "rn1qkb1r/pp3ppp/2p1pnb1/3p4/3P1BP1/2N1PP2/PPP4P/R2QKBNR w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h4 h5 2. g5 Ng8 3. Qd2 Bd6 4. Bxd6 Qxd6 5. Qh2 Qxh2 6. Rxh2 Nd7 7. e4 Ne7 8. O-O-O b5 9. Re1 a6 10. Nh3 Rd8 11. Nf4 dxe4 12. fxe4 O-O 13. a4 e5 14. Nxg6 Nxg6 15. d5 cxd5 16. exd5 bxa4 17. Nxa4 f5 18. gxf6 Nxf6 19. Nc5 Ng4 20. Rh3 Rf6 21. Bxa6 Nf4 22. Ra3 Ng2 23. Rd1 Nxh4 24. Ne6 Ra8 25. d6 Ne3 26. d7 Rxe6 27. Bc4 Rd8 28. Rxe3 Ng6 29. Bxe6+ Kf8 30. Bc4 h4 31. Rd6 h3 32. Rxh3 Nf4 33. Rh7 e4 34. Rd2 e3 35. Rd4 Ne6 36. Rh8+ Ke7 37. Re8+ Rxe8 38. dxe8=R+ Kxe8 39. Re4 g5 40. Bxe6 e2 41. Bg4+ Kf8 42. Re3 e1=B 43. Rxe1 Kg7 44. Re2 Kf7 45. Re6 Kg8 46. b4 Kf8 47. b5 Kg7 48. b6 Kf8 49. b7 Kg7 50. b8=Q Kf7 51. Qe8+ Kg7 52. Qd7+ Kf8 53. Re8# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "9"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "1/2-1/2"]
+[FEN "r1bqkb1r/pp3ppp/2np1n2/4p3/4P3/1NN5/PPP2PPP/R1BQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "ply cap"]
+
+1. Be3 Be7 2. f3 Be6 3. Qd2 d5 4. exd5 Nxd5 5. Nxd5 Qxd5 6. Qxd5 Bxd5 7. O-O-O O-O-O 8. a3 h5 9. Bd3 h4 10. Rhe1 h3 11. Bf5+ Kb8 12. Bxh3 Bxf3 13. Rxd8+ Bxd8 14. Nd2 Bh5 15. Bf5 Ne7 16. Bd3 Bg6 17. Bg1 Bxd3 18. cxd3 f6 19. Nf3 Nd5 20. g3 Bb6 21. Bxb6 Nxb6 22. h4 Rd8 23. Kc2 Na4 24. d4 exd4 25. Rd1 Rc8+ 26. Kb1 d3 27. Rxd3 Re8 28. Rd4 Re3 29. Rxa4 Rxf3 30. Rg4 g5 31. hxg5 fxg5 32. Rxg5 Rf2 33. Rd5 Rg2 34. Rd8+ Kc7 35. Rd3 a5 36. a4 b5 37. Rc3+ Kb6 38. Rb3 Rg1+ 39. Kc2 Rg2+ 40. Kc1 Ka6 41. axb5+ Kb6 42. Kb1 Rg1+ 43. Ka2 Re1 44. Rf3 Kxb5 45. Rc3 Rg1 46. Rd3 Kb4 47. Rb3+ Kc5 48. Rf3 Kc4 49. Rb3 Kc5 50. Re3 Kb4 51. Rc3 Rf1 52. Rb3+ Ka4 53. Rd3 Re1 54. Ra3+ Kb5 55. Rb3+ Ka4 56. Rc3 Kb5 57. Rd3 Re4 58. Rb3+ Kc6 59. Rc3+ Kb6 60. Rb3+ Kc5 61. Rd3 a4 62. Rc3+ Kb6 63. Kb1 Ka5 64. Rf3 Re2 65. Ka2 Kb4 66. Rf4+ Kb5 67. Rf3 Kb4 68. Rf4+ Kb5 69. Rf5+ Kb4 70. Rf3 Rd2 71. Rf4+ Kb5 72. Rf3 Kb4 73. Ra3 Re2 74. Rd3 Rf2 75. Rd4+ Kb5 76. Rd3 Kb4 77. Re3 Rg2 78. Ra3 Re2 79. Rc3 Rg2 80. Re3 Rf2 81. Re4+ Kb5 82. Re1 Rg2 83. Re3 Kb4 84. Rc3 Re2 85. Ra3 Rd2 86. Kb1 Rh2 87. Rd3 Re2 88. Rc3 Rg2 89. Ka2 Rg1 90. Rd3 Rg2 91. Re3 Rf2 92. Re4+ Kb5 93. g4 Rg2 94. Kb1 Ka5 95. Kc1 Kb5 96. Rd4 Rg1+ 97. Kc2 Rg3 98. Kb1 Rg2 99. Ka2 Ka5 100. Rf4 Kb5 101. Kb1 Rg3 102. Ka1 Rg2 103. Ka2 Rg3 104. Re4 Rg2 105. Re3 Kb4 106. Rh3 Rg1 107. Rh4 Rg3 108. g5+ Kb5 109. Rh5 Ka5 110. Kb1 Kb5 111. Kc1 Kc4 112. g6 Rxg6 113. Kb1 Rg2 114. Rh4+ Kb3 115. Rh3+ Kb4 116. Rc3 Rg1+ 117. Ka2 Rg6 118. Re3 Rg2 119. Rc3 Rg7 120. Re3 Rg2 1/2-1/2
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "9"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1-0"]
+[FEN "r1bqkb1r/pp3ppp/2np1n2/4p3/4P3/1NN5/PPP2PPP/R1BQKB1R w KQkq - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Bc4 Be6 2. Qe2 Be7 3. Be3 Qc8 4. Bxe6 fxe6 5. O-O-O O-O 6. g4 Ne8 7. h4 Nc7 8. Kb1 Rb8 9. a4 a6 10. g5 b5 11. a5 Qe8 12. Qg4 b4 13. Ne2 Qc8 14. h5 Nb5 15. Bb6 Bd8 16. Bxd8 Rxd8 17. Rhf1 Na3+ 18. bxa3 bxa3 19. Rd3 d5 20. g6 h6 21. exd5 Rb4 22. Qh3 Nxa5 23. Rc1 e4 24. Rc3 Qb8 25. Qxe6+ Kh8 26. Ka2 e3 27. Qxe3 Re8 28. Qd3 Qa7 29. d6 Nc4 30. d7 Rd8 31. Qd4 Qb8 32. Rxc4 Rxc4 33. Qxc4 Rxd7 34. Qa4 Rb7 35. Qf4 Qg8 36. Qe3 a5 37. Ka1 Rb8 38. Nbd4 Rb2 39. Qxa3 Rb4 40. c3 Rxd4 41. Nxd4 Qa8 42. Qa4 Kg8 43. Re1 Kf8 44. Qd7 Kg8 45. Qe8+ Qxe8 46. Rxe8# 1-0
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "10"]
+[White "Chess1 V7"]
+[Black "Stockfish a0eb0b756e"]
+[Result "0-1"]
+[FEN "r1bq1rk1/ppp2pp1/1bnp1n1p/4p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 w - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. h3 Na5 2. a3 Nxc4 3. dxc4 Bxe3 4. Qxe3 b6 5. Rad1 Nd7 6. b3 Bb7 7. Nd2 Qh4 8. Nd5 Bxd5 9. cxd5 f5 10. exf5 Rxf5 11. Qc3 Rc8 12. Rde1 Qd4 13. Qxd4 exd4 14. f4 Rxd5 15. Nf3 Nf6 16. g4 Kf7 17. Rf2 Re8 18. Rxe8 Kxe8 19. a4 Kf7 20. Kg2 Ne4 21. Rf1 Nc3 22. Ne1 b5 23. axb5 Rxb5 24. Nd3 Ra5 25. Kf3 Ra2 26. Nb4 Rb2 27. Ra1 c5 28. Rxa7+ Kf6 29. Nc6 Rxc2 30. Nd8 d3 31. Rf7+ Kg6 32. f5+ Kh7 33. f6 Kg6 34. fxg7 Kh7 35. Rf8 Kxg7 36. Ne6+ Kh7 37. Kf4 Rf2+ 38. Ke3 d2 39. Kxf2 d1=Q 40. Re8 Ne4+ 41. Ke3 Ng5 42. Re7+ Kg8 43. Rg7+ Kh8 44. Re7 Qxb3+ 45. Kf2 Qf3+ 46. Ke1 Qc3+ 47. Ke2 Qf3+ 48. Ke1 Nxe6 49. Kd2 Qxh3 50. Ra7 Qxg4 51. Ra8+ Kg7 52. Ra7+ Kf6 53. Kc1 Nd4 54. Ra2 Ne2+ 55. Kd2 Qb4+ 56. Ke3 Qc3+ 57. Ke4 Qd4+ 58. Kf3 Qd5+ 59. Kf2 Qxa2 60. Ke1 Nf4 61. Kd1 Qb2 62. Ke1 Qe2# 0-1
+
+[Event "V7 audit: 12000 nodes per move"]
+[Site "Linux x86-64"]
+[Date "2026.12.13"]
+[Round "10"]
+[White "Stockfish a0eb0b756e"]
+[Black "Chess1 V7"]
+[Result "1/2-1/2"]
+[FEN "r1bq1rk1/ppp2pp1/1bnp1n1p/4p3/2B1P3/2NPBN2/PPPQ1PPP/R4RK1 w - - 0 1"]
+[SetUp "1"]
+[Termination "normal"]
+
+1. Rae1 Na5 2. Bxb6 axb6 3. Bb3 Nxb3 4. axb3 c5 5. Ra1 Rxa1 6. Rxa1 Bd7 7. Ne2 Nh5 8. b4 f5 9. bxc5 bxc5 10. b4 cxb4 11. Qxb4 fxe4 12. dxe4 Bg4 13. Ra3 Bxf3 14. Rxf3 Rxf3 15. gxf3 Qc7 16. Qb3+ Kh7 17. Kf1 Qd7 18. Kg2 Qe7 19. Kf1 Kg6 20. Qc4 Qd7 21. Qb3 Kh7 22. Kg2 Qe7 23. Qd5 Qg5+ 24. Kf1 Qf6 25. Kg2 Qe7 26. Kf1 Qh4 27. Kg2 Qg5+ 28. Kh1 Qf6 29. Qb3 Qg5 30. Qb4 Qe7 31. Qb3 Qf6 32. Kg2 Qg5+ 33. Kf1 Qe7 34. Qd5 Qd7 35. Kg2 b6 36. Kg1 Qh3 37. Qf7 b5 38. c3 Kh8 39. Qf8+ Kh7 40. Qf7 Kh8 41. Qe8+ Kh7 42. Qf7 1/2-1/2

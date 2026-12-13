@@ -103,3 +103,60 @@ Use the opening file linked in README (SHA-256 after extraction:
 unset SYZYGY_PATH
 python3 tests/match.py /tmp/baseline ./engine popularpos_lichess.epd --offset 300 --pairs 150 --movetime 100 --jobs 2
 ```
+
+## V8 vs V7
+
+V7 is `35ce353`. The intermediate **cache-only** build changes depth-zero TT
+bound eligibility, not move generation or evaluation. V8 adds performance
+changes to that build. V7 allowed a deeper quiescence result to bypass the
+first-ply checking-capture exception. On WAC.012 a deep search followed by a
+first-ply search gave −305 cp instead of +208 cp. With the fix, both policies
+reproduce their cold scores in either order. The audit's 11 discrepancies in
+that warm/cold check disappeared.
+
+### Equivalence and speed
+
+Optimized native Linux x86-64 builds, one search thread. Median of four
+interleaved `bench 11` runs per build:
+
+| Build | Nodes | Seconds | Nodes/s |
+|---|---:|---:|---:|
+| V7 | 1,405,322 | 4.439 | 316,592 |
+| Cache-only | 1,275,323 | 3.916 | 325,738 |
+| V8 | 1,275,323 | 3.341 | 381,779 |
+
+V8 gained **17.2% throughput** over cache-only with the same tree size. The
+larger time difference against V7 includes the different search tree. V8 and
+cache-only agreed on best move, score, completed depth, nodes and the recorded
+PV prefix in all 417 fresh searches (300 WAC at 5k, 24 BK at 100k and 93 game
+and opening positions at 80k). Raw NNUE and centipawn outputs matched V7 on
+5,244 distinct FENs. Lazy and incremental accumulator checks passed. AArch64
+baseline and Cortex-A76 translation units compiled; isolated ARM kernels were
+checked under emulation, not benchmarked on an Android device.
+
+In a separate direct comparison using `tests/quality.py` on WAC (one timed
+pass, alternating order, fresh state), V7 → V8:
+
+| Limit | V7 | V8 | Newly correct / lost |
+|---|---:|---:|---:|
+| 5,000 nodes | 201/300 | 203/300 | 2 / 0 |
+| 100 ms | 246/300 | 250/300 | 6 / 2 |
+
+The fixed-node gains were WAC.001 and WAC.136. Timed results vary by run;
+reference-move counts on this development suite do not measure Elo.
+
+### Paired match against V7
+
+V8 scored **58 wins, 198 draws and 44 losses** (52.33%) over 150 fresh opening
+pairs, 100 ms per move. Estimated relative Elo **+16.2**, approximate paired
+95% interval **[−3.5, +36.0]**. The result favours V8 but does not establish
+an Elo improvement. Pair counts for 0, ½, 1, 1½ and 2 points were 2, 22, 89,
+34 and 3. There were 100 adjudications, two checkmates, 185 rule/position
+draws and 13 draws at the ply cap. Both engines used one thread, Hash 16 MiB
+requested, book and tablebases off. The test used the match harness with
+additional move logging; all 300 PGNs were replayed to check legality.
+
+```sh
+unset SYZYGY_PATH
+python3 tests/match.py /tmp/v7 ./engine popularpos_lichess.epd --offset 500 --pairs 150 --movetime 100 --jobs 2
+```

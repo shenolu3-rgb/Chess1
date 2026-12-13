@@ -272,13 +272,12 @@ void initTables(){
 }
 
 inline Bitboard slideAttack(int d, int sq, Bitboard occ){
-    Bitboard ray = RAY[d][sq];
-    Bitboard blockers = ray & occ;
-    if (blockers) {
-        int bsq = RAY_POS[d] ? bsf(blockers) : bsr(blockers);
-        ray &= ~RAY[d][bsq];
-    }
-    return ray;
+    const Bitboard ray = RAY[d][sq];
+    const Bitboard blockers = ray & occ;
+    // The increasing rays out of h8 and decreasing rays out of a1 are
+    // empty. A sentinel there makes the bit scan safe even on an open ray.
+    const int first = RAY_POS[d] ? bsf(blockers | sqBB(63)) : bsr(blockers | sqBB(0));
+    return ray & ~RAY[d][first];
 }
 inline Bitboard getRookAttacks(int sq, Bitboard occ){
     return slideAttack(0,sq,occ)|slideAttack(1,sq,occ)|slideAttack(2,sq,occ)|slideAttack(3,sq,occ);
@@ -475,6 +474,18 @@ namespace NNUE {
     };
     static_assert(sizeof(S19Stack) == 35204, "unexpected Stockfish 19 stack size");
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // The NEON kernel broadcasts four adjacent activations to all 32
+    // outputs. Reorder weights once at load time, never on disk.
+    static void s19PrepareFc0(S19Stack& st) {
+        int8_t packed[S19_L2 * S19_L];
+        for (int j = 0; j < S19_L; j += 4)
+            for (int o = 0; o < S19_L2; ++o)
+                memcpy(packed + j * S19_L2 + o * 4, st.fc0w + o * S19_L + j, 4);
+        memcpy(st.fc0w, packed, sizeof(packed));
+    }
+#endif
+
     struct S19Net {
         int16_t ftBias[S19_L];
         int8_t* threatW = nullptr;                    // [59808][1024], already ordered as the feature index
@@ -524,15 +535,12 @@ namespace NNUE {
                       + S19_KingBucket[ksq ^ flip] * 704 + orient;
         return block * S19_PSQ_BLOCK + (sq ^ off);
     }
-    // The material block: 2 when the opponent still has a queen, else 1 while any rook or queen is
-    // on the board, else 0. It follows material, so a capture can invalidate every psq index.
     // The psq block: 2 if the opponent still has a queen, else 1 if there is a rook or queen left,
     // else 0. Pure material, so it comes from the bitboards -- the mailbox walk this used to do runs
     // on every accumulator update, three times over.
     inline int s19Block(const Bitboard* pbb, int persp) {
-        const int queens[2] = {popcount(pbb[WQ]), popcount(pbb[BQ])};
-        if (queens[1 - persp]) return 2;
-        return (queens[0] + queens[1] + popcount(pbb[WR]) + popcount(pbb[BR])) ? 1 : 0;
+        if (pbb[makePiece(1-persp, PT_QUEEN)]) return 2;
+        return (pbb[WQ] | pbb[BQ] | pbb[WR] | pbb[BR]) ? 1 : 0;
     }
     // PP_3Wide: a pawn pairs with every pawn on its own or an adjacent file, each unordered pair
     // once. The ids are 48*colour + (square - A2) on the oriented board and the index is the
@@ -733,6 +741,9 @@ namespace NNUE {
                 err = "truncated layer stack " + to_string(s);
                 return false;
             }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            s19PrepareFc0(n->stacks[s]);
+#endif
         }
         if (fgetc(f) != EOF || ferror(f) || second) {
             err = "trailing bytes after the last layer stack";
@@ -974,29 +985,10 @@ namespace NNUE {
         for (int i = 0; i < S19_L; ++i) a[i] = (int16_t)(a[i] - w[i]);
 #endif
     }
-    // A position in the shape the feature code wants it, built in one pass over the mailbox.
     struct S19Pos {
         Bitboard bb[12];
         Bitboard occ, pawnTargets, minorSliderTargets, queenTargets;
     };
-    static S19Pos s19MakePos(const int* mb) {
-        S19Pos p;
-        for (int i = 0; i < 12; ++i) p.bb[i] = 0;
-        p.occ = p.pawnTargets = p.minorSliderTargets = p.queenTargets = 0;
-        for (int sq = 0; sq < 64; ++sq) {
-            const int pc = mb[sq];
-            if (pc == EMPTY) continue;
-            p.bb[pc] |= sqBB(sq);
-            p.occ |= sqBB(sq);
-            const int t = typeOf(pc);
-            if (t == PT_KNIGHT || t == PT_ROOK) p.pawnTargets |= sqBB(sq);
-            if (t != PT_QUEEN && t != PT_KING) p.minorSliderTargets |= sqBB(sq);
-            if (t != PT_KING) p.queenTargets |= sqBB(sq);
-        }
-        return p;
-    }
-    // The same position, but taken from the piece bitboards the board already keeps up to date
-    // instead of walking the mailbox.
     static S19Pos s19MakePosFrom(const Bitboard* pbb) {
         S19Pos p;
         memcpy(p.bb, pbb, sizeof(p.bb));
@@ -1014,16 +1006,13 @@ namespace NNUE {
             // a white pawn attacks `sq` from the squares a black pawn on `sq` would attack, and back
             r |= (PAWN_ATT[BLACK][sq] & p.bb[WP]) | (PAWN_ATT[WHITE][sq] & p.bb[BP]);
             r |= KNIGHT_ATT[sq] & (p.bb[WN] | p.bb[BN]);
-            r |= KING_ATT[sq] & (p.bb[WK] | p.bb[BK]);
             r |= getBishopAttacks(sq, p.occ) & (p.bb[WB] | p.bb[BB] | p.bb[WQ] | p.bb[BQ]);
             r |= getRookAttacks(sq, p.occ) & (p.bb[WR] | p.bb[BR] | p.bb[WQ] | p.bb[BQ]);
         }
         return r;
     }
-    // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
-    // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting.
-    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap) {
+    // Enumerate only the affected attackers, in key order for the merge below.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, S19Tuple* out, int cap) {
         int n = 0;
         auto emit = [&](int attacker, int from, int to) {
             if (n >= cap) return;
@@ -1032,25 +1021,20 @@ namespace NNUE {
             out[n].to = (uint8_t)to;
             ++n;
         };
-        // A piece standing off the interesting squares only matters if it attacks one of them, so
-        // its attack set is trimmed to `dst` first and is usually empty -- this is what keeps the
-        // per-move cost to a few dozen tuples instead of a full enumeration.
         for (int c = 0; c < 2; ++c) {
-            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)];
+            Bitboard pawns = src & pos.bb[makePiece(c, PT_PAWN)];
             while (pawns) {
                 const int from = pop_lsb(pawns);
                 Bitboard att = PAWN_ATT[c][from] & pos.pawnTargets;
-                if (!(sqBB(from) & src)) att &= dst;
                 while (att) emit(c * 8 + 1, from, pop_lsb(att));
             }
             for (int pt = PT_KNIGHT; pt <= PT_QUEEN; ++pt) {
                 const int sfType = pt + 1;
                 const Bitboard targets = (sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets;
-                Bitboard pcs = pos.bb[makePiece(c, pt)];
+                Bitboard pcs = src & pos.bb[makePiece(c, pt)];
                 while (pcs) {
                     const int from = pop_lsb(pcs);
                     Bitboard att = s19Attacks(sfType, from, pos.occ, c) & targets;
-                    if (!(sqBB(from) & src)) att &= dst;
                     while (att) emit(c * 8 + sfType, from, pop_lsb(att));
                 }
             }
@@ -1081,16 +1065,17 @@ namespace NNUE {
     static inline uint32_t s19PairKey(const S19Pair& q) {
         return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
     }
-    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap) {
+    static int s19PairTuples(const S19Pos& pos, Bitboard dirty, S19Pair* out, int cap) {
         int n = 0;
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
-            Bitboard rest = pawns;
+            // Only pairs with a changed endpoint can contribute a delta.
+            const int file = fileOf(a);
+            Bitboard rest = pawns & (FILE_MASKS[file] | ADJ_FILE_MASKS[file]);
+            if (!(dirty & sqBB(a))) rest &= dirty;
             while (rest) {
                 const int b = pop_lsb(rest);
-                const int df = fileOf(b) - fileOf(a);
-                if (df < -1 || df > 1) continue;
                 if (n >= cap) return n;
                 out[n].a = (uint8_t)a;
                 out[n].b = (uint8_t)b;
@@ -1107,11 +1092,10 @@ namespace NNUE {
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
-            Bitboard rest = pawns;
+            const int file = fileOf(a);
+            Bitboard rest = pawns & (FILE_MASKS[file] | ADJ_FILE_MASKS[file]);
             while (rest) {
                 const int k = pop_lsb(rest);
-                const int df = fileOf(k) - fileOf(a);
-                if (df < -1 || df > 1) continue;
                 if (n >= cap) break;
                 out[n++] = s19PairIndex(persp, ksq, a, (pos.bb[WP] >> a) & 1 ? WHITE : BLACK,
                                         k, (pos.bb[WP] >> k) & 1 ? WHITE : BLACK);
@@ -1202,6 +1186,30 @@ namespace NNUE {
         return ok;
     }
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // Keep a tile of 128 accumulator elements in registers across all
+    // additions/removals for one perspective. Rows need not be aligned.
+    static void s19ApplyRowsNeon(int16_t** accs, const int8_t* const* rows,
+                                 const uint8_t* add, int n) {
+        for (int i = 0; i < n;) {
+            int end = i + 1;
+            while (end < n && accs[end] == accs[i]) ++end;
+            for (int base = 0; base < S19_L; base += 128) {
+                int16x8_t v[16];
+                for (int j = 0; j < 16; ++j) v[j] = vld1q_s16(accs[i] + base + 8*j);
+                for (int t = i; t < end; ++t) {
+                    const int8_t* row = rows[t] + base;
+                    for (int j = 0; j < 16; ++j) {
+                        int8x8_t w = vld1_s8(row + 8*j);
+                        v[j] = add[t] ? vaddw_s8(v[j], w) : vsubw_s8(v[j], w);
+                    }
+                }
+                for (int j = 0; j < 16; ++j) vst1q_s16(accs[i] + base + 8*j, v[j]);
+            }
+            i = end;
+        }
+    }
+#endif
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                     const uint8_t* NN_RESTRICT add, int n) {
         s19StatRows += (uint64_t)n;
@@ -1217,6 +1225,9 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        s19ApplyRowsNeon(accs, rows, add, n);
+        return;
 #endif
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
@@ -1228,15 +1239,16 @@ namespace NNUE {
     static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
         const int ksq = kingSquare(b, p);
         const int block = s19Block(b.pieceBB, p);
-        const S19Pos pos = s19MakePos(b.mailbox);
+        const S19Pos pos = s19MakePosFrom(b.pieceBB);
         int16_t* accs[S19_MAX_ROWS];
         const int8_t* rows[S19_MAX_ROWS];
         uint8_t add[S19_MAX_ROWS];
         int n = 0;
         memcpy(acc, s19->ftBias, sizeof(int16_t) * S19_L);
-        for (int sq = 0; sq < 64; ++sq) {
+        Bitboard occupied = pos.occ;
+        while (occupied) {
+            const int sq = pop_lsb(occupied);
             const int pc = b.mailbox[sq];
-            if (pc == EMPTY) continue;
             rows[n] = s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             accs[n] = acc; add[n++] = 1;
         }
@@ -1249,7 +1261,7 @@ namespace NNUE {
         for (int i = 0; i < n; ++i) __builtin_prefetch(rows[i], 0, 3), __builtin_prefetch(rows[i] + 64, 0, 3),
                                     __builtin_prefetch(rows[i] + 128, 0, 3), __builtin_prefetch(rows[i] + 192, 0, 3);
         S19Tuple tuples[512];
-        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512);
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), tuples, 512);
         m = s19TupleIndices(tuples, t, b.mailbox, p, ksq, idx);
         for (int i = 0; i < m; ++i) {
             rows[n] = s19->threatW + (size_t)idx[i] * S19_L;
@@ -1310,25 +1322,26 @@ namespace NNUE {
             full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
                       s19Block(pre.pbb, p) != s19Block(b.pieceBB, p);
 
-        // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
-        // exactly what a threat index is made of) in one sort per side, and only the keys that
-        // really changed are turned into feature indices, once per perspective.
+        // Limit pawn-pair updates to pairs touching a changed square.
         S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
         int pairBeforeN = 0, pairAfterN = 0;
         if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL);
-            pairAfterN = s19PairTuples(posAfter, pairAfter, S19_MAX_LOCAL);
+            pairBeforeN = s19PairTuples(posBefore, dirty, pairBefore, S19_MAX_LOCAL);
+            pairAfterN = s19PairTuples(posAfter, dirty, pairAfter, S19_MAX_LOCAL);
         }
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
         if (!full[0] || !full[1]) {
             S19Tuple tuples[S19_MAX_LOCAL];
-            const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
-            const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL);
+            // An unchanged slider whose ray changes must already see the
+            // nearest dirty square on that ray before the move. Leapers have
+            // fixed attacks. Include moved pieces at both endpoints, then use
+            // the same source set on both boards so unchanged edges cancel.
+            const Bitboard src = dirty | s19AttackersOf(posBefore, dirty);
+            int k = s19ThreatTuples(posBefore, src, tuples, S19_MAX_LOCAL);
             for (int i = 0; i < k; ++i)
                 keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pre.mb[tuples[i].to]));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL);
+            k = s19ThreatTuples(posAfter, src, tuples, S19_MAX_LOCAL);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
         }
@@ -1677,6 +1690,31 @@ namespace NNUE {
         }
     }
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static void s19Fc0Neon(const S19Stack& st, const uint8_t* x, int32_t* out) {
+        int32x4_t sums[S19_L2 / 4];
+        for (int o = 0; o < S19_L2; o += 4) sums[o/4] = vld1q_s32(st.fc0b + o);
+        for (int j = 0; j < S19_L; j += 4) {
+            uint32_t group;
+            memcpy(&group, x + j, 4);
+            if (!group) continue;
+            // Activations are 0..127, so signed byte dot products are exact.
+            const int8x16_t a = vreinterpretq_s8_u32(vdupq_n_u32(group));
+            for (int o = 0; o < S19_L2; o += 4) {
+                const int8x16_t w = vld1q_s8(st.fc0w + j * S19_L2 + o * 4);
+#ifdef __ARM_FEATURE_DOTPROD
+                sums[o/4] = vdotq_s32(sums[o/4], a, w);
+#else
+                // Pair sums fit int16 even for two products of 127 * -128.
+                const int16x8_t lo = vmull_s8(vget_low_s8(a), vget_low_s8(w));
+                const int16x8_t hi = vmull_high_s8(a, w);
+                sums[o/4] = vpadalq_s16(sums[o/4], vpaddq_s16(lo, hi));
+#endif
+            }
+        }
+        for (int o = 0; o < S19_L2; o += 4) vst1q_s32(out + o, sums[o/4]);
+    }
+#endif
     static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1) {
         // The transformed feature vector is ordered side-to-move first, so the two halves of the
         // accumulator have to follow the side to move, not the colour indexing used for features.
@@ -1709,6 +1747,8 @@ namespace NNUE {
             const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
             l0[o] = st->fc0b[o] + dot;
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        s19Fc0Neon(*st, x, l0);
 #else
         for (int o = 0; o < S19_L2; ++o) l0[o] = st->fc0b[o] + s19Fc0Row(&st->fc0w[o * S19_L], x);
 #endif
@@ -2774,6 +2814,7 @@ struct TTEntry {
     uint8_t flag = 0;
     uint16_t age = 0;
     uint8_t pv = 0;         // this position has been searched with a full window (Stockfish's ttPv)
+    bool deepQ = false;     // depth 0 only: no first-ply checking-capture exception
     int16_t eval = 32767;   // cached raw static eval of this position (32767 = none); costs no extra memory (struct padding)
 };
 const int EVAL_NONE = 32767;
@@ -2819,7 +2860,7 @@ inline TTEntry probeTT(uint64_t key) {
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
 inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[key & ttMask]); }
 
-inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
+inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0, bool deepQ = false){
     auto guard = lockTT(key & ttMask);
     TTEntry& e = TT[key & ttMask];
     // Replace empty / stale (older search) entries, or entries that are not deeper.
@@ -2830,7 +2871,8 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
         if (best.from != -1 || e.key != key) e.best = best;
         if (eval != EVAL_NONE || e.key != key) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
         if (pv || e.key != key) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
-        e.key = key; 
+        e.deepQ = deepQ;
+        e.key = key;
         e.depth = (int8_t)(depth > 127 ? 127 : depth); 
         e.score = score; 
         e.flag = flag; 
@@ -3257,7 +3299,9 @@ int quiescence(Board& b, int alpha, int beta, int ply, int qply = 0){
     
     uint64_t key = ttKey(b);
     const TTEntry tte = probeTT(key);
-    if (tte.key == key && tte.depth >= 0) {
+    // Depth-zero bounds are specific to the checking-capture policy. A
+    // mismatched entry can still supply its static evaluation and move.
+    if (tte.key == key && (tte.depth > 0 || (tte.depth == 0 && tte.deepQ == (qply > 0)))) {
         int ttScore = scoreFromTT(tte.score, ply);
         if (tte.flag == TT_EXACT) return ttScore;
         if (tte.flag == TT_ALPHA && ttScore <= alpha) return alpha;
@@ -3319,7 +3363,7 @@ int quiescence(Board& b, int alpha, int beta, int ply, int qply = 0){
         if (stopFlag) return 0;
         
         if (score >= beta) {
-            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, NO_MOVE, qEvalRaw);
+            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, NO_MOVE, qEvalRaw, 0, qply > 0);
             return beta;
         }
         if (score > alpha) alpha = score;
@@ -3328,7 +3372,7 @@ int quiescence(Board& b, int alpha, int beta, int ply, int qply = 0){
     if (inCheck && legalCount == 0) return -MATE_VALUE + ply;
 
     int flag = (alpha <= origAlpha) ? TT_ALPHA : TT_EXACT;
-    storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw);
+    storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw, 0, qply > 0);
     return alpha;
 }
 
@@ -5234,7 +5278,7 @@ int s19SpeedMain(char* argv[]) {
     auto t2 = chrono::steady_clock::now();
     // one weight row added to an accumulator, drawn from the whole 61 MB threat table so this is a
     // cold read -- the dominant cost of an accumulator update
-    NNUE::S19Pos pos = NNUE::s19MakePos(b.mailbox);
+    NNUE::S19Pos pos = NNUE::s19MakePosFrom(b.pieceBB);
     const Bitboard dirty = 0x000000000000FF00ULL;
     const Bitboard src = dirty | NNUE::s19AttackersOf(pos, dirty);
     int idx[512];
@@ -5247,7 +5291,7 @@ int s19SpeedMain(char* argv[]) {
     }
     auto t4 = chrono::steady_clock::now();
     S19Tuple tuples[512];
-    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, dirty, tuples, 512);
+    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, tuples, 512);
     auto t5 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) rows += NNUE::s19PairIndices(pos, 0, 60, idx, 512);
     auto t6 = chrono::steady_clock::now();

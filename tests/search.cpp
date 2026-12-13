@@ -4,9 +4,24 @@
 #undef main
 #include <cassert>
 
-int main() {
+int main(int argc, char** argv) {
     initTables();
     initZobrist();
+    // Compare the sentinel scans to a square-by-square walk on every ray,
+    // including the empty and fully blocked cases.
+    const int step[] = {8, -8, 1, -1, 9, 7, -7, -9};
+    for (int d = 0; d < 8; ++d) for (int sq = 0; sq < 64; ++sq) {
+        Bitboard ray = RAY[d][sq], occupied = 0;
+        do {
+            Bitboard expected = 0;
+            for (int t = sq + step[d]; t >= 0 && t < 64 && (ray & sqBB(t)); t += step[d]) {
+                expected |= sqBB(t);
+                if (occupied & sqBB(t)) break;
+            }
+            assert(slideAttack(d, sq, occupied | ~ray) == expected);
+            occupied = (occupied - ray) & ray;
+        } while (occupied);
+    }
     ttResize(1);
     Board b{};
     assert(parseFen(b, "4k1n1/8/8/8/8/8/8/3QK1N1 w - - 0 1"));
@@ -53,6 +68,20 @@ int main() {
     diag = {};
     quiescence(b, -INF_SCORE, INF_SCORE, 1, 1);
     assert(!diag.qChecks && diag.qPruned > 0);
+    // A warm depth-zero bound must not suppress the other policy's search.
+    // Both directions matter, even if the final score happens to agree.
+    for (int first : {0, 1}) {
+        ttResize(1);
+        quiescence(b, -INF_SCORE, INF_SCORE, 1, first);
+        auto entry = probeTT(ttKey(b));
+        assert(entry.depth == 0 && entry.deepQ == bool(first));
+        diag = {};
+        quiescence(b, -INF_SCORE, INF_SCORE, 1, 1-first);
+        assert(first ? diag.qChecks > 0 : (!diag.qChecks && diag.qPruned > 0));
+        diag = {};
+        quiescence(b, -INF_SCORE, INF_SCORE, 1, 1-first);
+        assert(diag.qNodes == 1 && !diag.qChecks && !diag.qPruned);
+    }
     diagnostics = false;
     // The rook on a3 can still recapture along the a-file after Qxa2.
     assert(parseFen(b, "k7/8/8/8/8/r7/p7/RQ2K3 w - - 0 1"));
@@ -128,4 +157,24 @@ int main() {
     }
     for (int i = 0; i < searchThreads; ++i) workers[i].wait();
     cout << "PASS: static-only TT, stalemate before stand pat, concurrent TT collisions\n";
+
+    // Optional exact reference check with the project's nn-6abd563d6cfa.
+    // The same WAC.012 capture is pruned at deep qplies but wins at entry.
+    if (argc > 1) {
+        searchThreads = 1;
+        string err;
+        assert(NNUE::load(argv[1], err));
+        assert(parseFen(b, "4k1r1/2p3r1/1pR1p3/3pP2p/3P2qP/P4N2/1PQ4P/5R1K b - - 0 1"));
+        assert(NNUE::s19EvaluateInternal(b) == -934);
+        positionHistory = {b.hash};
+        prepareSearch(60000);
+        for (int first : {0, 1}) {
+            ttResize(1);
+            for (int qply : {first, 1-first, first}) {
+                int score = quiescence(b, -INF_SCORE, INF_SCORE, 3, qply);
+                assert(score == (qply ? -305 : 208));
+            }
+        }
+        cout << "PASS: exact NNUE output and both quiescence cache policies\n";
+    }
 }

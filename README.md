@@ -27,6 +27,22 @@ Compiling just `chess_engine_nnueSF.cpp` still builds a standalone engine
 [Fathom sources](https://github.com/jdart1/Fathom/tree/c9c6fef0dddc05d2e242c183acf5833149ab676d/src)
 ([MIT license](third_party/fathom/LICENSE)); no external library installation is needed.
 
+## V8 performance and compatibility
+
+The Stockfish-compatible NNUE path updates threats from changed squares and
+pieces that can see them, and pawn pairs only when an endpoint changes. Full
+refreshes use the existing piece bitboards. On AArch64, NEON batches accumulator
+updates and skips zero activation groups in the first dense layer. The weights
+are rearranged in memory only; both the joined and split files are unchanged.
+The baseline ARM build does not require the optional dot-product extension.
+Use `ARCH=""` with Clang for a portable Termux build. Only target a specific
+instruction set if the device supports it.
+
+For a performance comparison, alternate the old and new binaries on the same
+machine with `bench 11`. Compare nodes per second **and** total nodes: the
+quiescence cache fix can change the tree compared with V7. See the
+[V8 measurements](SEARCH_RESULTS.md#v8-vs-v7) for separate comparisons.
+
 ## Using local Syzygy endgames
 
 1. Leave the **extracted** `.rtbw` (win/draw/loss) and `.rtbz` (distance to
@@ -84,7 +100,9 @@ attacking a minor or major piece, a minor attacking a rook or queen, or a rook
 attacking a queen gets an unreduced trial. This changes depth, not evaluation.
 At the first quiescence ply, checking captures survive delta and exchange
 pruning. Deeper quiescence reverts to ordinary pruning; in-check evasions and
-promotions remain protected. Exchange evaluation checks slider pins with the
+promotions remain protected. Depth-zero cache bounds distinguish these two
+policies; static evaluations and move hints remain reusable across them.
+Exchange evaluation checks slider pins with the
 updated occupancy after each hypothetical recapture.
 
 ## Search diagnostics
@@ -122,7 +140,7 @@ python3 tests/regression.py ./engine
 # Optional: requires real 3–4 piece files; also checks KQQQvK and KQRBvK if available.
 python3 tests/syzygy.py ./engine /path/to/syzygy
 g++ -std=c++17 -O2 -pthread tests/search.cpp -o /tmp/chess1-search-test
-/tmp/chess1-search-test
+/tmp/chess1-search-test nn-6abd563d6cfa.nnue
 ./engine nnuelazy nn-6abd563d6cfa.nnue
 ./engine nnuecheck nn-6abd563d6cfa.nnue 3
 ./engine bench 9
@@ -132,7 +150,9 @@ g++ -std=c++17 -O2 -pthread tests/search.cpp -o /tmp/chess1-search-test
 on Linux. Set `SANITIZER=1` to skip only the RSS threshold under a sanitizer.
 The C++ test covers eval-only transposition entries, stalemate at a stand-pat
 cutoff, pin-aware exchanges, checking captures, mate windows, move-picker
-completeness and concurrent writers to the same table slot.
+completeness, all blocker subsets on sliding rays and concurrent writers to the
+same table slot. Passing the project network also checks the exact WAC.012
+NNUE value and quiescence scores with both cache warm-up orders.
 
 ## Comparing revisions
 See [Search experiments](SEARCH_RESULTS.md) for the ablation and paired game results.
