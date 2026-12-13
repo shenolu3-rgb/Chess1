@@ -2,7 +2,8 @@
 
 Everything below was measured on this machine, against **Stockfish built with the same network**
 (`nn-6abd563d6cfa`, the net this engine defaults to), so the only variables are search and speed.
-Branch tip at the time of writing: `5c3cf92`.
+The picker experiment described below was measured on the branch tip and reverted; the engine
+source is unchanged by it (`bench` gates 1,701,730 / 2,075,458).
 
 ## Headline
 
@@ -70,9 +71,65 @@ strength, because the lines it throws away are the ones that matter.
 
 The same lesson came from the other direction earlier: **pawn history** (Stockfish's actual ordering
 information) measured **−5.2 Elo** over 400 games. So neither the pruning constants nor the ordering
-information is the missing ingredient. What is left is the third possibility: **the engine spends its
-nodes less efficiently** — it sorts the whole move list at every node instead of generating in stages
-and stopping at the first cutoff, so at equal depth it visits more nodes than Stockfish does.
+information is the missing ingredient.
+
+That left the third possibility — the engine "spends its nodes less efficiently" because it sorts the
+whole move list at every node. **That explanation was then implemented and measured, and it is wrong:**
+the sort is only 4 % of the runtime and every staged picker that was tried came out slower. The
+measurements are in [the next section](#measured-and-rejected-the-staged-move-picker).
+
+### Measured and rejected: the staged move picker
+
+Rank 1 of this review was a staged (lazy) move picker. Three versions were built and measured; none of
+them helps, and the reason is a single number that was not in the original review: **ordering is a
+small part of this engine's node cost**.
+
+Profile (`gprof`, `-O2 -pg`, `bench 10` = 587,626 nodes, same network):
+
+| function | self time |
+|---|---|
+| `NNUE::s19ApplyRowsAVX512` — accumulator rows | **35.8 %** |
+| `NNUE::s19RawOutput` — transform + fc0/fc1/fc2 | **19.3 %** |
+| `NNUE::s19ThreatTuples` | 8.0 % |
+| `NNUE::s19ApplyMove` | 6.9 % |
+| `orderMoves` | **4.0 %** |
+| `generateMoves` | 3.7 % |
+| `seeGE` | **1.1 %** |
+
+SEE is called **2.57 times per node** (362,075 calls over 140,673 nodes at `bench 8`), not "for every
+capture on the board" in any expensive sense — a typical node has two or three captures. So the total
+prize for "sort less, SEE less" is about 5 % of the runtime, and a picker has to pay for its own
+bookkeeping out of that.
+
+What the three attempts measured (400-node-count figures are the `bench` gates, 1,701,730 for the
+default net and 2,075,458 for the SF19 net; timings are the median of 4 interleaved runs):
+
+| version | tree | nodes (default / SF19) | nps | verdict |
+|---|---|---|---|---|
+| baseline: `orderMoves` | — | 1,701,730 / 2,075,458 | 267k | — |
+| A: lazy selection, SEE deferral in discovery order | changed | 1,989,133 / 2,710,583 (+17 % / +30 %) | 553k / 285k | **rejected**: different tree, and wall time not better (3.60 s / 9.53 s vs 3.58 s / 8.06 s) |
+| B: lazy selection, emitted sequence made *identical* (deferred captures re-sorted by `orderMoves`' own key; per-move state instead of in-place reordering) | **bit-identical** | 1,701,730 / 2,075,458, every per-position count equal | 245k | **rejected**: 6–8 % slower (8.05 s vs 7.72 s) |
+| C: fully staged (captures → promos → killers → counter → quiets scored only when reached → losing captures) | changed (+12 %) | 2,321,005 | 209k | **rejected**: 21 % slower |
+
+B is the informative one. It proves the picker can be made tree-exact — it was, and `bench` matched the
+gate exactly, position by position — and it is still slower, because the expensive half of `orderMoves`
+is not the sort but the *scoring*: about forty quiet moves per node, each needing `history[piece][to]`
+plus two continuation-history reads into three 8 KB tables. Any picker that emits the same order must
+still compute those keys. Shrinking the picker's frame (128-entry arrays, 640 B instead of 2.5 KB) did
+not recover the loss either, so it is not stack footprint.
+
+C is the version that actually skips that work — and skipping it makes the tree **+12 % bigger**, not
+smaller: the quiet keys are then read *after* the earlier moves of the node have been searched and have
+updated the history tables, so a quiet move is ordered by fresher information than the move that was
+searched before it, and the ordering as a whole gets worse. Cheaper nodes, worse tree, 21 % slower in
+wall time.
+
+**Conclusion:** the staged picker is not the missing ingredient, and the ~5 % of runtime that ordering
+occupies is not worth a tree perturbation. It is not in the engine; `chess_engine_nnue.cpp` is
+unchanged by this experiment. The honest reading of the profile is that this engine's node cost is
+**73 % NNUE accumulator and output work** — 26.6 one-kilobyte rows and a 16 KB fc0 matrix read from a
+130 MB table at every move — which the row kernel already runs at ~80 % of this machine's random-read
+ceiling. The remaining lever is therefore a *better tree at equal nodes*, not a cheaper node.
 
 ### 2. Raw speed: 3.1x on the bench, 2.3x in real search
 
@@ -119,19 +176,22 @@ feature enumeration 13 %, accumulator diffing 7 %, output layers 5 %. Only a fif
 
 ## What I would do next, ranked by expected value
 
-1. **Staged move picker** (TT move → good captures by SEE → killers → counter → quiets by history,
-   stopping at the first cutoff). This is the only remaining structural ordering change, and the two
-   experiments above (pawn history −5.2, aggressive pruning −1.7) point at *effort per node*, not
-   information or depth, as the thing that is wrong.
+1. ~~**Staged move picker.**~~ **Measured and rejected** — see above: ordering is 5 % of the runtime,
+   and all three implementations were slower, the tree-exact one included. Do not retry.
 2. **Check extensions with SEE ≥ 0.** Cheap, tactically protective, and the one classical SF feature
-   this engine simply does not have.
+   this engine simply does not have. This is the smallest change that can add strength rather than
+   nodes-per-second, and it is the first thing to measure.
 3. **Build with Syzygy by default** and ship a few tablebases: turns KXK, KBNK, KPK and all ≤5-piece
    endings into perfect play, which is where the user's own matches are being drawn.
 4. **K+B+N corner term** (bishop-colour corner) as a small addendum to the mate drive.
 5. **Re-tune ProbCut/LMP/SEE margins against this engine's own tree** rather than SF's.
+6. **NNUE accumulator traffic** (73 % of node cost; 26.6 rows of 1 KB plus a 16 KB fc0 matrix per move).
+   The row kernel is already at ~80 % of this machine's random-read ceiling, so the only real win left
+   here is doing fewer of them — fewer accumulator refreshes, or a smaller working set — not a faster
+   kernel.
 
-None of 1–5 is a constant-copying exercise; the measurements above say constant copying is worth
-nothing here. Expected total if all five land: perhaps +20 to +40 Elo, which would move the engine to
+None of 2–6 is a constant-copying exercise; the measurements above say constant copying is worth
+nothing here. Expected total if 2–6 all land: perhaps +20 to +40 Elo, which would move the engine to
 roughly −100 to −120 against Stockfish — still clearly weaker, but no longer losing every game.
 
 ## Appendix: raw numbers
