@@ -7,6 +7,13 @@ measured on x86 with `-O2` unless stated; read them as *ratios*.
 
 ## 0. First, the thing that matters most for you specifically
 
+> **Status: implemented.** The NEON/SDOT kernels below are now in `chess_engine_nnueSF.cpp`
+> (`s19ApplyRowsNEON`, `s19TransformNEON`, `s19FcAllNEON` with `s19DotRowSDOT` /
+> `s19DotRowNEON`, plus NEON branches in `s19RowAdd`/`s19RowSub` and the `s19RawOutput`
+> dispatch). Each ARM kernel was checked bit-for-bit against its scalar twin by running the
+> compiled AArch64 code under emulation (both with and without the dot-product extension).
+> x86 `bench 11` is unchanged at 1,239,705 nodes. Build with `-O3 -flto`.
+
 I checked every SIMD guard touching the Stockfish-19 network. On x86 there are AVX2 / AVX-512 /
 VNNI kernels. On ARM there is exactly **one** NEON kernel for this net:
 

@@ -958,6 +958,9 @@ namespace NNUE {
             const __m128i wide = _mm_unpacklo_epi8(bytes, _mm_cmpgt_epi8(zero, bytes));
             _mm_storeu_si128((__m128i*)(a + i), _mm_add_epi16(_mm_loadu_si128((const __m128i*)(a + i)), wide));
         }
+#elif defined(__ARM_NEON)
+        for (int i = 0; i < S19_L; i += 8)
+            vst1q_s16(a + i, vaddq_s16(vld1q_s16(a + i), vmovl_s8(vld1_s8(w + i))));
 #else
         for (int i = 0; i < S19_L; ++i) a[i] = (int16_t)(a[i] + w[i]);
 #endif
@@ -970,6 +973,9 @@ namespace NNUE {
             const __m128i wide = _mm_unpacklo_epi8(bytes, _mm_cmpgt_epi8(zero, bytes));
             _mm_storeu_si128((__m128i*)(a + i), _mm_sub_epi16(_mm_loadu_si128((const __m128i*)(a + i)), wide));
         }
+#elif defined(__ARM_NEON)
+        for (int i = 0; i < S19_L; i += 8)
+            vst1q_s16(a + i, vsubq_s16(vld1q_s16(a + i), vmovl_s8(vld1_s8(w + i))));
 #else
         for (int i = 0; i < S19_L; ++i) a[i] = (int16_t)(a[i] - w[i]);
 #endif
@@ -1126,6 +1132,35 @@ namespace NNUE {
     // (measured: 319 ns cold for one row) and the additions serialise on it. Issuing the prefetches
     // up front lets the loads overlap: the same work costs a fraction of that.
     static constexpr int S19_MAX_ROWS = 512;   // worst case: ~150 features per perspective
+#if defined(__ARM_NEON)
+    // AArch64 feature-transformer update: exactly the AVX2 shape below, in 128-bit vectors.
+    // A 1 KB row is 64 iterations of 16 int8 weights, sign-extended to int16 with vmovl_s8 and
+    // added to the accumulator held entirely in registers. Integer, not saturating, so the result
+    // is bit-identical to the scalar path (and to the x86 kernels).
+    static void s19ApplyRowsNEON(int16_t* NN_RESTRICT acc, const int8_t* const* NN_RESTRICT rows,
+                                 const uint8_t* NN_RESTRICT add, int i, int k) {
+        // A 1 KB row is 1024 int8 weights, the accumulator 1024 int16 lanes. Sixteen 8-lane
+        // registers hold 128 lanes, so the row is applied in eight chunks that each stay in
+        // registers across the whole group (the x86 AVX2 kernel does the same in four).
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            const int base = chunk * 128;
+            int16_t* NN_RESTRICT a = acc + base;
+            int16x8_t r[16];
+            for (int c = 0; c < 16; ++c) r[c] = vld1q_s16(a + c * 8);
+            for (int t = i; t <= k; ++t) {
+                const int8_t* NN_RESTRICT w = rows[t] + base;
+                if (add[t]) {
+                    for (int c = 0; c < 16; ++c)
+                        r[c] = vaddq_s16(r[c], vmovl_s8(vld1_s8(w + c * 8)));
+                } else {
+                    for (int c = 0; c < 16; ++c)
+                        r[c] = vsubq_s16(r[c], vmovl_s8(vld1_s8(w + c * 8)));
+                }
+            }
+            for (int c = 0; c < 16; ++c) vst1q_s16(a + c * 8, r[c]);
+        }
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
@@ -1217,6 +1252,20 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+#endif
+#if defined(__ARM_NEON)
+        // Same grouping as the x86 kernels: consecutive entries share an accumulator (the two
+        // perspectives are batched together), so it is loaded into registers once per group.
+        {
+            int i = 0;
+            while (i < n) {
+                int k = i;
+                while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+                s19ApplyRowsNEON(accs[i], rows, add, i, k);
+                i = k + 1;
+            }
+            return;
+        }
 #endif
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
@@ -1646,15 +1695,86 @@ namespace NNUE {
         return v;
     }
 #endif
-    static inline int32_t s19Fc0Row(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
+    [[maybe_unused]] static inline int32_t s19Fc0Row(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
         int32_t sum = 0;
         for (int j = 0; j < S19_L; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
         return sum;
     }
+#if defined(__ARM_NEON)
+    // ------------------------------------------------------------------------
+    // AArch64 kernels for the Stockfish-19 output layers.
+    //
+    // Everything above in this section is x86-only, so an ARM build used to run the scalar
+    // fallbacks (a 1024-iteration naive loop for fc0, plus a scalar clamp loop for the
+    // transform). SDOT (signed*signed byte dot product) is an exact stand-in for the scalar
+    // int8*int8 sum because the transformed activations are in [0,127]; it needs the ARMv8.2
+    // dot-product extension (Cortex-A75+ and every recent phone). Without it the same layer
+    // runs the widen-and-multiply NEON pair below.
+    // ------------------------------------------------------------------------
+#if defined(__ARM_FEATURE_DOTPROD)
+    // 64 outputs-worth of input bytes (two 4-lane dot products) at a time. x is a transformed
+    // activation vector, so every lane is in [0,127] (the transform computes (lo*hi)>>9 with
+    // lo,hi <= 255); reinterpreting it as signed is therefore exact, and SDOT (signed*signed)
+    // reproduces the scalar int8*int8 sum bit for bit.
+    static inline int32_t s19DotRowSDOT(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x, int k) {
+        int32x4_t acc = vdupq_n_s32(0);
+        for (int j = 0; j < k; j += 16)
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vld1q_u8(x + j)), vld1q_s8(w + j));
+        return vaddvq_s32(acc);
+    }
+#endif
+    // Portable-to-NEON pair: widen and multiply-accumulate. k is a multiple of 16.
+    [[maybe_unused]] static inline int32_t s19DotRowNEON(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x, int k) {
+        int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+        for (int j = 0; j < k; j += 16) {
+            const int16x8_t xl = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(x + j)));
+            const int16x8_t xh = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(x + j + 8)));
+            acc0 = vpadalq_s16(acc0, vmulq_s16(xl, vmovl_s8(vld1_s8(w + j))));
+            acc1 = vpadalq_s16(acc1, vmulq_s16(xh, vmovl_s8(vld1_s8(w + j + 8))));
+        }
+        return vaddvq_s32(vaddq_s32(acc0, acc1));
+    }
+    // One fully connected layer: out[o] = bias[o] + sum_j w[o*k + j] * u[j], 0 <= u[j] <= 127.
+    static void s19FcAllNEON(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in,
+                             const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
+        for (int o = 0; o < n; ++o) {
+            const int8_t* NN_RESTRICT row = w + (size_t)o * k;
+#if defined(__ARM_FEATURE_DOTPROD)
+            out[o] = bias[o] + s19DotRowSDOT(row, in, k);
+#else
+            out[o] = bias[o] + s19DotRowNEON(row, in, k);
+#endif
+        }
+    }
+#endif
     // The two perspectives' accumulators -> Stockfish's internal units.
     // The transform is 1024 clamps and multiplies per position, and in the scalar form it was the
     // second-largest part of an evaluation after fc0. Clamp both halves of the accumulator to
     // [0,255], multiply and shift, and pack 32 bytes of activations at a time.
+#if defined(__ARM_NEON)
+    static void s19TransformNEON(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
+        const int16x8_t zero = vdupq_n_s16(0);
+        const int16x8_t vmax = vdupq_n_s16(S19_FT_MAX);
+        for (int j = 0; j < S19_HALF; j += 16) {
+            int16x8_t l0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j), zero), vmax);
+            int16x8_t l1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + 8), zero), vmax);
+            int16x8_t h0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF), zero), vmax);
+            int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
+            // lo*hi <= 65025 does not fit in int16 (vmulq_s16 would wrap), so form the product
+            // in int32 with vmull, shift there, and narrow back. 0 <= product >> 9 <= 127, so the
+            // saturating narrowing pack is exact.
+            const int32x4_t a0 = vmull_s16(vget_low_s16(l0), vget_low_s16(h0));
+            const int32x4_t a1 = vmull_s16(vget_high_s16(l0), vget_high_s16(h0));
+            const int16x8_t s0 = vcombine_s16(vmovn_s32(vshrq_n_s32(a0, 9)), vmovn_s32(vshrq_n_s32(a1, 9)));
+            const uint8x8_t p0 = vqmovn_u16(vreinterpretq_u16_s16(s0));
+            const int32x4_t b0 = vmull_s16(vget_low_s16(l1), vget_low_s16(h1));
+            const int32x4_t b1 = vmull_s16(vget_high_s16(l1), vget_high_s16(h1));
+            const int16x8_t s1 = vcombine_s16(vmovn_s32(vshrq_n_s32(b0, 9)), vmovn_s32(vshrq_n_s32(b1, 9)));
+            const uint8x8_t p1 = vqmovn_u16(vreinterpretq_u16_s16(s1));
+            vst1q_u8(out + j, vcombine_u8(p0, p1));
+        }
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx2")))
     static void s19TransformAVX2(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
@@ -1686,6 +1806,12 @@ namespace NNUE {
         if (s19HasAvx2()) { s19TransformAVX2(accs[0], x); s19TransformAVX2(accs[1], x + S19_HALF); }
         else
 #endif
+#if defined(__ARM_NEON)
+        {
+            s19TransformNEON(accs[0], x);
+            s19TransformNEON(accs[1], x + S19_HALF);
+        }
+#else
         for (int p = 0; p < 2; ++p) {
             for (int j = 0; j < S19_HALF; ++j) {
                 int lo = accs[p][j], hi = accs[p][j + S19_HALF];
@@ -1694,6 +1820,7 @@ namespace NNUE {
                 x[p * S19_HALF + j] = (uint8_t)((lo * hi) >> 9);
             }
         }
+#endif
         const S19Stack* st = &s19->stacks[s19->layerStack[s19RawStack(b)]];
 
         int32_t l0[S19_L2];
@@ -1709,6 +1836,8 @@ namespace NNUE {
             const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
             l0[o] = st->fc0b[o] + dot;
         }
+#elif defined(__ARM_NEON)
+        s19FcAllNEON(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
 #else
         for (int o = 0; o < S19_L2; ++o) l0[o] = st->fc0b[o] + s19Fc0Row(&st->fc0w[o * S19_L], x);
 #endif
@@ -1728,12 +1857,16 @@ namespace NNUE {
             s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
         else
 #endif
+#if defined(__ARM_NEON)
+        s19FcAllNEON(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+#else
         for (int o = 0; o < S19_L3; ++o) {
             const int8_t* NN_RESTRICT row = &st->fc1w[o * 2 * S19_L2];
             int32_t sum = st->fc1b[o];
             for (int j = 0; j < 2 * S19_L2; ++j) sum += (int32_t)row[j] * (int32_t)in1[j];
             l1[o] = sum;
         }
+#endif
         uint8_t sq1[S19_L3], cl1[S19_L3];
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
@@ -1754,7 +1887,17 @@ namespace NNUE {
             fc2 = st->fc2b + out1;
         } else
 #endif
+#if defined(__ARM_NEON)
+        {
+            // 1 x 128 outputs: same dot product, one row (the layer's bias is added to fc2 after).
+            int32_t out1 = 0;
+            const int32_t bias0 = 0;
+            s19FcAllNEON(st->fc2w, in2, &bias0, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+            fc2 += out1;
+        }
+#else
         for (int j = 0; j < 2 * S19_L2 + 2 * S19_L3; ++j) fc2 += (int32_t)st->fc2w[j] * (int32_t)in2[j];
+#endif
         const int32_t fwdOut = fc2 + (l0[S19_L2 - 2] - l0[S19_L2 - 1]);   // skip term
         constexpr int64_t multiplier = 600;
         constexpr int64_t denominator = (int64_t)S19_HIDDEN_ONE * (1 << 6) * 2;
