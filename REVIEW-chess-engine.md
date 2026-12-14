@@ -79,13 +79,19 @@ pair enum       206 ns
 Three separate root causes:
 
 1. **Refresh rate is ~13 % of all moves** (`161,028 refreshes / 1,118,904 moves`), each
-   costing **6.7 µs** — i.e. **~62 % of all move-update cost is full rebuilds**, not
-   increments. A refresh is triggered in `s19ApplyMove` whenever the *moving piece's own
-   perspective* king changes bucket/orientation, the material block changes, **or** the pawn
-   pair / threat diff overflows `S19_MAX_LOCAL` (192). Stockfish instead updates the king
-   features incrementally and only refreshes for genuinely structural changes.
+   costing **6.7 µs** — i.e. **~30 % of all row arithmetic and a large share of move cost
+   is full rebuilds**, not increments. Measured trigger breakdown over `bench 11`:
+   **king bucket/orientation change 131,570 (82 %), material block change 28,537 (18 %),
+   both 905**. The diff buffers never overflow (measured worst case: **7 threat tuples and
+   36 pawn pairs against a cap of 192**), so the cap is not the problem — king moves are.
+   Stockfish updates the moving king's own features incrementally and only refreshes for
+   genuinely structural changes. (A timing-only ablation that makes `s19RefreshInto` free is
+   not meaningful: it doubles the node count, so it cannot be used to price this.)
 2. **`Board::Undo` is 6.4 KB** (`undoStack[128]` = 800 KB of TLS) and every `makeMove`
-   `memcpy`s the whole accumulator — twice per node even for moves that are pruned.
+   `memcpy`s the whole accumulator. Measured price of removing those copies entirely:
+   **213,300 → 217,147 NPS (+1.8 %)**, i.e. *not* a real lever — the copies are cheap
+   because the destination is thread-local and hot. (An earlier draft of this review
+   over-weighted them; corrected here.)
 3. **`s19RawOutput` runs two VNNI-only kernels per evaluation.** On any CPU without
    AVX512-VNNI (including this one) the "VNNI" path is skipped and `fc0`/`fc1` fall back to
    AVX2 `maddubs` loops. There is **no AVX-512BW `dpwssd` fallback** and no VNNI feature
@@ -179,10 +185,30 @@ there is **no capture-history table and no "counter-move history"** — captures
 MVV-LVA +/- SEE only (`orderMoves`). Capture history is one of the cheapest ordering wins in
 modern engines.
 
+**Ablations I ran on your tree** (`bench 11` nodes / 16-game matches, net loaded):
+
+| change | bench nodes | Elo (16 games) |
+|---|---:|---|
+| baseline | 1,239,705 | — |
+| LMR base 2.25 → 1.8 | 919,538 (−26 %) | — |
+| LMR from move **3** instead of move 2 | 1,011,489 (−18 %) | 0.53 @ 0.1 s/move |
+| remove double extension | 1,101,882 (−11 %) | — |
+| remove IIR | 1,096,732 (−12 %) | — |
+| remove LMR `ttPv` penalty | 1,462,915 (**+18 %**) — keep it | — |
+| `ttKey = b.hash` + 2-way bucket | 1,015,168 (−18 %) | 0.50 @ 0.1 s/move |
+| **c1 = LMR 1.8 + LMR from move 3 + no double extension** | **786,902 (−36.5 %)** | **0.53 @ nodes, 0.38 @ 0.1 s/move** |
+
+The last row is the important one: the aggressive package prunes 36 % of the tree but is
+**worse at equal time** — it is over-pruning, and at fixed nodes it is only break-even. Node
+reduction is *not* evidence of strength. Any of these numbers can move ±0.1 at 16 games, so
+treat the table as "worth an SPRT", not as settled.
+
 **Suggested experiments (each is small and testable with your own bench/`safe` harness):**
 1. 3-way TT cluster + 16-bit signatures + `ttKey = b.hash`; keep rule-50 scaling in the eval.
-2. Add capture history (`capHist[piece][to][captured]`) to the capture score in `orderMoves`
-   *(the table already exists — it is updated in `updateCapHist` but never read by `orderMoves`)*.
+2. Capture ordering: `capHist[piece][to][captured]` **is** already read in `orderMoves`
+   (corrected — an earlier draft said it was unused). What is missing versus Stockfish is
+   more history dimensions: a *threat-aware* capture history (`[attacker][to][captured][threats]`)
+   and counter-move history. Lower priority than the items above.
 3. Cache verification results: store the singular result keyed by `(key, excludedMove)` or at
    least re-use the TT entry.
 4. Re-tune the LMR `ttPv`/`cutNode`/`improving` bundle by SPRT rather than trusting the
