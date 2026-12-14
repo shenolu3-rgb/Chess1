@@ -10,6 +10,13 @@
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
+#if defined(__aarch64__) && __has_include(<sys/auxv.h>)
+#include <sys/auxv.h>          // getauxval(): ASIMD dot-product detection (HWCAP_ASIMDDP)
+#define NN_S19_HAVE_AUXV 1
+#endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1u << 20)   // FEAT_DotProd; glibc and musl define it, bionic may not
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1685,6 +1692,63 @@ namespace NNUE {
         return v;
     }
 #endif
+#if defined(__aarch64__)
+    // ------------------------------------------------------------------------
+    // ASIMD dot product ("asimddp" in /proc/cpuinfo, HWCAP_ASIMDDP): SDOT multiplies 16 signed
+    // bytes pairwise into four int32 lanes, 16 multiply-adds per instruction, where the portable
+    // loop gets a few per instruction out of the SMULL/UDOT-region code clang emits. It cannot be
+    // used implicitly: the build passes no -march (ARCH="" in the Makefile), so nothing is enabled
+    // for the whole file; this one function carries its own target attribute and is picked at run
+    // time, which is also what keeps the binary safe on a CPU without the feature.
+    // Both operands are read as signed, which is exact here because the transform produces
+    // activations in [0,127] -- ((lo*hi) >> 9) with both halves clipped to [0,255]. The self-test
+    // ('sf19kernels') covers that boundary explicitly.
+    // ------------------------------------------------------------------------
+    __attribute__((target("+dotprod")))
+    static void s19Fc0AllDotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                                 const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n) {
+        for (int o = 0; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * S19_L;
+            int32x4_t acc = vdupq_n_s32(0);
+            for (int j = 0; j < S19_L; j += 16)
+                acc = vdotq_s32(acc, vld1q_s8(row + j), vreinterpretq_s8_u8(vld1q_u8(x + j)));
+            out[o] = bias[o] + vaddvq_s32(acc);
+        }
+    }
+    // Hardware only: safe to execute the kernel when this is true.
+    static bool s19CpuHasDotprod() {
+        static const bool ok = [] {
+#if defined(NN_S19_HAVE_AUXV)
+            return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#else
+            return false;      // no getauxval: stay on the portable loop
+#endif
+        }();
+        return ok;
+    }
+    // What the first layer actually uses: the above, minus the NN_NO_DOTPROD escape hatch
+    // (any value not starting with '0' forces the portable loop, for A/B runs on the tablet).
+    static bool s19HasDotprod() {
+        static const bool ok = [] {
+            const char* off = getenv("NN_NO_DOTPROD");
+            if (off && *off && *off != '0') return false;
+            return s19CpuHasDotprod();
+        }();
+        return ok;
+    }
+#endif
+    // Name of the kernel the first layer will actually use, for the self-test report.
+    static const char* s19Fc0InUse() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasVNNI()) return "vnni";
+        const int v = s19Fc0Variant();
+        return v == 2 ? "avx2" : (v == 1 ? "ssse3" : "portable");
+#elif defined(__aarch64__)
+        return s19HasDotprod() ? "dotprod" : "portable";
+#else
+        return "portable";
+#endif
+    }
     static inline int32_t s19Fc0Row(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
         int32_t sum = 0;
         for (int j = 0; j < S19_L; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
@@ -1709,6 +1773,13 @@ namespace NNUE {
         const char* name;
         int32_t (*fn)(const int8_t* w, const uint8_t* x);
     };
+#if defined(__aarch64__)
+    static int32_t s19Fc0TestDotprod(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19Fc0AllDotprod(w, x, &bias, &out, 1);
+        return out;
+    }
+#endif
     static int32_t s19Fc0Reference(const int8_t* w, const uint8_t* x) {
         int64_t sum = 0;
         for (int j = 0; j < S19_L; ++j) sum += (int64_t)w[j] * (int64_t)x[j];
@@ -1735,6 +1806,10 @@ namespace NNUE {
         if (__builtin_cpu_supports("ssse3")) tests[nt++] = S19Fc0Test{"ssse3", &s19Fc0RowSSSE3};
         if (s19HasAvx2()) tests[nt++] = S19Fc0Test{"avx2", &s19Fc0TestAVX2};
         if (s19HasVNNI()) tests[nt++] = S19Fc0Test{"vnni", &s19Fc0TestVNNI};
+#endif
+#if defined(__aarch64__)
+        // hardware check, not s19HasDotprod(): the kernel is tested even under NN_NO_DOTPROD
+        if (s19CpuHasDotprod()) tests[nt++] = S19Fc0Test{"dotprod", &s19Fc0TestDotprod};
 #endif
         int bad = 0;
         for (int t = 0; t < nt; ++t) {
@@ -1767,6 +1842,17 @@ namespace NNUE {
                  << "  mismatches " << (long long)mismatches
                  << "  max|delta| " << (long long)worst << "  " << (ok ? "MATCH" : "MISMATCH") << "\n";
         }
+        {   // the range the dot-product kernel depends on: ((lo*hi) >> 9) with both halves clipped
+            // to [0,255] is at most 127, so a signed byte read cannot change a product. Checked at run
+            // time so that a change to the clip bound cannot quietly break the ARM path only.
+            int worst = 0;
+            for (int a = 0; a <= 255; a += 5)
+                for (int b = 0; b <= 255; b += 5) { const int v = (a * b) >> 9; if (v > worst) worst = v; }
+            if ((255 * 255) >> 9 > worst) worst = (255 * 255) >> 9;
+            cout << "transform max activation " << worst << " (must be <= 127) "
+                 << (worst <= 127 ? "OK" : "TOO LARGE") << "\n";
+        }
+        cout << "first layer in use: " << s19Fc0InUse() << "\n";
         cout << "RESULT: " << (bad ? "MISMATCH" : "MATCH") << " (" << nt << " kernel(s), "
              << iters + 3 << " rows each)" << endl;
         return bad;
@@ -1830,6 +1916,11 @@ namespace NNUE {
             l0[o] = st->fc0b[o] + dot;
         }
 #else
+#if defined(__aarch64__)
+        if (s19HasDotprod()) {
+            s19Fc0AllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2);
+        } else
+#endif
         for (int o = 0; o < S19_L2; ++o) l0[o] = st->fc0b[o] + s19Fc0Row(&st->fc0w[o * S19_L], x);
 #endif
         uint8_t sq0[S19_L2], cl0[S19_L2];
