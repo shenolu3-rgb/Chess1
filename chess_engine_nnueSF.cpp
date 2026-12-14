@@ -4543,6 +4543,32 @@ void searchThreadFunc(Board board, long long budgetMs) {
     }
 }
 
+// 'perft <depth>': the legal move count for every root move (what other engines call 'divide') and
+// then the total, so a wrong number can be narrowed down to one move immediately. The legality test
+// and the recursion are the same as the perft() the self-tests use, so the totals match them.
+void perftCommand(Board& b, int depth) {
+    const auto t0 = chrono::steady_clock::now();
+    MoveList list;
+    generateMoves(b, list, false);
+    uint64_t total = 0;
+    int legalMoves = 0;
+    for (int i = 0; i < list.count; ++i) {
+        const Move m = list.moves[i];
+        Undo u;
+        makeMove(b, m, u);
+        const bool illegal = isSquareAttacked(b, kingSquare(b, 1 - b.side), b.side);
+        const uint64_t n = (illegal || depth <= 1) ? (illegal ? 0ULL : 1ULL) : perft(b, depth - 1);
+        unmakeMove(b, m, u);
+        if (illegal) continue;
+        ++legalMoves;
+        total += n;
+        cout << moveToStr(m) << ": " << n << endl;      // endl flushes, so a long run shows progress
+    }
+    const long long ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+    cout << "\nperft " << depth << " = " << total << "   (" << legalMoves << " root moves, " << ms << " ms, "
+         << (long long)(total * 1000.0 / (double)(ms > 0 ? ms : 1)) << " nps)" << endl;
+}
+
 void uciLoop(string pending = "") {
     uciMode = true;
     // Pay the thread/TLS startup cost before a clocked go command.
@@ -4707,6 +4733,11 @@ void uciLoop(string pending = "") {
                     break;
                 }
             }
+        } else if (token == "perft") {
+            long long depth = 0;
+            if (!(ss >> depth) || depth < 1) { cout << "info string usage: perft <depth>" << endl; continue; }
+            if (depth > 15) { cout << "info string perft depth limited to 15" << endl; depth = 15; }
+            perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
             ponderFlag = false;
