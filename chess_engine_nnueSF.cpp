@@ -1,4 +1,5 @@
 #include <type_traits>
+#include <cassert>
 #include <random>
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -349,14 +350,19 @@ void setupStartPosition(Board& b){
     NNUE::refresh(b);
 }
 
-inline bool isSquareAttacked(const Board& b, int sq, int bySide){
-    if (PAWN_ATT[1-bySide][sq] & b.pieceBB[makePiece(bySide,PT_PAWN)]) return true;
+// The occupancy and the enemy pawns are parameters so that a caller can ask about a position that
+// does not exist on the board (the en passant capture moves two pawns at once); every other piece
+// of `bySide` is taken from the board as it stands.
+inline bool isSquareAttacked(const Board& b, int sq, int bySide, Bitboard occ, Bitboard pawns){
+    if (PAWN_ATT[1-bySide][sq] & pawns) return true;
     if (KNIGHT_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KNIGHT)]) return true;
     if (KING_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KING)]) return true;
-    Bitboard occ = b.allBB;
     if (getBishopAttacks(sq,occ) & (b.pieceBB[makePiece(bySide,PT_BISHOP)] | b.pieceBB[makePiece(bySide,PT_QUEEN)])) return true;
     if (getRookAttacks(sq,occ) & (b.pieceBB[makePiece(bySide,PT_ROOK)] | b.pieceBB[makePiece(bySide,PT_QUEEN)])) return true;
     return false;
+}
+inline bool isSquareAttacked(const Board& b, int sq, int bySide){
+    return isSquareAttacked(b, sq, bySide, b.allBB, b.pieceBB[makePiece(bySide,PT_PAWN)]);
 }
 inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, kingSquare(b,side), 1-side); }
 
@@ -365,17 +371,19 @@ inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, king
 bool hasLegalEnPassant(const Board& b) {
     int to = b.epSquare;
     if (to < 0 || to >= 64 || b.mailbox[to] != EMPTY) return false;
-    int us = b.side, cap = to + (us == WHITE ? -8 : 8);
-    if (cap < 0 || cap >= 64 || b.mailbox[cap] != makePiece(1-us, PT_PAWN)) return false;
-    Bitboard candidates = PAWN_ATT[1-us][to] & b.pieceBB[makePiece(us, PT_PAWN)];
+    int us = b.side, them = 1-us, cap = to + (us == WHITE ? -8 : 8);
+    if (cap < 0 || cap >= 64 || b.mailbox[cap] != makePiece(them, PT_PAWN)) return false;
+    Bitboard candidates = PAWN_ATT[them][to] & b.pieceBB[makePiece(us, PT_PAWN)];
+    if (!candidates) return false;
+    // Only two squares of the occupancy change and exactly one enemy piece leaves the board, so ask
+    // the attack test about that hypothetical position directly. Copying the Board to do it copies
+    // the accumulators with it -- tens of kilobytes, for a test that a few bitboards answer exactly.
+    const int ksq = kingSquare(b, us);
+    const Bitboard theirPawns = b.pieceBB[makePiece(them, PT_PAWN)] & ~sqBB(cap);
     while (candidates) {
-        int from = pop_lsb(candidates);
-        Board tmp = b;
-        int pawn = makePiece(us, PT_PAWN), victim = makePiece(1-us, PT_PAWN);
-        tmp.pieceBB[pawn] ^= sqBB(from) | sqBB(to);
-        tmp.pieceBB[victim] &= ~sqBB(cap);
-        updateOccupancies(tmp);
-        if (!isSquareAttacked(tmp, kingSquare(tmp, us), 1-us)) return true;
+        const int from = pop_lsb(candidates);
+        const Bitboard occ = b.allBB ^ sqBB(from) ^ sqBB(cap) ^ sqBB(to);
+        if (!isSquareAttacked(b, ksq, them, occ, theirPawns)) return true;
     }
     return false;
 }
@@ -1022,11 +1030,14 @@ namespace NNUE {
     }
     // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
     // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting.
-    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap) {
+    // unique by construction and need no sorting. `truncated` reports a list that did not fit;
+    // a truncated list is not a superset of the real one, so the caller must not use it.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap,
+                               bool* truncated = nullptr) {
         int n = 0;
+        if (truncated) *truncated = false;
         auto emit = [&](int attacker, int from, int to) {
-            if (n >= cap) return;
+            if (n >= cap) { if (truncated) *truncated = true; return; }
             out[n].attacker = (uint8_t)attacker;
             out[n].from = (uint8_t)from;
             out[n].to = (uint8_t)to;
@@ -1081,8 +1092,9 @@ namespace NNUE {
     static inline uint32_t s19PairKey(const S19Pair& q) {
         return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
     }
-    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap) {
+    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap, bool* truncated = nullptr) {
         int n = 0;
+        if (truncated) *truncated = false;
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
@@ -1091,7 +1103,7 @@ namespace NNUE {
                 const int b = pop_lsb(rest);
                 const int df = fileOf(b) - fileOf(a);
                 if (df < -1 || df > 1) continue;
-                if (n >= cap) return n;
+                if (n >= cap) { if (truncated) *truncated = true; return n; }
                 out[n].a = (uint8_t)a;
                 out[n].b = (uint8_t)b;
                 out[n].ca = (uint8_t)((pos.bb[WP] >> a) & 1 ? WHITE : BLACK);
@@ -1125,7 +1137,12 @@ namespace NNUE {
     // A row is 1 KB of a 60-70 MB table, so without the prefetch each row costs a memory latency
     // (measured: 319 ns cold for one row) and the additions serialise on it. Issuing the prefetches
     // up front lets the loads overlap: the same work costs a fraction of that.
-    static constexpr int S19_MAX_ROWS = 512;   // worst case: ~150 features per perspective
+    // Upper bound for one row batch (both perspectives together). It has to hold the full refresh
+    // (32 pieces + the pair indices + the threat indices, each capped below) and the incremental
+    // update (per perspective: at most 7 psq rows + 2*S19_MAX_LOCAL pairs + 2*S19_MAX_LOCAL threats),
+    // so it is sized from the caps rather than guessed: 32 + 1024 + 512 = 1568 for a refresh and
+    // 2 * (7 + 384 + 384) = 1550 for an update. The asserts below check that this stays true.
+    static constexpr int S19_MAX_ROWS = 2048;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
@@ -1242,6 +1259,7 @@ namespace NNUE {
         }
         int idx[1024];
         int m = s19PairIndices(pos, p, ksq, idx, 1024);
+        assert(n + m <= S19_MAX_ROWS && "piece + pair rows overflow the batch buffer");
         for (int i = 0; i < m; ++i) {
             rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
             accs[n] = acc; add[n++] = 1;
@@ -1249,8 +1267,16 @@ namespace NNUE {
         for (int i = 0; i < n; ++i) __builtin_prefetch(rows[i], 0, 3), __builtin_prefetch(rows[i] + 64, 0, 3),
                                     __builtin_prefetch(rows[i] + 128, 0, 3), __builtin_prefetch(rows[i] + 192, 0, 3);
         S19Tuple tuples[512];
-        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512);
+        bool truncated = false;
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
+        // A truncated enumeration cannot be repaired by the caller: this IS the from-scratch rebuild,
+        // so there is nothing to fall back to. The bound is structural (a tuple is one (attacker,
+        // target) pair and a piece has at most 15 enemy targets, so 16 * 15 = 240 < 512), which is
+        // why this is an assertion rather than a recovery path.
+        assert(!truncated && "full threat enumeration exceeded its cap");
+        (void)truncated;
         m = s19TupleIndices(tuples, t, b.mailbox, p, ksq, idx);
+        assert(n + m <= S19_MAX_ROWS && "threat rows overflow the batch buffer");
         for (int i = 0; i < m; ++i) {
             rows[n] = s19->threatW + (size_t)idx[i] * S19_L;
             accs[n] = acc; add[n++] = 1;
@@ -1315,9 +1341,12 @@ namespace NNUE {
         // really changed are turned into feature indices, once per perspective.
         S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
         int pairBeforeN = 0, pairAfterN = 0;
+        // One flag per enumeration: each of them reports its own overflow, and any of the four makes
+        // the whole diff unusable.
+        bool trunc[4] = {false, false, false, false};
         if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL);
-            pairAfterN = s19PairTuples(posAfter, pairAfter, S19_MAX_LOCAL);
+            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL, &trunc[0]);
+            pairAfterN  = s19PairTuples(posAfter,  pairAfter,  S19_MAX_LOCAL, &trunc[1]);
         }
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
@@ -1325,13 +1354,17 @@ namespace NNUE {
             S19Tuple tuples[S19_MAX_LOCAL];
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL);
+            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
             for (int i = 0; i < k; ++i)
                 keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pre.mb[tuples[i].to]));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL);
+            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
         }
+        // A list that did not fit is not a superset of the true one, so a diff built from it would
+        // leave rows behind and the accumulator would drift away from the position for the rest of
+        // the search. Rebuild both perspectives from scratch instead: slower, always exact.
+        if (trunc[0] || trunc[1] || trunc[2] || trunc[3]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
         // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
@@ -1340,6 +1373,7 @@ namespace NNUE {
         const int8_t* rows[S19_MAX_ROWS];
         uint8_t add[S19_MAX_ROWS];
         int n = 0;
+        bool overfull = false;
         for (int p = 0; p < 2; ++p) {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
@@ -1351,6 +1385,7 @@ namespace NNUE {
             // The rows are prefetched as they are found, not when the batch is applied: the second
             // perspective's search for the diff then overlaps the first perspective's misses.
             auto push = [&](const int8_t* w, int isAdd) {
+                if (n >= S19_MAX_ROWS) { overfull = true; return; }   // cannot happen: see S19_MAX_ROWS
                 for (int c = 0; c < 256; c += 64) __builtin_prefetch(w + c, 0, 3);
                 accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
             };
@@ -1395,6 +1430,10 @@ namespace NNUE {
                 } else { ++i; ++j; }
             }
         }
+        // Dropping rows would silently corrupt both accumulators, so if the batch ever did not fit,
+        // throw it away and rebuild instead of applying a partial update.
+        assert(!overfull && "row batch overflow in the incremental SF19 update");
+        if (overfull) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
         s19ApplyRows(accs, rows, add, n);
     }
 
@@ -2797,8 +2836,19 @@ inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry)) / (1024ULL * 
 // Entry points other than main() (and any harness including this file) get the default size lazily.
 inline void ttEnsure() { if (TT.empty()) ttResize(TT_DEFAULT_MB); }
 
-// TT scores depend on the rule-50 clock, whereas repetition hashes must not.
-inline uint64_t ttKey(const Board& b) { return b.hash ^ zRule50[min(100, max(0, b.halfmoveClock))]; }
+// What a stored entry depends on: repetition hashes must not include the rule-50 clock, and the
+// score hardly does either.  Every node already knows its own clock, and a 50-move draw is detected
+// in the search before (and independently of) any probe, so the counter is not needed to get the
+// result right: it only matters for a bound that was computed at a counter so close to 100 that the
+// draw could have fired inside the subtree.  Keeping the counter in the key for those last plies
+// makes that region exact, and everywhere else a cache hit saves a subtree whose score it reproduces
+// almost exactly.  Stockfish draws the same line at 0 rather than 90; the price of the finer key is
+// real, because it splits one position over up to 100 slots and the table is small (measured on
+// bench 15: 11.47M nodes with the counter in the key, 10.13M without).
+inline uint64_t ttKey(const Board& b) {
+    const int clock = b.halfmoveClock;
+    return clock >= 90 ? b.hash ^ zRule50[min(100, max(0, clock))] : b.hash;
+}
 // Return a snapshot: a lock cannot protect a pointer after the probe returns.
 // The stripe is derived from the slot (not the tag), so collisions share a lock.
 // Options and table allocation only change while all search workers are idle.
