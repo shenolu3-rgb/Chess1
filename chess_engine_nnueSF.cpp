@@ -2818,21 +2818,41 @@ struct TTEntry {
 const int EVAL_NONE = 32767;
 
 const size_t TT_DEFAULT_MB = 96;    // default size; the UCI 'Hash' option can change it
-size_t ttMask = 0;                  // TT.size()-1, valid once ttResize() has run
 vector<TTEntry> TT;
 uint16_t searchAge = 0;
 
-// Allocate the table for approximately `mb` megabytes, rounded down to a power-of-two entry count.
+// Slot for a key: the top bits of a 64x64->128 bit product, i.e. the key scaled to [0, size). One
+// multiply instruction on x86-64 and aarch64 (mulx / umulh), the same cost as the power-of-two mask
+// this replaces, but the table can then hold exactly as many entries as the user asked for instead
+// of being rounded down to a power of two -- which discarded up to 48% of the requested memory
+// (Hash 100 -> 96 MB, Hash 130 -> 96 MB) and made a small request round down to nothing at all
+// (Hash 1 -> 32768 entries -> 0.75 MB, reported as 0 MB). The high bits of a Zobrist key are no
+// worse distributed than the low ones, so nothing is given up in collision behaviour either.
+static inline size_t ttIndex(uint64_t key) {
+#if defined(__SIZEOF_INT128__)
+    return (size_t)(((unsigned __int128)key * (unsigned __int128)TT.size()) >> 64);
+#else
+    // No 64x64->128 multiply available: fall back to a mask, which needs a power-of-two count
+    // (ttResize() rounds down for that case).
+    return (size_t)(key & (TT.size() - 1));
+#endif
+}
+
 void ttResize(size_t mb) {
-    size_t maxEntries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
-    size_t entries = 1;
-    while (entries * 2 <= maxEntries) entries *= 2;
+    size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
     if (entries < 1024) entries = 1024;
+#if !defined(__SIZEOF_INT128__)
+    size_t pow2 = 1;
+    while (pow2 * 2 <= entries) pow2 *= 2;
+    entries = pow2;
+#endif
     TT.assign(entries, TTEntry());   // zeroed: key == 0 means "empty"
-    ttMask = entries - 1;
     searchAge = 0;
 }
-inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry)) / (1024ULL * 1024ULL)); }
+// Rounded to the nearest MB: the table is an exact number of entries, so truncating would report
+// 0 MB for a one-megabyte table (1048560 bytes) -- the same "Hash 1 shows 0" symptom the exact
+// sizing just removed, only in the reporting.
+inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry) + (1ULL << 19)) >> 20); }
 // Entry points other than main() (and any harness including this file) get the default size lazily.
 inline void ttEnsure() { if (TT.empty()) ttResize(TT_DEFAULT_MB); }
 
@@ -2862,16 +2882,17 @@ inline unique_lock<mutex> lockTT(size_t slot) {
     return guard;
 }
 inline TTEntry probeTT(uint64_t key) {
-    const size_t slot = key & ttMask;
+    const size_t slot = ttIndex(key);
     auto guard = lockTT(slot);
     return TT[slot];
 }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
-inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[key & ttMask]); }
+inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[ttIndex(key)]); }
 
 inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
-    auto guard = lockTT(key & ttMask);
-    TTEntry& e = TT[key & ttMask];
+    const size_t slot = ttIndex(key);
+    auto guard = lockTT(slot);
+    TTEntry& e = TT[slot];
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
     // entry of the same position from the current search.
