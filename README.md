@@ -1,1 +1,52 @@
 # Chess1
+
+A single-file UCI chess engine (C++17) with a Stockfish-19 network file, Syzygy tablebase support
+through Fathom, and an x86 as well as an ARM build. `chess_engine_nnueSF.cpp` is the whole engine;
+`tests/run_suite.sh` is the regression suite (perft, accumulator self-checks, en-passant/hash
+differential, evaluation against a frozen Stockfish oracle, benchmark); `REVIEW.md` and
+`benchmarks/RESULTS.md` hold the review and the measurements behind the changes made from it.
+
+## Building
+
+```
+make CC=clang CXX=clang++ FATHOM=fathom ARCH=""        # tablet / portable: no -march
+make CC=gcc   CXX=g++   FATHOM=fathom                  # desktop: -march=native by default
+```
+
+`ARCH=` (empty) keeps the binary free of instructions that the host may not have; `FATHOM` points at
+a Fathom checkout (`third_party/fathom` by default, overridable, e.g. `fathom/` on the tablet).
+
+## ARM: dot-product first layer
+
+On AArch64 the first hidden layer (`fc0`, 32 rows x 1024 int8 weights against 1024 uint8
+activations) uses the ASIMD dot-product instruction (FEAT_DotProd, `asimddp` in `/proc/cpuinfo`)
+when the CPU has it: one `SDOT` multiplies 16 signed bytes pairwise into four int32 lanes, where the
+portable loop gets a few multiply-adds per instruction. The kernel carries its own
+`__attribute__((target("+dotprod")))`, so it does not depend on `-march`, and it is selected once at
+startup from `HWCAP_ASIMDDP` (`getauxval`). Everything stays inside `#if defined(__aarch64__)`:
+x86 builds and their AVX2/VNNI/SSSE3 paths are unchanged, and the portable loop remains the fallback
+on any CPU without the feature.
+
+- `NN_NO_DOTPROD=1` (any value not starting with `0`) forces the portable loop, so the two paths can
+  be compared with one binary.
+- `./engine_nnueSF sf19kernels` runs every first-layer kernel in the binary against an independent
+  64-bit reference and prints `MATCH`/`MISMATCH` per kernel plus `first layer in use: ...`. This is
+  the check that covers the ARM instruction, which the rest of the suite cannot reach on x86.
+- The activations are read as signed, which is exact because the transform produces at most 127
+  (`((lo*hi) >> 9)` with both halves clipped to `[0,255]`); `sf19kernels` checks that bound at run
+  time.
+
+### Measured on the tablet
+
+Lenovo Tab M10 (3rd gen), Android/Termux, clang, `ARCH=""`, `bench 13` (identical node count
+4,504,680 in both modes), three alternating runs each:
+
+| first layer | run 1 | run 2 | run 3 | median | nps |
+|---|---|---|---|---|---|
+| portable (`NN_NO_DOTPROD=1`) | 108.4 s | 108.7 s | 108.3 s | **108.4 s** | ~41.5 k |
+| dot-product | 91.9 s | 93.8 s | 89.4 s | **91.9 s** | ~49.0 k |
+
+About 15 % less time for the same search. `sf19kernels` reports both kernels `MATCH`,
+`first layer in use: dotprod`, and `portable` under `NN_NO_DOTPROD=1`; `nnuecheck 3`, `nnuelazy` and
+`perft 5` (4,865,609) are unchanged. Timings on that device drift with thermal throttling
+(`sf19speed` was too noisy to use), so the figure above is the median of the interleaved runs.
