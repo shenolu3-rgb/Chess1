@@ -63,6 +63,13 @@ say "--- nnuecheck 3 (incremental accumulators vs full recompute)"
 say "--- nnuelazy (lazy path, random make/unmake/null sequences)"
 "$ENG" nnuelazy nn-6abd563d6cfa.nnue 2>/dev/null | tail -2 | tee -a "$LOG"
 
+# ---- first-layer kernels ------------------------------------------------------------------------
+# Cheap and part of the result on every architecture: on x86 it re-tests the ssse3/avx2/vnni paths
+# that the search uses, and on the tablet it is the only thing that can test the ARM dot-product
+# kernel, which no other check in this suite reaches. Also prints which kernel the first layer uses.
+say "--- sf19kernels (first-layer kernels vs the 64-bit reference)"
+"$ENG" sf19kernels 2>/dev/null | tee -a "$LOG"
+
 # ---- en passant / hash differential -------------------------------------------------------------
 say "--- en passant legality + incremental hash differential"
 $CXX -O2 $ARCH -std=c++17 -pthread -I"$INC" tests/ep_enpassant_diff.cpp ${TBOBJ:+"$TBOBJ"} \
@@ -86,7 +93,7 @@ T1=$(date +%s%N)
 say "bench wall: $(( (T1 - T0) / 1000000 )) ms   (load-dependent)"
 # ---- verdict ------------------------------------------------------------------------------------
 # Anything that is not a clean pass shows up as FAIL / MISMATCH / "N failure(s)" / "N mismatches".
-if grep -qE "BUILD FAILED|FAIL|MISMATCH|failure\(s\) [1-9]|, [1-9][0-9]* (mismatch|missing)" "$LOG"; then
+if grep -qE "BUILD FAILED|FAIL|MISMATCH|TOO LARGE|failure\(s\) [1-9]|, [1-9][0-9]* (mismatch|missing)" "$LOG"; then
     say "=== SUITE FAILED"
     exit 1
 fi
