@@ -17,6 +17,11 @@ make CC=gcc   CXX=g++   FATHOM=fathom                  # desktop: -march=native 
 a Fathom checkout and defaults to a flat `fathom/`; say `FATHOM=third_party/fathom` (or any path) for
 another layout.
 
+Two environment variables are read once at startup and change nothing unless set: `NN_NO_DOTPROD=1`
+forces the portable first layer (see below), and `NN_PREFETCH_LINES=4|8|16` sets how many 64-byte
+lines of each weight row the accumulator row batches prefetch — 4 is the default and the value that
+measured best on x86, 16 prefetches the whole 1 KB row.
+
 ## Running the suite
 
 ```

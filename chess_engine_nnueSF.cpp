@@ -514,6 +514,39 @@ namespace NNUE {
     static bool isSf19 = false;
     static thread_local uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0,
                 s19StatMoves = 0, s19StatRows = 0;
+
+    // ------------------------------------------------------------------------
+    // How many 64-byte lines of each weight row the row batches prefetch. Four is the value that was
+    // measured here (8 and 16 were inside the noise on x86, one line was clearly worse); a machine
+    // with a different memory system may want more, so NN_PREFETCH_LINES can ask for 8 or 16. A row
+    // is 16 lines (1024 bytes), so 16 prefetches the whole row.
+    //
+    // Read once at startup, never on the hot path. The default path is the four unconditional
+    // prefetches plus one predictable branch -- the loop that used to hold them is now explicit
+    // code, so the cost of the knob with no variable set is a load, a compare and a not-taken
+    // branch per row.
+    // ------------------------------------------------------------------------
+    static int s19PrefetchLines = 4;
+    // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
+    // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
+    // Kept this way the default is four inlined prefetches and one predictable branch.
+    __attribute__((noinline)) static void s19PrefetchRowMore(const int8_t* p, int lines) {
+        for (int c = 256; c < lines * 64; c += 64) __builtin_prefetch(p + c, 0, 3);
+    }
+    static inline __attribute__((always_inline)) void s19PrefetchRow(const int8_t* p) {
+        __builtin_prefetch(p + 0,   0, 3);
+        __builtin_prefetch(p + 64,  0, 3);
+        __builtin_prefetch(p + 128, 0, 3);
+        __builtin_prefetch(p + 192, 0, 3);
+        if (s19PrefetchLines > 4) s19PrefetchRowMore(p, s19PrefetchLines);
+    }
+    static void s19InitPrefetch() {
+        const char* v = getenv("NN_PREFETCH_LINES");
+        if (!v || !*v) return;                      // no variable: stay at 4, exactly as before
+        const int n = atoi(v);
+        if (n == 4 || n == 8 || n == 16) { s19PrefetchLines = n; return; }
+        cerr << "info string NN_PREFETCH_LINES=" << v << " ignored (4, 8 or 16)" << endl;
+    }
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
 
     // Stockfish numbers pieces 8*colour + type + 1 with the pawn at 1; this engine uses
@@ -1236,8 +1269,7 @@ namespace NNUE {
         // Four cache lines per row: enough of the row to cover the miss latency while it is being
         // added, not so many prefetches that the hardware drops them (the fill buffers are shallow).
         // Eight lines measured the same, one line was clearly worse.
-        for (int i = 0; i < n; ++i)
-            for (int c = 0; c < 256; c += 64) __builtin_prefetch(rows[i] + c, 0, 3);
+        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
@@ -1271,8 +1303,7 @@ namespace NNUE {
             rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
             accs[n] = acc; add[n++] = 1;
         }
-        for (int i = 0; i < n; ++i) __builtin_prefetch(rows[i], 0, 3), __builtin_prefetch(rows[i] + 64, 0, 3),
-                                    __builtin_prefetch(rows[i] + 128, 0, 3), __builtin_prefetch(rows[i] + 192, 0, 3);
+        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
         S19Tuple tuples[512];
         bool truncated = false;
         const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
@@ -1393,7 +1424,7 @@ namespace NNUE {
             // perspective's search for the diff then overlaps the first perspective's misses.
             auto push = [&](const int8_t* w, int isAdd) {
                 if (n >= S19_MAX_ROWS) { overfull = true; return; }   // cannot happen: see S19_MAX_ROWS
-                for (int c = 0; c < 256; c += 64) __builtin_prefetch(w + c, 0, 3);
+                s19PrefetchRow(w);
                 accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
             };
             push(psqRow(m.piece, m.from), 0);
@@ -5469,6 +5500,7 @@ int main(int argc, char* argv[]) {
     setbuf(stdin, NULL);
     initTables();
     initZobrist();
+    NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES, read once: no effect unless it is set
     execDir = executableDir(argc > 0 ? argv[0] : "");
     memset(history, 0, sizeof(history));
     memset(capHist, 0, sizeof(capHist));
