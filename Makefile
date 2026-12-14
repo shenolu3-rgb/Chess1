@@ -1,5 +1,9 @@
 # GCC/Clang or MinGW-w64. Fathom includes tbchess.c; do not link it separately.
-FATHOM := third_party/fathom
+#
+# Fathom is expected in a flat fathom/ next to this Makefile (that is the layout the tablet uses:
+# `make -f fathom/Makefile CC=clang CXX=clang++ FATHOM=fathom ARCH=""`). If yours lives elsewhere,
+# say so:  make FATHOM=third_party/fathom   or   make FATHOM=/path/to/Fathom/src
+FATHOM ?= fathom
 ARCH ?= -march=native
 CFLAGS ?= -O3
 CXXFLAGS ?= -O3

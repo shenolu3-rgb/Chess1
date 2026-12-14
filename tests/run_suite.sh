@@ -6,14 +6,22 @@
 # Writes the whole log to tests/out/<label>.txt (default label: "run") and keeps the binaries it
 # built in tests/out/ so that two stages can be compared with plain `diff`.
 #
-# Requirements: a C++17 compiler, Fathom (for the Syzygy glue) and nn-6abd563d6cfa.nnue{,.part_aa,
-# .part_ab} in the repo root.  Fathom is expected in fathom/ (this repo's Makefile says
-# third_party/fathom) with the sources either flat or in fathom/src/.
+# Requirements:
+#   * a C++17 compiler -- $CXX, default g++ (on the tablet: CXX=clang++)
+#   * a C compiler for Fathom -- $CC, default gcc (on the tablet: CC=clang)
+#   * python3 (only for the eval comparison against tests/sf_expected.txt)
+#   * nn-6abd563d6cfa.nnue, and its .part_aa/.part_ab pieces, in the repo root
+#   * Fathom, in fathom/, fathom/src/, third_party/fathom/ or third_party/fathom/src/ --
+#     without it the suite still runs, with the Syzygy parts skipped
+#   * `timeout` is not needed; nothing here waits for input
+#
+# On the tablet that is:  ARCH="" CC=clang CXX=clang++ ./tests/run_suite.sh tablet
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 L=${1:-run}
 CXX=${CXX:-g++}
+CC=${CC:-gcc}                  # Fathom's tbprobe.c is C; separate knob, e.g. CC=clang
 ARCH=${ARCH:-}                 # e.g. ARCH=-march=native, or empty for a portable/tablet build
 SRC=${SRC:-chess_engine_nnueSF.cpp}   # a different file is useful for before/after runs
 INC=${INC:-$ROOT}                      # where the perft/EP harnesses find chess_engine_nnueSF.cpp
@@ -23,7 +31,7 @@ LOG=$OUT/$L.txt
 : > "$LOG"
 say() { echo "$@" | tee -a "$LOG"; }
 
-say "=== $L $(date -u +%FT%TZ)  CXX=$CXX ARCH='${ARCH}'"
+say "=== $L $(date -u +%FT%TZ)  CXX=$CXX CC=$CC ARCH='${ARCH}'"
 
 # ---- Fathom -------------------------------------------------------------------------------------
 FATHOM=
@@ -33,7 +41,7 @@ done
 TBOBJ=""
 if [ -n "$FATHOM" ]; then
     TBOBJ=$OUT/tbprobe_$L.o
-    if ! gcc -O2 -std=gnu11 -pthread -I"$FATHOM" -DTB_NO_HELPER_API -c "$FATHOM/tbprobe.c" -o "$TBOBJ" 2>"$OUT/build_tb.log"; then
+    if ! $CC -O2 -std=gnu11 -pthread -I"$FATHOM" -DTB_NO_HELPER_API -c "$FATHOM/tbprobe.c" -o "$TBOBJ" 2>"$OUT/build_tb.log"; then
         say "tbprobe.c failed to build, Syzygy tests skipped"; TBOBJ=""
     fi
 else

@@ -13,8 +13,24 @@ make CC=clang CXX=clang++ FATHOM=fathom ARCH=""        # tablet / portable: no -
 make CC=gcc   CXX=g++   FATHOM=fathom                  # desktop: -march=native by default
 ```
 
-`ARCH=` (empty) keeps the binary free of instructions that the host may not have; `FATHOM` points at
-a Fathom checkout (`third_party/fathom` by default, overridable, e.g. `fathom/` on the tablet).
+`ARCH=` (empty) keeps the binary free of instructions that the host may not have. `FATHOM` points at
+a Fathom checkout and defaults to a flat `fathom/`; say `FATHOM=third_party/fathom` (or any path) for
+another layout.
+
+## Running the suite
+
+```
+ARCH="" CC=clang CXX=clang++ ./tests/run_suite.sh tablet       # tablet
+ARCH=-march=native ./tests/run_suite.sh desktop                # x86, timings only comparable within a box
+```
+
+It needs a C++17 compiler (`CXX`, default `g++`), a C compiler for Fathom's `tbprobe.c` (`CC`,
+default `gcc`), `python3` for the eval comparison, and the network file `nn-6abd563d6cfa.nnue` with
+its `.part_aa`/`.part_ab` pieces in the repo root. Fathom is optional: without it the Syzygy parts
+are skipped and everything else still runs. Sections: perft, `nnuecheck`, `nnuelazy`, the
+en-passant/hash differential, `sf19kernels`, the 41-position comparison against the frozen Stockfish
+oracle, and `bench 15`. It exits non-zero unless every section is a clean pass, and logs the lot to
+`tests/out/<label>.txt`.
 
 ## ARM: dot-product first layer
 
