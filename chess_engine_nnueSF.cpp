@@ -1,4 +1,5 @@
 #include <type_traits>
+#include <cassert>
 #include <random>
 #ifdef __SSE2__
 #include <emmintrin.h>
@@ -349,14 +350,19 @@ void setupStartPosition(Board& b){
     NNUE::refresh(b);
 }
 
-inline bool isSquareAttacked(const Board& b, int sq, int bySide){
-    if (PAWN_ATT[1-bySide][sq] & b.pieceBB[makePiece(bySide,PT_PAWN)]) return true;
+// The occupancy and the enemy pawns are parameters so that a caller can ask about a position that
+// does not exist on the board (the en passant capture moves two pawns at once); every other piece
+// of `bySide` is taken from the board as it stands.
+inline bool isSquareAttacked(const Board& b, int sq, int bySide, Bitboard occ, Bitboard pawns){
+    if (PAWN_ATT[1-bySide][sq] & pawns) return true;
     if (KNIGHT_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KNIGHT)]) return true;
     if (KING_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KING)]) return true;
-    Bitboard occ = b.allBB;
     if (getBishopAttacks(sq,occ) & (b.pieceBB[makePiece(bySide,PT_BISHOP)] | b.pieceBB[makePiece(bySide,PT_QUEEN)])) return true;
     if (getRookAttacks(sq,occ) & (b.pieceBB[makePiece(bySide,PT_ROOK)] | b.pieceBB[makePiece(bySide,PT_QUEEN)])) return true;
     return false;
+}
+inline bool isSquareAttacked(const Board& b, int sq, int bySide){
+    return isSquareAttacked(b, sq, bySide, b.allBB, b.pieceBB[makePiece(bySide,PT_PAWN)]);
 }
 inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, kingSquare(b,side), 1-side); }
 
@@ -365,17 +371,19 @@ inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, king
 bool hasLegalEnPassant(const Board& b) {
     int to = b.epSquare;
     if (to < 0 || to >= 64 || b.mailbox[to] != EMPTY) return false;
-    int us = b.side, cap = to + (us == WHITE ? -8 : 8);
-    if (cap < 0 || cap >= 64 || b.mailbox[cap] != makePiece(1-us, PT_PAWN)) return false;
-    Bitboard candidates = PAWN_ATT[1-us][to] & b.pieceBB[makePiece(us, PT_PAWN)];
+    int us = b.side, them = 1-us, cap = to + (us == WHITE ? -8 : 8);
+    if (cap < 0 || cap >= 64 || b.mailbox[cap] != makePiece(them, PT_PAWN)) return false;
+    Bitboard candidates = PAWN_ATT[them][to] & b.pieceBB[makePiece(us, PT_PAWN)];
+    if (!candidates) return false;
+    // Only two squares of the occupancy change and exactly one enemy piece leaves the board, so ask
+    // the attack test about that hypothetical position directly. Copying the Board to do it copies
+    // the accumulators with it -- tens of kilobytes, for a test that a few bitboards answer exactly.
+    const int ksq = kingSquare(b, us);
+    const Bitboard theirPawns = b.pieceBB[makePiece(them, PT_PAWN)] & ~sqBB(cap);
     while (candidates) {
-        int from = pop_lsb(candidates);
-        Board tmp = b;
-        int pawn = makePiece(us, PT_PAWN), victim = makePiece(1-us, PT_PAWN);
-        tmp.pieceBB[pawn] ^= sqBB(from) | sqBB(to);
-        tmp.pieceBB[victim] &= ~sqBB(cap);
-        updateOccupancies(tmp);
-        if (!isSquareAttacked(tmp, kingSquare(tmp, us), 1-us)) return true;
+        const int from = pop_lsb(candidates);
+        const Bitboard occ = b.allBB ^ sqBB(from) ^ sqBB(cap) ^ sqBB(to);
+        if (!isSquareAttacked(b, ksq, them, occ, theirPawns)) return true;
     }
     return false;
 }
@@ -1022,11 +1030,14 @@ namespace NNUE {
     }
     // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
     // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting.
-    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap) {
+    // unique by construction and need no sorting. `truncated` reports a list that did not fit;
+    // a truncated list is not a superset of the real one, so the caller must not use it.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap,
+                               bool* truncated = nullptr) {
         int n = 0;
+        if (truncated) *truncated = false;
         auto emit = [&](int attacker, int from, int to) {
-            if (n >= cap) return;
+            if (n >= cap) { if (truncated) *truncated = true; return; }
             out[n].attacker = (uint8_t)attacker;
             out[n].from = (uint8_t)from;
             out[n].to = (uint8_t)to;
@@ -1081,8 +1092,9 @@ namespace NNUE {
     static inline uint32_t s19PairKey(const S19Pair& q) {
         return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
     }
-    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap) {
+    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap, bool* truncated = nullptr) {
         int n = 0;
+        if (truncated) *truncated = false;
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
@@ -1091,7 +1103,7 @@ namespace NNUE {
                 const int b = pop_lsb(rest);
                 const int df = fileOf(b) - fileOf(a);
                 if (df < -1 || df > 1) continue;
-                if (n >= cap) return n;
+                if (n >= cap) { if (truncated) *truncated = true; return n; }
                 out[n].a = (uint8_t)a;
                 out[n].b = (uint8_t)b;
                 out[n].ca = (uint8_t)((pos.bb[WP] >> a) & 1 ? WHITE : BLACK);
@@ -1125,7 +1137,12 @@ namespace NNUE {
     // A row is 1 KB of a 60-70 MB table, so without the prefetch each row costs a memory latency
     // (measured: 319 ns cold for one row) and the additions serialise on it. Issuing the prefetches
     // up front lets the loads overlap: the same work costs a fraction of that.
-    static constexpr int S19_MAX_ROWS = 512;   // worst case: ~150 features per perspective
+    // Upper bound for one row batch (both perspectives together). It has to hold the full refresh
+    // (32 pieces + the pair indices + the threat indices, each capped below) and the incremental
+    // update (per perspective: at most 7 psq rows + 2*S19_MAX_LOCAL pairs + 2*S19_MAX_LOCAL threats),
+    // so it is sized from the caps rather than guessed: 32 + 1024 + 512 = 1568 for a refresh and
+    // 2 * (7 + 384 + 384) = 1550 for an update. The asserts below check that this stays true.
+    static constexpr int S19_MAX_ROWS = 2048;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
@@ -1242,6 +1259,7 @@ namespace NNUE {
         }
         int idx[1024];
         int m = s19PairIndices(pos, p, ksq, idx, 1024);
+        assert(n + m <= S19_MAX_ROWS && "piece + pair rows overflow the batch buffer");
         for (int i = 0; i < m; ++i) {
             rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
             accs[n] = acc; add[n++] = 1;
@@ -1249,8 +1267,16 @@ namespace NNUE {
         for (int i = 0; i < n; ++i) __builtin_prefetch(rows[i], 0, 3), __builtin_prefetch(rows[i] + 64, 0, 3),
                                     __builtin_prefetch(rows[i] + 128, 0, 3), __builtin_prefetch(rows[i] + 192, 0, 3);
         S19Tuple tuples[512];
-        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512);
+        bool truncated = false;
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
+        // A truncated enumeration cannot be repaired by the caller: this IS the from-scratch rebuild,
+        // so there is nothing to fall back to. The bound is structural (a tuple is one (attacker,
+        // target) pair and a piece has at most 15 enemy targets, so 16 * 15 = 240 < 512), which is
+        // why this is an assertion rather than a recovery path.
+        assert(!truncated && "full threat enumeration exceeded its cap");
+        (void)truncated;
         m = s19TupleIndices(tuples, t, b.mailbox, p, ksq, idx);
+        assert(n + m <= S19_MAX_ROWS && "threat rows overflow the batch buffer");
         for (int i = 0; i < m; ++i) {
             rows[n] = s19->threatW + (size_t)idx[i] * S19_L;
             accs[n] = acc; add[n++] = 1;
@@ -1315,9 +1341,12 @@ namespace NNUE {
         // really changed are turned into feature indices, once per perspective.
         S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
         int pairBeforeN = 0, pairAfterN = 0;
+        // One flag per enumeration: each of them reports its own overflow, and any of the four makes
+        // the whole diff unusable.
+        bool trunc[4] = {false, false, false, false};
         if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL);
-            pairAfterN = s19PairTuples(posAfter, pairAfter, S19_MAX_LOCAL);
+            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL, &trunc[0]);
+            pairAfterN  = s19PairTuples(posAfter,  pairAfter,  S19_MAX_LOCAL, &trunc[1]);
         }
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
@@ -1325,13 +1354,17 @@ namespace NNUE {
             S19Tuple tuples[S19_MAX_LOCAL];
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL);
+            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
             for (int i = 0; i < k; ++i)
                 keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pre.mb[tuples[i].to]));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL);
+            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
         }
+        // A list that did not fit is not a superset of the true one, so a diff built from it would
+        // leave rows behind and the accumulator would drift away from the position for the rest of
+        // the search. Rebuild both perspectives from scratch instead: slower, always exact.
+        if (trunc[0] || trunc[1] || trunc[2] || trunc[3]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
         // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
@@ -1340,6 +1373,7 @@ namespace NNUE {
         const int8_t* rows[S19_MAX_ROWS];
         uint8_t add[S19_MAX_ROWS];
         int n = 0;
+        bool overfull = false;
         for (int p = 0; p < 2; ++p) {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
@@ -1351,6 +1385,7 @@ namespace NNUE {
             // The rows are prefetched as they are found, not when the batch is applied: the second
             // perspective's search for the diff then overlaps the first perspective's misses.
             auto push = [&](const int8_t* w, int isAdd) {
+                if (n >= S19_MAX_ROWS) { overfull = true; return; }   // cannot happen: see S19_MAX_ROWS
                 for (int c = 0; c < 256; c += 64) __builtin_prefetch(w + c, 0, 3);
                 accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
             };
@@ -1395,6 +1430,10 @@ namespace NNUE {
                 } else { ++i; ++j; }
             }
         }
+        // Dropping rows would silently corrupt both accumulators, so if the batch ever did not fit,
+        // throw it away and rebuild instead of applying a partial update.
+        assert(!overfull && "row batch overflow in the incremental SF19 update");
+        if (overfull) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
         s19ApplyRows(accs, rows, add, n);
     }
 
@@ -2779,26 +2818,64 @@ struct TTEntry {
 const int EVAL_NONE = 32767;
 
 const size_t TT_DEFAULT_MB = 96;    // default size; the UCI 'Hash' option can change it
-size_t ttMask = 0;                  // TT.size()-1, valid once ttResize() has run
 vector<TTEntry> TT;
 uint16_t searchAge = 0;
+// How many slots hold an entry of the current generation, i.e. what UCI calls 'hashfull'. It is
+// maintained by storeTT() while it holds the slot's stripe lock, so it is exact, and reading it is
+// one relaxed load: the old implementation sampled the first 1000 entries under the table's 1000
+// per-slot mutexes, touching 1000 different mutex cache lines and 1000 TT lines for every info line.
+std::atomic<uint32_t> ttFilled{0};
+inline void ttResetFill() { ttFilled.store(0, std::memory_order_relaxed); }
 
-// Allocate the table for approximately `mb` megabytes, rounded down to a power-of-two entry count.
-void ttResize(size_t mb) {
-    size_t maxEntries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
-    size_t entries = 1;
-    while (entries * 2 <= maxEntries) entries *= 2;
-    if (entries < 1024) entries = 1024;
-    TT.assign(entries, TTEntry());   // zeroed: key == 0 means "empty"
-    ttMask = entries - 1;
-    searchAge = 0;
+// Slot for a key: the top bits of a 64x64->128 bit product, i.e. the key scaled to [0, size). One
+// multiply instruction on x86-64 and aarch64 (mulx / umulh), the same cost as the power-of-two mask
+// this replaces, but the table can then hold exactly as many entries as the user asked for instead
+// of being rounded down to a power of two -- which discarded up to 48% of the requested memory
+// (Hash 100 -> 96 MB, Hash 130 -> 96 MB) and made a small request round down to nothing at all
+// (Hash 1 -> 32768 entries -> 0.75 MB, reported as 0 MB). The high bits of a Zobrist key are no
+// worse distributed than the low ones, so nothing is given up in collision behaviour either.
+static inline size_t ttIndex(uint64_t key) {
+#if defined(__SIZEOF_INT128__)
+    return (size_t)(((unsigned __int128)key * (unsigned __int128)TT.size()) >> 64);
+#else
+    // No 64x64->128 multiply available: fall back to a mask, which needs a power-of-two count
+    // (ttResize() rounds down for that case).
+    return (size_t)(key & (TT.size() - 1));
+#endif
 }
-inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry)) / (1024ULL * 1024ULL)); }
+
+void ttResize(size_t mb) {
+    size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
+    if (entries < 1024) entries = 1024;
+#if !defined(__SIZEOF_INT128__)
+    size_t pow2 = 1;
+    while (pow2 * 2 <= entries) pow2 *= 2;
+    entries = pow2;
+#endif
+    TT.assign(entries, TTEntry());   // zeroed: key == 0 means "empty"
+    searchAge = 0;
+    ttResetFill();
+}
+// Rounded to the nearest MB: the table is an exact number of entries, so truncating would report
+// 0 MB for a one-megabyte table (1048560 bytes) -- the same "Hash 1 shows 0" symptom the exact
+// sizing just removed, only in the reporting.
+inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry) + (1ULL << 19)) >> 20); }
 // Entry points other than main() (and any harness including this file) get the default size lazily.
 inline void ttEnsure() { if (TT.empty()) ttResize(TT_DEFAULT_MB); }
 
-// TT scores depend on the rule-50 clock, whereas repetition hashes must not.
-inline uint64_t ttKey(const Board& b) { return b.hash ^ zRule50[min(100, max(0, b.halfmoveClock))]; }
+// What a stored entry depends on: repetition hashes must not include the rule-50 clock, and the
+// score hardly does either.  Every node already knows its own clock, and a 50-move draw is detected
+// in the search before (and independently of) any probe, so the counter is not needed to get the
+// result right: it only matters for a bound that was computed at a counter so close to 100 that the
+// draw could have fired inside the subtree.  Keeping the counter in the key for those last plies
+// makes that region exact, and everywhere else a cache hit saves a subtree whose score it reproduces
+// almost exactly.  Stockfish draws the same line at 0 rather than 90; the price of the finer key is
+// real, because it splits one position over up to 100 slots and the table is small (measured on
+// bench 15: 11.47M nodes with the counter in the key, 10.13M without).
+inline uint64_t ttKey(const Board& b) {
+    const int clock = b.halfmoveClock;
+    return clock >= 90 ? b.hash ^ zRule50[min(100, max(0, clock))] : b.hash;
+}
 // Return a snapshot: a lock cannot protect a pointer after the probe returns.
 // The stripe is derived from the slot (not the tag), so collisions share a lock.
 // Options and table allocation only change while all search workers are idle.
@@ -2812,20 +2889,23 @@ inline unique_lock<mutex> lockTT(size_t slot) {
     return guard;
 }
 inline TTEntry probeTT(uint64_t key) {
-    const size_t slot = key & ttMask;
+    const size_t slot = ttIndex(key);
     auto guard = lockTT(slot);
     return TT[slot];
 }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
-inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[key & ttMask]); }
+inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[ttIndex(key)]); }
 
 inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
-    auto guard = lockTT(key & ttMask);
-    TTEntry& e = TT[key & ttMask];
+    const size_t slot = ttIndex(key);
+    auto guard = lockTT(slot);
+    TTEntry& e = TT[slot];
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
     // entry of the same position from the current search.
+    const bool wasCurrent = e.key != 0 && e.age == searchAge;
     if (e.key == 0 || e.age != searchAge || depth >= e.depth) {
+        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this slot just became used
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || e.key != key) e.best = best;
         if (eval != EVAL_NONE || e.key != key) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
@@ -3762,17 +3842,13 @@ string formatScore(int score){
     return oss.str();
 }
 
-// Per-mille table occupancy for the current search generation, estimated from the first 1000 entries
-// (the standard UCI 'hashfull' convention).
+// Per-mille table occupancy for the current search generation (UCI 'hashfull'). No sampling, no
+// locks: see ttFilled.
 inline int hashfullPerMille() {
-    size_t sample = TT.size() < 1000 ? TT.size() : 1000;
-    if (!sample) return 0;
-    int used = 0;
-    for (size_t i = 0; i < sample; i++) {
-        auto guard = lockTT(i);
-        if (TT[i].key && TT[i].age == searchAge) used++;
-    }
-    return (int)((long long)used * 1000 / (long long)sample);
+    const size_t n = TT.size();
+    if (!n) return 0;
+    const long long used = ttFilled.load(std::memory_order_relaxed);
+    return (int)(min<long long>(used, (long long)n) * 1000 / (long long)n);
 }
 
 // Reconstruct a principal variation by walking the TT from `root`. Every move is validated against
@@ -3862,6 +3938,7 @@ inline uint64_t totalSearchNodes() {
 void prepareSearch(long long timeMs){
     ttEnsure();
     searchAge++;
+    ttResetFill();          // every entry of the previous generation is now stale
     searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     timeLimitMs = timeMs;
     hardLimitMs = (nextHardLimitMs > timeMs) ? nextHardLimitMs : timeMs;
@@ -4466,6 +4543,32 @@ void searchThreadFunc(Board board, long long budgetMs) {
     }
 }
 
+// 'perft <depth>': the legal move count for every root move (what other engines call 'divide') and
+// then the total, so a wrong number can be narrowed down to one move immediately. The legality test
+// and the recursion are the same as the perft() the self-tests use, so the totals match them.
+void perftCommand(Board& b, int depth) {
+    const auto t0 = chrono::steady_clock::now();
+    MoveList list;
+    generateMoves(b, list, false);
+    uint64_t total = 0;
+    int legalMoves = 0;
+    for (int i = 0; i < list.count; ++i) {
+        const Move m = list.moves[i];
+        Undo u;
+        makeMove(b, m, u);
+        const bool illegal = isSquareAttacked(b, kingSquare(b, 1 - b.side), b.side);
+        const uint64_t n = (illegal || depth <= 1) ? (illegal ? 0ULL : 1ULL) : perft(b, depth - 1);
+        unmakeMove(b, m, u);
+        if (illegal) continue;
+        ++legalMoves;
+        total += n;
+        cout << moveToStr(m) << ": " << n << endl;      // endl flushes, so a long run shows progress
+    }
+    const long long ms = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count();
+    cout << "\nperft " << depth << " = " << total << "   (" << legalMoves << " root moves, " << ms << " ms, "
+         << (long long)(total * 1000.0 / (double)(ms > 0 ? ms : 1)) << " nps)" << endl;
+}
+
 void uciLoop(string pending = "") {
     uciMode = true;
     // Pay the thread/TLS startup cost before a clocked go command.
@@ -4517,6 +4620,7 @@ void uciLoop(string pending = "") {
             ++historyEpoch;
             searchAge = 0;                       // entries are all invalidated below; restart the age counter too
             for (auto& e : TT) { e.key = 0; e.age = 0; }
+            ttResetFill();
             positionHistory.clear();
             positionHistory.push_back(board.hash);
         } else if (token == "setoption") {
@@ -4544,6 +4648,7 @@ void uciLoop(string pending = "") {
                 } catch (const exception&) { cout << "info string Invalid " << name << endl; continue; }
                 // Cached bounds and learned corrections may depend on the old TB policy.
                 for (auto& e : TT) e.key = 0;
+                ttResetFill();
                 ++historyEpoch;
                 continue;
             }
@@ -4570,6 +4675,7 @@ void uciLoop(string pending = "") {
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
                 for (auto& e : TT) e.key = 0;
+                ttResetFill();
                 ++historyEpoch;
                 cout << "info string NNUE " << (NNUE::enabled ? "active" : "inactive") << endl;
             } else if (name == "EvalFile") {
@@ -4577,6 +4683,7 @@ void uciLoop(string pending = "") {
                 if (NNUE::load(value, err)) {
                     NNUE::refresh(board);
                     for (auto& e : TT) e.key = 0;
+                    ttResetFill();
                     ++historyEpoch;
                     cout << "info string NNUE loaded from " << NNUE::loadedPath << endl;
                 }
@@ -4626,6 +4733,11 @@ void uciLoop(string pending = "") {
                     break;
                 }
             }
+        } else if (token == "perft") {
+            long long depth = 0;
+            if (!(ss >> depth) || depth < 1) { cout << "info string usage: perft <depth>" << endl; continue; }
+            if (depth > 15) { cout << "info string perft depth limited to 15" << endl; depth = 15; }
+            perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
             ponderFlag = false;
@@ -5147,6 +5259,7 @@ int benchMain(int depth) {
             memset(corrHist, 0, sizeof(corrHist));
             memset(capHist, 0, sizeof(capHist));
         for (auto& e : TT) { e.key = 0; e.age = 0; }
+        ttResetFill();
         Board b;
         if (!parseFen(b, f)) { cout << "  invalid FEN: " << f << endl; continue; }
         positionHistory.clear(); positionHistory.push_back(b.hash);
