@@ -1690,6 +1690,87 @@ namespace NNUE {
         for (int j = 0; j < S19_L; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
         return sum;
     }
+
+    // ------------------------------------------------------------------------
+    // Self-test for the first hidden layer (fc0): every kernel variant compiled into this binary is
+    // run over random rows and compared with an independent 64-bit reference.
+    //
+    // It is a separate mode ("./engine sf19kernels") because it needs neither a network nor a
+    // position, and because it is the check that has to pass on a machine whose instructions the
+    // ordinary suite cannot reach on this host: a wrong kernel there changes every evaluation, and
+    // the suite would only report that the numbers moved, not where.
+    //
+    // The activations are generated in [0, 127] deliberately. The transform produces
+    // ((lo * hi) >> 9) with lo, hi clipped to [0, 255], so 127 is the largest value it can emit;
+    // the x86 byte multiply reads them as unsigned and the ARM dot product reads bytes as signed,
+    // so an activation of 128 would silently come out negative in the dot-product form.
+    // ------------------------------------------------------------------------
+    struct S19Fc0Test {
+        const char* name;
+        int32_t (*fn)(const int8_t* w, const uint8_t* x);
+    };
+    static int32_t s19Fc0Reference(const int8_t* w, const uint8_t* x) {
+        int64_t sum = 0;
+        for (int j = 0; j < S19_L; ++j) sum += (int64_t)w[j] * (int64_t)x[j];
+        return (int32_t)sum;                    // |sum| <= 1024 * 128 * 127, cannot overflow int32
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static int32_t s19Fc0TestAVX2(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19Fc0AllAVX2(w, x, &bias, &out, 1);
+        return out;
+    }
+    static int32_t s19Fc0TestVNNI(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19Fc0AllVNNI(w, x, &bias, &out, 1);
+        return out;
+    }
+#endif
+    // Prints one line per kernel and a final RESULT; returns the number of kernels that disagreed.
+    static int s19Fc0SelfTest(int iters) {
+        S19Fc0Test tests[6];
+        int nt = 0;
+        tests[nt++] = S19Fc0Test{"portable", &s19Fc0Row};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (__builtin_cpu_supports("ssse3")) tests[nt++] = S19Fc0Test{"ssse3", &s19Fc0RowSSSE3};
+        if (s19HasAvx2()) tests[nt++] = S19Fc0Test{"avx2", &s19Fc0TestAVX2};
+        if (s19HasVNNI()) tests[nt++] = S19Fc0Test{"vnni", &s19Fc0TestVNNI};
+#endif
+        int bad = 0;
+        for (int t = 0; t < nt; ++t) {
+            int64_t mismatches = 0, worst = 0, rows = 0;
+            int8_t w[S19_L]; uint8_t x[S19_L];
+            uint64_t rng = 0x2545F4914F6CDD1DULL;
+            auto next = [&rng]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+            // three fixed extremes first (maximal magnitudes, both signs), then random rows
+            for (int pat = 0; pat < 3 + iters; ++pat) {
+                if (pat < 3) {
+                    const int8_t wv = pat == 0 ? 127 : -128;
+                    const uint8_t xv = pat == 1 ? 127 : (pat == 2 ? 127 : 0);
+                    for (int j = 0; j < S19_L; ++j) { w[j] = wv; x[j] = xv; }
+                } else {
+                    for (int j = 0; j < S19_L; ++j) w[j] = (int8_t)(uint8_t)next();
+                    for (int j = 0; j < S19_L; ++j) x[j] = (uint8_t)(next() & 0x7F);
+                }
+                const int32_t ref = s19Fc0Reference(w, x);
+                const int32_t got = tests[t].fn(w, x);
+                ++rows;
+                if (got != ref) {
+                    ++mismatches;
+                    const int64_t d = (got > ref ? (int64_t)got - ref : (int64_t)ref - got);
+                    if (d > worst) worst = d;
+                }
+            }
+            const bool ok = mismatches == 0;
+            if (!ok) ++bad;
+            cout << "fc0 " << tests[t].name << "  rows " << (long long)rows
+                 << "  mismatches " << (long long)mismatches
+                 << "  max|delta| " << (long long)worst << "  " << (ok ? "MATCH" : "MISMATCH") << "\n";
+        }
+        cout << "RESULT: " << (bad ? "MISMATCH" : "MATCH") << " (" << nt << " kernel(s), "
+             << iters + 3 << " rows each)" << endl;
+        return bad;
+    }
     // The two perspectives' accumulators -> Stockfish's internal units.
     // The transform is 1024 clamps and multiplies per position, and in the scalar form it was the
     // second-largest part of an evaluation after fc0. Clamp both halves of the accumulator to
@@ -5234,6 +5315,15 @@ int s19SpeedMain(char* argv[]) {
     return 0;
 }
 
+// "sf19kernels" mode:  ./engine sf19kernels [rows]
+// Runs the first-layer kernels against the reference; needs no network and no position.
+int s19KernelsMain(char* argv[]) {
+    int iters = 2048;
+    if (argv[2] && isdigit((unsigned char)argv[2][0])) iters = atoi(argv[2]);
+    if (iters < 1) iters = 1;
+    return NNUE::s19Fc0SelfTest(iters) == 0 ? 0 : 1;
+}
+
 // "bench" mode:  ./engine bench [depth]
 int benchMain(int depth) {
     static const char* fens[] = {
@@ -5298,6 +5388,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
+    if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up
         string msg; bool ok = NNUE::tryLoadDefault(msg, argv[0]);
