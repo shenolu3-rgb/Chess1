@@ -2820,6 +2820,12 @@ const int EVAL_NONE = 32767;
 const size_t TT_DEFAULT_MB = 96;    // default size; the UCI 'Hash' option can change it
 vector<TTEntry> TT;
 uint16_t searchAge = 0;
+// How many slots hold an entry of the current generation, i.e. what UCI calls 'hashfull'. It is
+// maintained by storeTT() while it holds the slot's stripe lock, so it is exact, and reading it is
+// one relaxed load: the old implementation sampled the first 1000 entries under the table's 1000
+// per-slot mutexes, touching 1000 different mutex cache lines and 1000 TT lines for every info line.
+std::atomic<uint32_t> ttFilled{0};
+inline void ttResetFill() { ttFilled.store(0, std::memory_order_relaxed); }
 
 // Slot for a key: the top bits of a 64x64->128 bit product, i.e. the key scaled to [0, size). One
 // multiply instruction on x86-64 and aarch64 (mulx / umulh), the same cost as the power-of-two mask
@@ -2848,6 +2854,7 @@ void ttResize(size_t mb) {
 #endif
     TT.assign(entries, TTEntry());   // zeroed: key == 0 means "empty"
     searchAge = 0;
+    ttResetFill();
 }
 // Rounded to the nearest MB: the table is an exact number of entries, so truncating would report
 // 0 MB for a one-megabyte table (1048560 bytes) -- the same "Hash 1 shows 0" symptom the exact
@@ -2896,7 +2903,9 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
     // entry of the same position from the current search.
+    const bool wasCurrent = e.key != 0 && e.age == searchAge;
     if (e.key == 0 || e.age != searchAge || depth >= e.depth) {
+        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this slot just became used
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || e.key != key) e.best = best;
         if (eval != EVAL_NONE || e.key != key) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
@@ -3833,17 +3842,13 @@ string formatScore(int score){
     return oss.str();
 }
 
-// Per-mille table occupancy for the current search generation, estimated from the first 1000 entries
-// (the standard UCI 'hashfull' convention).
+// Per-mille table occupancy for the current search generation (UCI 'hashfull'). No sampling, no
+// locks: see ttFilled.
 inline int hashfullPerMille() {
-    size_t sample = TT.size() < 1000 ? TT.size() : 1000;
-    if (!sample) return 0;
-    int used = 0;
-    for (size_t i = 0; i < sample; i++) {
-        auto guard = lockTT(i);
-        if (TT[i].key && TT[i].age == searchAge) used++;
-    }
-    return (int)((long long)used * 1000 / (long long)sample);
+    const size_t n = TT.size();
+    if (!n) return 0;
+    const long long used = ttFilled.load(std::memory_order_relaxed);
+    return (int)(min<long long>(used, (long long)n) * 1000 / (long long)n);
 }
 
 // Reconstruct a principal variation by walking the TT from `root`. Every move is validated against
@@ -3933,6 +3938,7 @@ inline uint64_t totalSearchNodes() {
 void prepareSearch(long long timeMs){
     ttEnsure();
     searchAge++;
+    ttResetFill();          // every entry of the previous generation is now stale
     searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
     timeLimitMs = timeMs;
     hardLimitMs = (nextHardLimitMs > timeMs) ? nextHardLimitMs : timeMs;
@@ -4588,6 +4594,7 @@ void uciLoop(string pending = "") {
             ++historyEpoch;
             searchAge = 0;                       // entries are all invalidated below; restart the age counter too
             for (auto& e : TT) { e.key = 0; e.age = 0; }
+            ttResetFill();
             positionHistory.clear();
             positionHistory.push_back(board.hash);
         } else if (token == "setoption") {
@@ -4615,6 +4622,7 @@ void uciLoop(string pending = "") {
                 } catch (const exception&) { cout << "info string Invalid " << name << endl; continue; }
                 // Cached bounds and learned corrections may depend on the old TB policy.
                 for (auto& e : TT) e.key = 0;
+                ttResetFill();
                 ++historyEpoch;
                 continue;
             }
@@ -4641,6 +4649,7 @@ void uciLoop(string pending = "") {
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
                 for (auto& e : TT) e.key = 0;
+                ttResetFill();
                 ++historyEpoch;
                 cout << "info string NNUE " << (NNUE::enabled ? "active" : "inactive") << endl;
             } else if (name == "EvalFile") {
@@ -4648,6 +4657,7 @@ void uciLoop(string pending = "") {
                 if (NNUE::load(value, err)) {
                     NNUE::refresh(board);
                     for (auto& e : TT) e.key = 0;
+                    ttResetFill();
                     ++historyEpoch;
                     cout << "info string NNUE loaded from " << NNUE::loadedPath << endl;
                 }
@@ -5218,6 +5228,7 @@ int benchMain(int depth) {
             memset(corrHist, 0, sizeof(corrHist));
             memset(capHist, 0, sizeof(capHist));
         for (auto& e : TT) { e.key = 0; e.age = 0; }
+        ttResetFill();
         Board b;
         if (!parseFen(b, f)) { cout << "  invalid FEN: " << f << endl; continue; }
         positionHistory.clear(); positionHistory.push_back(b.hash);
