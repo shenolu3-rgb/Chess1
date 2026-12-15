@@ -3638,6 +3638,17 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (inCheck && !hasLegalMove(b)) return -MATE_VALUE + ply;
         return 0;
     }
+    // Mate-distance pruning: inside this subtree no score can be better than being mated one ply
+    // later than alpha (so alpha needs no lower value) and none can be worse than being mated one
+    // ply later than beta. Clamping the window to that range cannot change a single score; when the
+    // window collapses, the answer is known without searching.
+    if (ply > 0) {
+        const int mdpAlpha = -MATE_VALUE + ply;
+        const int mdpBeta  =  MATE_VALUE - ply - 1;
+        if (alpha < mdpAlpha) alpha = mdpAlpha;
+        if (beta  > mdpBeta)  beta  = mdpBeta;
+        if (alpha >= beta) return alpha;
+    }
     if (inCheck) depth++;
     if (depth<=0) return quiescence(b, alpha, beta, ply);
 
