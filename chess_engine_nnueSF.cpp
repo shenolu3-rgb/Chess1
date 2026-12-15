@@ -2557,14 +2557,36 @@ bool hasLegalMove(Board& b) {
 
 // When not in check, a pawn push can uncover a rank or diagonal, never a file.
 inline bool hasNonCheckMove(Board& b) {
-    const int us = b.side, king = kingSquare(b, us);
+    const int us = b.side, them = 1-us, king = kingSquare(b, us);
+    const Bitboard rank = RANK_MASKS[rankOf(king)];
+    const Bitboard diagonals = RAY[4][king] | RAY[5][king] | RAY[6][king] | RAY[7][king];
     Bitboard pawns = b.pieceBB[makePiece(us, PT_PAWN)];
-    pawns &= ~(RANK_MASKS[rankOf(king)] | RAY[4][king] | RAY[5][king] | RAY[6][king] | RAY[7][king]);
+    pawns &= ~(rank | diagonals);
     if ((us == WHITE ? pawns << 8 : pawns >> 8) & ~b.allBB) return true;
+
+    // Off-line pieces cannot expose the king; aligned pieces are only excluded when an enemy
+    // slider could pin them. A pseudo-legal target then proves a legal move without make/unmake
+    // (which would flush an inherited lazy NNUE update). The fallback handles possible pins.
+    Bitboard pieces = b.colorBB[us] & ~(b.pieceBB[makePiece(us, PT_PAWN)] | sqBB(king));
+    if (pieces) {
+        const Bitboard orthogonal = rank | FILE_MASKS[fileOf(king)];
+        const Bitboard enemyRQ = b.pieceBB[makePiece(them, PT_ROOK)] | b.pieceBB[makePiece(them, PT_QUEEN)];
+        const Bitboard enemyBQ = b.pieceBB[makePiece(them, PT_BISHOP)] | b.pieceBB[makePiece(them, PT_QUEEN)];
+        const Bitboard possiblePins = ((enemyRQ & orthogonal) ? orthogonal : 0) |
+                                      ((enemyBQ & diagonals) ? diagonals : 0);
+        pieces &= ~possiblePins;
+        Bitboard knights = pieces & b.pieceBB[makePiece(us, PT_KNIGHT)];
+        while (knights) if (KNIGHT_ATT[pop_lsb(knights)] & ~b.colorBB[us]) return true;
+    }
     // If the old king masks a slider attack on an adjacent square, it
     // would itself already be in check. Captures are safe to test this way too.
     Bitboard targets = KING_ATT[king] & ~b.colorBB[us];
     while (targets) if (!isSquareAttacked(b, pop_lsb(targets), 1-us)) return true;
+
+    Bitboard bishops = pieces & (b.pieceBB[makePiece(us, PT_BISHOP)] | b.pieceBB[makePiece(us, PT_QUEEN)]);
+    while (bishops) if (getBishopAttacks(pop_lsb(bishops), b.allBB) & ~b.colorBB[us]) return true;
+    Bitboard rooks = pieces & (b.pieceBB[makePiece(us, PT_ROOK)] | b.pieceBB[makePiece(us, PT_QUEEN)]);
+    while (rooks) if (getRookAttacks(pop_lsb(rooks), b.allBB) & ~b.colorBB[us]) return true;
     return hasLegalMove(b); // e.g. pinned pieces, castling, en passant
 }
 
