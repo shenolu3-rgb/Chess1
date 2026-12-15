@@ -3226,12 +3226,27 @@ thread_local int16_t contHist[12][64][12][64];
 // Follow-up continuation history: same idea, but keyed on OUR previous move (two plies back).
 thread_local int16_t contHist2[12][64][12][64];
 
-// Correction history: running average of (search score - static eval), keyed by side to move and pawn structure.
+// Correction history: running average of (search score - static eval), keyed by side to move.
 // Added to the static eval inside the search (the eval function itself is untouched).
-const int CORR_SIZE = 16384, CORR_GRAIN = 256, CORR_MAX = 48 * 256;
+//
+// The key used to be the pawn structure alone, which cannot tell a won endgame from a lost one once
+// the pieces differ -- two positions with the same pawns and a queen against a rook-and-a-pawn read
+// into the same bucket.  It is now the pawn structure plus the placement of every non-pawn piece and
+// both kings, so the correction only pools positions that really do look alike.  65536 buckets per
+// side (128 KB of int16 per thread) keeps the average from thinning out.
+const int CORR_SIZE = 65536, CORR_GRAIN = 256, CORR_MAX = 48 * 256;
 thread_local int16_t corrHist[2][CORR_SIZE];
 inline int corrIndex(const Board& b){
     uint64_t h = b.pieceBB[WP] * 0x9E3779B97F4A7C15ULL ^ (b.pieceBB[BP] * 0xC2B2AE3D27D4EB4FULL + 0x165667B19E3779F9ULL);
+    h ^= b.pieceBB[WN] * 0x27D4EB2F165667C5ULL;      // knights        h ^= b.pieceBB[WB] * 0x9E3779B185EBCA87ULL;      // bishops     |  the non-pawn placement
+    h ^= b.pieceBB[WR] * 0x85EBCA77C2B2AE63ULL;      // rooks       |  that the pawn key could not see
+    h ^= b.pieceBB[WQ] * 0xC2B2AE3D27D4EB4FULL;      // queens      |
+    h ^= b.pieceBB[WK] * 0x165667B19E3779F9ULL;      // kings      /
+    h ^= b.pieceBB[BN] * 0xD6E8FEB86659FD93ULL;
+    h ^= b.pieceBB[BB] * 0xA0761D6478BD642FULL;
+    h ^= b.pieceBB[BR] * 0xE7037ED1A0B428DBULL;
+    h ^= b.pieceBB[BQ] * 0x8EBC6AF09C88C6E3ULL;
+    h ^= b.pieceBB[BK] * 0x589965CC75374CC3ULL;
     h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32;
     return (int)(h & (CORR_SIZE-1));
 }

@@ -109,7 +109,8 @@ say "--- bench 15"
 #   10479394 = base branch (one entry per position)
 #    7885532 = two entries per bucket, depth+age replacement
 #    9598105 = ... plus (a): futility / history / quiet-SEE pruning spare checking moves
-EXPECTED_BENCH15=${EXPECTED_BENCH15:-9598105}
+#   10367943 = ... plus (b): correction history keyed by pawn structure + non-pawn placement
+EXPECTED_BENCH15=${EXPECTED_BENCH15:-10367943}
 T0=$(date +%s%N)
 "$ENG" bench 15 2>/dev/null | grep -E "TOTAL|sf19 rows|sf19 counters" | tee -a "$LOG"
 T1=$(date +%s%N)
