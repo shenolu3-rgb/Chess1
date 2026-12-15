@@ -10,3 +10,12 @@ make clean && make PROFILE=1 ARCH=''
 ```
 
 The command runs the same eight positions as `bench 10` and prints the usual node/SF19 counters plus call counts, samples, and estimated exclusive/inclusive shares. It times one 16-call batch per `stride` batches (default 64; powers of two from 1 to 1024), with a hashed phase that varies per category, parent context and window; the first batch in each context is always sampled. Batching keeps short-call sampling branches predictable. The denominator and call counts exclude FEN setup and TT clearing; the usual SF19 counters retain the bench totals. Nested work is subtracted from exclusive shares; inclusive shares may overlap, and `avg incl ns` is the estimated inclusive time per call. `other/unattributed` includes uninstrumented work and profiler overhead. `attack detection` covers `isSquareAttacked` and SEE's `attackersTo`. An optional network path can follow the stride (or precede it). Rebuild without `PROFILE=1` for normal speed measurements.
+
+## SF19 row timing
+
+```sh
+./engine sf19rowbench [netfile] [rows-per-case]
+# example: ./engine sf19rowbench nn-6abd563d6cfa.nnue 16384
+```
+
+This separate microbenchmark uses real feature weights, prints three runs and their median in ns/row, and checks every result against a portable int16 reference. `hot` cycles eight distinct 1-KiB rows after warming them; `cold` traverses a separate 128-MiB eviction buffer before each trial (outside the timer) and selects unique rows from the combined 129-MiB feature tables. Group 1 is a single row; 8/32 use two perspectives and 128 uses one refresh perspective. `none` is the raw kernel, `all-N` prefetches N 64-byte lines of every row before the batch, and `ahead-D` prefetches D rows ahead in chunks (four lines unless `xN` is shown). The benchmark does not change the engine's SF19 counters or search behavior.

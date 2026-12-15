@@ -1467,18 +1467,8 @@ namespace NNUE {
         return ok;
     }
 #endif
-    static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                    const uint8_t* NN_RESTRICT add, int n) {
-        Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
-        s19StatRows += (uint64_t)n;
-        // A row is 16 cache lines, so one prefetch per row only covers the first of them; the
-        // hardware prefetcher picks up the rest of each row once it starts. Two lines per row, all
-        // issued before the first row is touched, is what makes the batch memory-bandwidth bound
-        // rather than latency bound.
-        // Four cache lines per row: enough of the row to cover the miss latency while it is being
-        // added, not so many prefetches that the hardware drops them (the fill buffers are shallow).
-        // Eight lines measured the same, one line was clearly worse.
-        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
+    static inline void s19ApplyRowsKernel(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                           const uint8_t* NN_RESTRICT add, int n) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
@@ -1490,6 +1480,142 @@ namespace NNUE {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
             else        s19RowSub(accs[i], rows[i]);
         }
+    }
+    static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                    const uint8_t* NN_RESTRICT add, int n) {
+        Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
+        s19StatRows += (uint64_t)n;
+        // A row is 16 cache lines, so one prefetch per row only covers the first of them; the
+        // hardware prefetcher picks up the rest of each row once it starts. Four lines per row is
+        // the default; the lookahead and size are separately measured by sf19rowbench.
+        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
+        s19ApplyRowsKernel(accs, rows, add, n);
+    }
+
+    // Real-weight hot/cold and prefetch microbenchmark; no engine state or SF19 counters are changed.
+    // The 128 MiB eviction buffer is larger than common last-level caches; it is traversed outside
+    // each cold timing. The row permutation is coprime to the combined table size, so it does not
+    // repeat for the default trial. Hot trials use eight distinct rows (8 KiB) and warm them first.
+    static volatile uint64_t s19RowBenchSink = 0;
+    static const int8_t* s19RowBenchRow(int i, int group, bool hot) {
+        constexpr int total = S19_THREATS + S19_PAIRS + S19_PSQ;
+        static_assert(total == 131952, "SF19 row benchmark permutation");
+        const int index = (int)(((uint64_t)(hot ? i % 8 : i) * 7919 + (unsigned)group * 9973 + 17) % total);
+        if (index < S19_THREATS) return s19->threatW + (size_t)index * S19_L;
+        if (index < S19_THREATS + S19_PAIRS) return s19->pairW + (size_t)(index - S19_THREATS) * S19_L;
+        return s19->psqW + (size_t)(index - S19_THREATS - S19_PAIRS) * S19_L;
+    }
+    template<int Lines> static inline void s19RowBenchPrefetch(const int8_t* p) {
+        if constexpr (Lines >= 1) __builtin_prefetch(p, 0, 3);
+        if constexpr (Lines >= 4) {
+            __builtin_prefetch(p + 64, 0, 3); __builtin_prefetch(p + 128, 0, 3);
+            __builtin_prefetch(p + 192, 0, 3);
+        }
+        if constexpr (Lines >= 8) {
+            __builtin_prefetch(p + 256, 0, 3); __builtin_prefetch(p + 320, 0, 3);
+            __builtin_prefetch(p + 384, 0, 3); __builtin_prefetch(p + 448, 0, 3);
+        }
+        if constexpr (Lines >= 16) {
+            __builtin_prefetch(p + 512, 0, 3); __builtin_prefetch(p + 576, 0, 3);
+            __builtin_prefetch(p + 640, 0, 3); __builtin_prefetch(p + 704, 0, 3);
+            __builtin_prefetch(p + 768, 0, 3); __builtin_prefetch(p + 832, 0, 3);
+            __builtin_prefetch(p + 896, 0, 3); __builtin_prefetch(p + 960, 0, 3);
+        }
+    }
+    template<int Lines> static void s19RowBenchRun(int16_t** accs, const int8_t* const* rows,
+                                                    const uint8_t* add, int n, int group, int distance) {
+        for (int i = 0; i < n; i += group) {
+            if (group == 1) {
+                if constexpr (Lines) s19RowBenchPrefetch<Lines>(rows[i]);
+                if (i & 1) s19RowSub(accs[0], rows[i]);
+                else       s19RowAdd(accs[0], rows[i]);
+                continue;
+            }
+            if constexpr (Lines) {
+                if (distance == 0) {
+                    for (int j = 0; j < group; ++j) s19RowBenchPrefetch<Lines>(rows[i + j]);
+                } else {
+                    const int first = min(distance, group);
+                    for (int j = 0; j < first; ++j) s19RowBenchPrefetch<Lines>(rows[i + j]);
+                    for (int j = 0; j < group; j += distance) {
+                        const int next = j + distance;
+                        for (int k = next; k < min(next + distance, group); ++k) s19RowBenchPrefetch<Lines>(rows[i + k]);
+                        s19ApplyRowsKernel(accs + j, rows + i + j, add + j, min(distance, group - j));
+                    }
+                    continue;
+                }
+            }
+            s19ApplyRowsKernel(accs, rows + i, add, group);
+        }
+    }
+    static void s19RowBenchDispatch(int16_t** accs, const int8_t* const* rows, const uint8_t* add,
+                                    int n, int group, int lines, int distance) {
+        switch (lines) {
+            case 1: s19RowBenchRun<1>(accs, rows, add, n, group, distance); break;
+            case 4: s19RowBenchRun<4>(accs, rows, add, n, group, distance); break;
+            case 8: s19RowBenchRun<8>(accs, rows, add, n, group, distance); break;
+            case 16: s19RowBenchRun<16>(accs, rows, add, n, group, distance); break;
+            default: s19RowBenchRun<0>(accs, rows, add, n, group, distance); break;
+        }
+    }
+    static void s19RowBenchEvict(const vector<uint64_t>& buffer) {
+        const volatile uint64_t* p = buffer.data();
+        uint64_t sum = 0;
+        for (size_t i = 0; i < buffer.size(); i += 8) sum ^= p[i];
+        s19RowBenchSink ^= sum;
+    }
+    static int s19RowBench(int iterations) {
+        struct Case { const char* name; int lines, distance; };
+        static const Case cases[] = {{"none",0,0}, {"all-1",1,0}, {"all-4",4,0}, {"all-8",8,0},
+                                     {"all-16",16,0}, {"ahead-4",4,4}, {"ahead-8",4,8}, {"ahead-16",4,16},
+                                     {"ahead-8x8",8,8}, {"ahead-8x16",16,8}};
+        const int n = ((min(max(iterations, 128), 131072) + 127) / 128) * 128;
+        vector<uint64_t> eviction(16 * 1024 * 1024, 0);  // 128 MiB, one volatile read per 64 B
+        s19RowBenchEvict(eviction);
+        vector<const int8_t*> rows(n);
+        int16_t acc[2][S19_L], reference[2][S19_L];
+        int16_t* accs[128]; uint8_t add[128];
+        bool ok = true;
+        cout << "SF19 row benchmark: " << n << " rows/case; median of 3; ns/row (lower is better)\n";
+        cout << "hot: 8 distinct rows; cold: 128 MiB eviction before each trial (not timed); real SF19 weights\n";
+        cout << "group 1 = single row; 8/32 = two perspectives; 128 = one refresh perspective; add/sub as applicable\n";
+        cout << "all-N = N 64-byte lines/row prefetched before the batch; ahead-D = D rows ahead in chunks; xN = lines\n";
+        cout << "state  group  policy        median ns/row   runs (ns/row)\n";
+        for (int group : {1, 8, 32, 128}) for (int hot = 1; hot >= 0; --hot) {
+            for (int i = 0; i < n; ++i) rows[i] = s19RowBenchRow(i, group, hot != 0);
+            for (int j = 0; j < group; ++j) {
+                accs[j] = acc[group == 128 || j < group / 2 || group == 1 ? 0 : 1];
+                add[j] = (uint8_t)(group == 128 || (j & 1) == 0);
+            }
+            for (int p = 0; p < 2; ++p) memcpy(reference[p], s19->ftBias, sizeof(reference[p]));
+            for (int i = 0; i < n; ++i) {
+                const int j = i % group;
+                if (group == 1 ? (i & 1) == 0 : add[j]) s19RowAddPortable(reference[accs[j] == acc[0] ? 0 : 1], rows[i]);
+                else s19RowSubPortable(reference[accs[j] == acc[0] ? 0 : 1], rows[i]);
+            }
+            for (const Case& c : cases) {
+                if (group == 1 && c.distance) continue;
+                if (c.distance > group) continue;
+                double runs[3];
+                for (int r = 0; r < 3; ++r) {
+                    if (!hot) s19RowBenchEvict(eviction);
+                    for (int p = 0; p < 2; ++p) memcpy(acc[p], s19->ftBias, sizeof(acc[p]));
+                    if (hot) s19RowBenchDispatch(accs, rows.data(), add, min(n, group * 16), group, 0, 0);
+                    for (int p = 0; p < 2; ++p) memcpy(acc[p], s19->ftBias, sizeof(acc[p]));
+                    const auto t0 = chrono::steady_clock::now();
+                    s19RowBenchDispatch(accs, rows.data(), add, n, group, c.lines, c.distance);
+                    const auto t1 = chrono::steady_clock::now();
+                    runs[r] = chrono::duration_cast<chrono::nanoseconds>(t1 - t0).count() / (double)n;
+                    if (memcmp(acc, reference, sizeof(acc))) { ok = false; cerr << "row benchmark bit mismatch: " << group << ' ' << c.name << '\n'; }
+                }
+                double median[3] = {runs[0], runs[1], runs[2]}; std::sort(median, median + 3);
+                cout << left << setw(6) << (hot ? "hot" : "cold") << right << setw(5) << group << "  "
+                     << left << setw(12) << c.name << right << fixed << setprecision(2) << setw(11) << median[1]
+                     << "   " << runs[0] << ' ' << runs[1] << ' ' << runs[2] << '\n';
+            }
+        }
+        cout << "RESULT: " << (ok ? "MATCH" : "MISMATCH") << " (portable int16 reference; all schedules)\n";
+        return ok ? 0 : 1;
     }
 
     // Rebuild one perspective's accumulator from scratch into `acc`.
@@ -6135,6 +6261,22 @@ int s19SpeedMain(char* argv[]) {
     return 0;
 }
 
+// "sf19rowbench" mode: ./engine sf19rowbench [netfile] [rows-per-case]
+// Measures hot/cold real feature rows and prefetch size/lookahead without altering search or counters.
+int s19RowBenchMain(int argc, char* argv[]) {
+    string net, err; int iterations = 16384;
+    for (int i = 2; i < argc; ++i) {
+        const string arg = argv[i];
+        if (!arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); })) iterations = atoi(arg.c_str());
+        else net = arg;
+    }
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET LOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (!NNUE::isSf19) { cerr << "sf19rowbench requires a Stockfish-19 network\n"; return 1; }
+    return NNUE::s19RowBench(iterations);
+}
+
 // "sf19kernels" mode:  ./engine sf19kernels [rows]
 // Tests row add/sub, register batches, transform and all dense kernels; needs no network or position.
 int s19KernelsMain(char* argv[]) {
@@ -6249,6 +6391,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
+    if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up
