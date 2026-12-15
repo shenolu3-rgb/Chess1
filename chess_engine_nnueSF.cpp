@@ -154,16 +154,6 @@ static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
     return ((uint32_t)t.attacker << 17) | ((uint32_t)t.from << 11) | ((uint32_t)t.to << 5) | (uint32_t)attacked;
 }
 
-// The position before a move that has not been applied to the accumulators yet. This is deliberately
-// just the position: enumerating the threats and pawn pairs costs more than taking the snapshot, and
-// most moves in a search are never flushed at all (a transposition or a beta cutoff answers them
-// before their child is ever evaluated), so that work belongs in the update, not in makeMove.
-struct S19Before {
-    int mb[64];
-    Bitboard pbb[12];
-    int side;
-};
-
 struct Board {
     Bitboard pieceBB[12];
     Bitboard colorBB[2];
@@ -181,8 +171,7 @@ struct Board {
     alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
-    S19Before nnS19Pre;                      // position before a not-yet-applied move (Stockfish net)
-    Move nnS19Move{};                         // that move
+    Move nnS19Move{};                         // pending SF19 move; its pre-position is recovered only at flush
     bool nnLazy = false;                         // true only while searchRoot runs on this board
 };
 
@@ -1090,16 +1079,19 @@ namespace NNUE {
         }
         return p;
     }
+    static inline void s19PosTargets(S19Pos& p) {
+        p.occ = 0;
+        for (int i = 0; i < 12; ++i) p.occ |= p.bb[i];
+        p.pawnTargets = p.bb[WN] | p.bb[WR] | p.bb[BN] | p.bb[BR];
+        p.minorSliderTargets = p.occ & ~(p.bb[WQ] | p.bb[BQ] | p.bb[WK] | p.bb[BK]);
+        p.queenTargets = p.occ & ~(p.bb[WK] | p.bb[BK]);
+    }
     // The same position, but taken from the piece bitboards the board already keeps up to date
     // instead of walking the mailbox.
     static S19Pos s19MakePosFrom(const Bitboard* pbb) {
         S19Pos p;
         memcpy(p.bb, pbb, sizeof(p.bb));
-        p.occ = 0;
-        for (int i = 0; i < 12; ++i) p.occ |= pbb[i];
-        p.pawnTargets = pbb[WN] | pbb[WR] | pbb[BN] | pbb[BR];
-        p.minorSliderTargets = p.occ & ~(pbb[WQ] | pbb[BQ] | pbb[WK] | pbb[BK]);
-        p.queenTargets = p.occ & ~(pbb[WK] | pbb[BK]);
+        s19PosTargets(p);
         return p;
     }
     static Bitboard s19AttackersOf(const S19Pos& p, Bitboard squares) {
@@ -1448,26 +1440,60 @@ namespace NNUE {
         }
         pawnMoved = typeOf(m.piece) == PT_PAWN || (m.captured != EMPTY && typeOf(m.captured) == PT_PAWN);
     }
-    static void s19BeforeMove(const Board& b, const Move&, S19Before& pre) {
-        memcpy(pre.mb, b.mailbox, sizeof(pre.mb));
-        memcpy(pre.pbb, b.pieceBB, sizeof(pre.pbb));
-        pre.side = b.side;
+    static inline int s19CaptureSquare(const Move& m) {
+        return m.flag == EP_CAPTURE ? m.to + (colorOf(m.piece) == WHITE ? -8 : 8) : m.to;
+    }
+    static inline void s19CastleSquares(const Move& m, int& rookFrom, int& rookTo) {
+        const int rank = colorOf(m.piece) == WHITE ? 0 : 56;
+        rookFrom = rank + (m.flag == CASTLE_K ? 7 : 0);
+        rookTo = rank + (m.flag == CASTLE_K ? 5 : 3);
+    }
+    // Recover the pre-position from the post-position only when an SF19 update is actually needed.
+    // The move and board already contain everything: a normal move changes two squares, a capture
+    // restores one, and castling/EP add only one more. No 360-byte board copy for illegal/pruned moves.
+    static S19Pos s19PosBefore(const Board& b, const Move& m) {
+        S19Pos p;
+        memcpy(p.bb, b.pieceBB, sizeof(p.bb));
+        const int finalPiece = (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) ? m.promo : m.piece;
+        p.bb[finalPiece] &= ~sqBB(m.to);
+        p.bb[m.piece] |= sqBB(m.from);
+        if (m.captured != EMPTY) p.bb[m.captured] |= sqBB(s19CaptureSquare(m));
+        if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {
+            int rookFrom, rookTo; s19CastleSquares(m, rookFrom, rookTo);
+            const int rookPiece = makePiece(colorOf(m.piece), PT_ROOK);
+            p.bb[rookPiece] &= ~sqBB(rookTo);
+            p.bb[rookPiece] |= sqBB(rookFrom);
+        }
+        s19PosTargets(p);
+        return p;
+    }
+    // The board's mailbox is already post-move. Only the squares touched by the move differ from
+    // the pre-position; look up all others directly, avoiding a second copy at flush.
+    static inline int s19PieceBefore(const Board& b, const Move& m, int sq) {
+        if (sq == m.from) return m.piece;
+        if (sq == m.to) return m.flag == EP_CAPTURE ? EMPTY : m.captured;
+        if (m.flag == EP_CAPTURE && sq == s19CaptureSquare(m)) return m.captured;
+        if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {
+            int rookFrom, rookTo; s19CastleSquares(m, rookFrom, rookTo);
+            if (sq == rookFrom) return makePiece(colorOf(m.piece), PT_ROOK);
+            if (sq == rookTo) return EMPTY;
+        }
+        return b.mailbox[sq];
     }
     // Apply the difference between the position before the move and the board as it now stands.
-    static void s19ApplyMove(const Board& b, const Move& m, const S19Before& pre) {
+    static void s19ApplyMove(const Board& b, const Move& m) {
         ++s19StatMoves;
-        const int side = pre.side;
+        const int side = colorOf(m.piece);  // independent of null moves that may intervene before flush
         const bool castle = (m.flag == CASTLE_K || m.flag == CASTLE_Q);
-        int capSq = m.to;
-        if (m.flag == EP_CAPTURE) capSq = (side == WHITE) ? m.to - 8 : m.to + 8;   // the pawn that is not on `to`
+        const int capSq = s19CaptureSquare(m);
         const int finalPiece = (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) ? m.promo : m.piece;
         Bitboard dirty;
         bool pawnMoved = false;
         s19MoveSquares(m, side, dirty, pawnMoved);
 
-        const S19Pos posBefore = s19MakePosFrom(pre.pbb);
+        const S19Pos posBefore = s19PosBefore(b, m);
         const S19Pos posAfter = s19MakePosFrom(b.pieceBB);
-        const int ksqBefore[2] = {__builtin_ctzll(pre.pbb[WK]), __builtin_ctzll(pre.pbb[BK])};
+        const int ksqBefore[2] = {__builtin_ctzll(posBefore.bb[WK]), __builtin_ctzll(posBefore.bb[BK])};
         const int ksqAfter[2] = {__builtin_ctzll(b.pieceBB[WK]), __builtin_ctzll(b.pieceBB[BK])};
 
         // Which perspectives can be updated feature by feature: their own king must not have left
@@ -1476,7 +1502,7 @@ namespace NNUE {
         bool full[2];
         for (int p = 0; p < 2; ++p)
             full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
-                      s19Block(pre.pbb, p) != s19Block(b.pieceBB, p);
+                      s19Block(posBefore.bb, p) != s19Block(b.pieceBB, p);
 
         // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
         // exactly what a threat index is made of) in one sort per side, and only the keys that
@@ -1498,7 +1524,7 @@ namespace NNUE {
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
             int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
             for (int i = 0; i < k; ++i)
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pre.mb[tuples[i].to]));
+                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
             k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
@@ -1520,7 +1546,7 @@ namespace NNUE {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
-            const int block = s19Block(pre.pbb, p);
+            const int block = s19Block(posBefore.bb, p);
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             };
@@ -2435,7 +2461,7 @@ namespace NNUE {
         if (!q.valid) return;
         nnSaveAcc(b, q.save);
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
-        if (isSf19) s19ApplyMove(b, b.nnS19Move, b.nnS19Pre);
+        if (isSf19) s19ApplyMove(b, b.nnS19Move);
         else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
         q.valid = false;
     }
@@ -2631,25 +2657,18 @@ inline void setPieceRaw(Board&b,int pc,int sq){ b.pieceBB[pc] |= sqBB(sq); b.mai
 
 void makeMove(Board& b, const Move& m, Undo& u){
     int us = b.side;
-    S19Before s19pre;                                       // only filled in for a Stockfish net
     const bool s19 = NNUE::enabled && NNUE::isSf19;
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
         else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
     }
-    // Same trick as the other networks: inside the search a move that may never be evaluated only
-    // records the position it started from, and the threat diff is worked out in flush() instead --
-    // which the engine only calls for nodes that actually need an evaluation.
-    if (s19) {
-        if (b.nnLazy) {
-            Board::NNPend& q = b.nnPend;
-            NNUE::s19BeforeMove(b, m, b.nnS19Pre);
-            b.nnS19Move = m;
-            q.sub1Pc = -1; q.sub2Pc = -1;
-            q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
-        } else {
-            NNUE::s19BeforeMove(b, m, s19pre);
-        }
+    // Same trick as the other networks: a search move that may never be evaluated only records
+    // itself. The pre-position and threat diff are reconstructed in flush() when actually needed.
+    if (s19 && b.nnLazy) {
+        Board::NNPend& q = b.nnPend;
+        b.nnS19Move = m;
+        q.sub1Pc = -1; q.sub2Pc = -1;
+        q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -2715,7 +2734,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     updateOccupancies(b);
     if (hasLegalEnPassant(b)) h ^= zEP[fileOf(newEP)];
     b.hash = h;
-    if (s19 && !b.nnLazy) NNUE::s19ApplyMove(b, m, s19pre);
+    if (s19 && !b.nnLazy) NNUE::s19ApplyMove(b, m);
 }
 
 void unmakeMove(Board& b, const Move& m, const Undo& u){
@@ -5690,6 +5709,30 @@ int nnueTestMain(int argc, char* argv[]) {
 // identical to a from-scratch recompute and that both evaluations agree. Also tests null moves.
 // ----------------------------------------------------------------------------
 static uint64_t chkNodes = 0, chkBad = 0, chkNull = 0;
+// The SF19 pre-position is reconstructed from a move only at flush. Check it directly for all
+// pseudo-legal moves, including ones the search would discard without ever flushing an update.
+static int chkS19Undo(Board& base) {
+    MoveList list; generateMoves(base, list, false);
+    const auto ref = NNUE::s19MakePosFrom(base.pieceBB);
+    for (int i = 0; i < list.count; ++i) {
+        const Move& m = list.moves[i];
+        Board b = base; b.nnLazy = true; Undo u;
+        const uint64_t moves = NNUE::s19StatMoves;
+        makeMove(b, m, u);
+        const auto pos = NNUE::s19PosBefore(b, m);
+        bool ok = b.nnPend.valid && NNUE::s19StatMoves == moves && memcmp(pos.bb, ref.bb, sizeof(pos.bb)) == 0;
+        ok = ok && pos.occ == ref.occ && pos.pawnTargets == ref.pawnTargets &&
+             pos.minorSliderTargets == ref.minorSliderTargets && pos.queenTargets == ref.queenTargets;
+        for (int sq = 0; ok && sq < 64; ++sq)
+            if (NNUE::s19PieceBefore(b, m, sq) != base.mailbox[sq]) ok = false;
+        unmakeMove(b, m, u);
+        if (!ok || b.nnPend.valid || NNUE::s19StatMoves != moves) {
+            cout << "MISMATCH SF19 undo reconstruction after " << moveToStr(m) << '\n';
+            return -1;
+        }
+    }
+    return list.count;
+}
 static void chkVerify(Board& b, const char* where, const Move* m) {
     chkNodes++;
     bool ok = NNUE::accumulatorsMatch(b);
@@ -5796,9 +5839,18 @@ int nnueCheckMain(int argc, char* argv[]) {
         {"middlegame",          "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 0},
         {"black to move (mirror)","r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1", 9467},
     };
+    int undoMoves = 0;
+    auto checkUndo = [&](Board& b) {
+        if (!NNUE::isSf19) return true;
+        const int n = chkS19Undo(b);
+        if (n < 0) return false;
+        undoMoves += n;
+        return true;
+    };
     for (const T& t : tests) {
         Board b;
         if (!parseFen(b, t.fen)) { cout << "FAIL  " << t.name << ": invalid FEN\n"; return 1; }
+        if (!checkUndo(b)) return 1;
         chkNodes = chkBad = chkNull = 0;
         uint64_t leaf = chkWalk(b, depth);
         bool perftOk = (depth != 3 || t.expect == 0 || leaf == t.expect);
@@ -5806,6 +5858,17 @@ int nnueCheckMain(int argc, char* argv[]) {
              << (depth == 3 && t.expect ? (leaf == t.expect ? " (perft ok)" : " (PERFT MISMATCH, expected " + to_string(t.expect) + ")") : "")
              << ", checks " << chkNodes << ", null-move checks " << chkNull << ", mismatches " << chkBad << "\n";
         if (chkBad || !perftOk) return 1;
+    }
+    if (NNUE::isSf19) {
+        const char* extra[] = {
+            "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+            "4k3/P7/8/8/8/8/7p/4K3 w - - 0 1", "4k3/P7/8/8/8/8/7p/4K3 b - - 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1"
+        };
+        for (const char* fen : extra) {
+            Board b; if (!parseFen(b, fen) || !checkUndo(b)) return 1;
+        }
+        cout << "SF19 undo reconstruction: " << undoMoves << " pseudo-legal moves matched without flushing\n";
     }
     cout << "RESULT: PASS (incremental accumulators identical to full recompute everywhere)" << endl;
     return 0;
@@ -5907,10 +5970,15 @@ int s19SpeedMain(char* argv[]) {
     for (int i = 0; i < iters; ++i) rows += NNUE::s19PairIndices(pos, 0, 60, idx, 512);
     auto t6 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) NNUE::s19RefreshSide(b, 0);
+    makeMove(b, m, u);  // reconstruct from post-move state, as flush() does
+    volatile Move probe = m;
     auto t7 = chrono::steady_clock::now();
-    S19Before snap;   // the snapshot is all that is left in makeMove for this network
-    for (int i = 0; i < iters; ++i) NNUE::s19BeforeMove(b, m, snap);
+    for (int i = 0; i < iters; ++i) {
+        Move next{probe.from, probe.to, probe.piece, probe.captured, probe.promo, probe.flag};
+        sink += (int)NNUE::s19PosBefore(b, next).occ;
+    }
     auto t8 = chrono::steady_clock::now();
+    unmakeMove(b, m, u);
     int idxOut[512];
     for (int i = 0; i < iters; ++i) sink += NNUE::s19TupleIndices(tuples, 30, b.mailbox, 0, 60, idxOut);
     auto t9 = chrono::steady_clock::now();
@@ -5923,7 +5991,7 @@ int s19SpeedMain(char* argv[]) {
     cout << "threat tuples " << us(t4, t5) / iters * 1000 << " ns/call\n";
     cout << "pair enum     " << us(t5, t6) / iters * 1000 << " ns/call (" << (rows / iters) << " pairs)\n";
     cout << "refresh side  " << us(t6, t7) / iters * 1000 << " ns/call\n";
-    cout << "snapshot      " << us(t7, t8) / iters * 1000 << " ns/call\n";
+    cout << "undo position " << us(t7, t8) / iters * 1000 << " ns/call\n";
     cout << "tuple->index  " << us(t8, t9) / iters * 1000 << " ns/call (30 tuples)\n";
     (void)sink;
     return 0;
