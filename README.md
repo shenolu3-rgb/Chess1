@@ -19,3 +19,14 @@ The command runs the same eight positions as `bench 10` and prints the usual nod
 ```
 
 This separate microbenchmark uses real feature weights, prints three runs and their median in ns/row, and checks every result against a portable int16 reference. `hot` cycles eight distinct 1-KiB rows after warming them; `cold` traverses a separate 128-MiB eviction buffer before each trial (outside the timer) and selects unique rows from the combined 129-MiB feature tables. Group 1 is a single row; 8/32 use two perspectives and 128 uses one refresh perspective. `none` is the raw kernel, `all-N` prefetches N 64-byte lines of every row before the batch, and `ahead-D` prefetches D rows ahead in chunks (four lines unless `xN` is shown). The benchmark does not change the engine's SF19 counters or search behavior.
+
+The search uses `NN_PREFETCH_MODE=split` by default: hint added/removed rows during discovery, then hint only rows not already hinted before applying. `both` reproduces the old discovery-plus-batch duplicate, `batch` hints every row only at application, `off` disables hints, and `ahead4`, `ahead8`, `ahead16` test chunked lookahead without discovery hints. `NN_PREFETCH_LINES` selects 4 (default), 8 or 16 64-byte lines per row. To compare on a tablet, run three rounds and take the median for each mode/size; every run must still report 492891 nodes and identical `sf19` counters:
+
+```sh
+for round in 1 2 3; do
+  for mode in split both batch ahead4 ahead8 ahead16 off; do
+    NN_PREFETCH_MODE=$mode NN_PREFETCH_LINES=4 ./engine bench 10 nn-6abd563d6cfa.nnue
+  done
+done
+# Repeat the loop with NN_PREFETCH_LINES=8 and 16 to compare size.
+```

@@ -634,16 +634,18 @@ namespace NNUE {
     }
 
     // ------------------------------------------------------------------------
-    // How many 64-byte lines of each weight row the row batches prefetch. Four is the value that was
-    // measured here (8 and 16 were inside the noise on x86, one line was clearly worse); a machine
-    // with a different memory system may want more, so NN_PREFETCH_LINES can ask for 8 or 16. A row
-    // is 16 lines (1024 bytes), so 16 prefetches the whole row.
-    //
-    // Read once at startup, never on the hot path. The default path is the four unconditional
-    // prefetches plus one predictable branch -- the loop that used to hold them is now explicit
-    // code, so the cost of the knob with no variable set is a load, a compare and a not-taken
-    // branch per row.
+    // How many 64-byte lines of each weight row the row batches prefetch. Four is the default;
+    // NN_PREFETCH_LINES can ask for 8 or 16 (a row is 16 lines / 1024 bytes). Read once at startup.
+    // split prefetches during feature discovery and only the remaining rows immediately before
+    // applying; both also repeats the early rows (the old behavior), batch waits until application,
+    // and off disables hints. ahead4/8/16 are opt-in chunked lookahead for comparison; they do not
+    // prefetch during discovery. The default helper has four explicit hints and one predictable
+    // branch for the optional extra lines, not a loop on the hot path.
     // ------------------------------------------------------------------------
+    enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
+                           S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
+    static S19PrefetchMode s19PrefetchMode = S19PrefetchSplit;
+    static bool s19PrefetchEarly = true;
     static int s19PrefetchLines = 4;
     // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
     // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
@@ -660,10 +662,22 @@ namespace NNUE {
     }
     static void s19InitPrefetch() {
         const char* v = getenv("NN_PREFETCH_LINES");
-        if (!v || !*v) return;                      // no variable: stay at 4, exactly as before
-        const int n = atoi(v);
-        if (n == 4 || n == 8 || n == 16) { s19PrefetchLines = n; return; }
-        cerr << "info string NN_PREFETCH_LINES=" << v << " ignored (4, 8 or 16)" << endl;
+        if (v && *v) {
+            const int n = atoi(v);
+            if (n == 4 || n == 8 || n == 16) s19PrefetchLines = n;
+            else cerr << "info string NN_PREFETCH_LINES=" << v << " ignored (4, 8 or 16)" << endl;
+        }
+        v = getenv("NN_PREFETCH_MODE");
+        if (!v || !*v) return;
+        if (strcmp(v, "split") == 0) s19PrefetchMode = S19PrefetchSplit;
+        else if (strcmp(v, "both") == 0) s19PrefetchMode = S19PrefetchBoth;
+        else if (strcmp(v, "batch") == 0) s19PrefetchMode = S19PrefetchBatch;
+        else if (strcmp(v, "off") == 0) s19PrefetchMode = S19PrefetchOff;
+        else if (strcmp(v, "ahead4") == 0) s19PrefetchMode = S19PrefetchAhead4;
+        else if (strcmp(v, "ahead8") == 0) s19PrefetchMode = S19PrefetchAhead8;
+        else if (strcmp(v, "ahead16") == 0) s19PrefetchMode = S19PrefetchAhead16;
+        else { cerr << "info string NN_PREFETCH_MODE=" << v << " ignored (split, both, batch, off, ahead4, ahead8 or ahead16)" << endl; return; }
+        s19PrefetchEarly = s19PrefetchMode == S19PrefetchSplit || s19PrefetchMode == S19PrefetchBoth;
     }
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
 
@@ -1482,14 +1496,31 @@ namespace NNUE {
         }
     }
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                    const uint8_t* NN_RESTRICT add, int n) {
+                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0) {
         Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
         s19StatRows += (uint64_t)n;
-        // A row is 16 cache lines, so one prefetch per row only covers the first of them; the
-        // hardware prefetcher picks up the rest of each row once it starts. Four lines per row is
-        // the default; the lookahead and size are separately measured by sf19rowbench.
-        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
+        if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
+        if (s19PrefetchMode >= S19PrefetchAhead4) {
+            const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
+            const int first = min(distance, n);
+            for (int i = 0; i < first; ++i) s19PrefetchRow(rows[i]);
+            for (int i = 0; i < n; i += distance) {
+                const int next = i + distance;
+                for (int j = next; j < min(next + distance, n); ++j) s19PrefetchRow(rows[j]);
+                s19ApplyRowsKernel(accs + i, rows + i, add + i, min(distance, n - i));
+            }
+            // Keep the existing call shape (and profiler count) for an empty batch.
+            if (!n) s19ApplyRowsKernel(accs, rows, add, n);
+            return;
+        }
+        // split skips only rows actually hinted during discovery; batch starts at zero, and both
+        // deliberately repeats the early hints to reproduce the old scheduling for A/B runs.
+        const int start = s19PrefetchMode == S19PrefetchSplit ? prefetched : 0;
+        for (int i = start; i < n; ++i) s19PrefetchRow(rows[i]);
         s19ApplyRowsKernel(accs, rows, add, n);
+    }
+    static inline void s19ApplyRowsActive(int16_t** accs, const int8_t* const* rows, const uint8_t* add, int n) {
+        s19ApplyRows(accs, rows, add, n);
     }
 
     // Real-weight hot/cold and prefetch microbenchmark; no engine state or SF19 counters are changed.
@@ -1642,7 +1673,8 @@ namespace NNUE {
             rows[n] = s19->pairW + (size_t)(idx[i] - S19_PAIR_BASE) * S19_L;
             accs[n] = acc; add[n++] = 1;
         }
-        for (int i = 0; i < n; ++i) s19PrefetchRow(rows[i]);
+        const int prefetched = s19PrefetchEarly ? n : 0;
+        for (int i = 0; i < prefetched; ++i) s19PrefetchRow(rows[i]);
         S19Tuple tuples[512];
         bool truncated = false;
         const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
@@ -1658,7 +1690,7 @@ namespace NNUE {
             rows[n] = s19->threatW + (size_t)idx[i] * S19_L;
             accs[n] = acc; add[n++] = 1;
         }
-        s19ApplyRows(accs, rows, add, n);
+        s19ApplyRows(accs, rows, add, n, prefetched);
     }
     static void s19RefreshSide(const Board& b, int p) { ++s19StatRefresh; s19RefreshInto(b, p, b.nnAcc[p]); }
 
@@ -1794,11 +1826,11 @@ namespace NNUE {
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             };
-            // The rows are prefetched as they are found, not when the batch is applied: the second
-            // perspective's search for the diff then overlaps the first perspective's misses.
+            // Hint rows as they are found: the second perspective's diff can overlap the first
+            // perspective's misses. split avoids repeating these hints at application.
             auto push = [&](const int8_t* w, int isAdd) {
                 if (n >= S19_MAX_ROWS) { overfull = true; return; }   // cannot happen: see S19_MAX_ROWS
-                s19PrefetchRow(w);
+                if (s19PrefetchEarly) s19PrefetchRow(w);
                 accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
             };
             push(psqRow(m.piece, m.from), 0);
@@ -1846,7 +1878,10 @@ namespace NNUE {
         // throw it away and rebuild instead of applying a partial update.
         assert(!overfull && "row batch overflow in the incremental SF19 update");
         if (overfull) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
-        s19ApplyRows(accs, rows, add, n);
+        // If perspective 1 refreshed after perspective 0's rows were collected, repeat those hints:
+        // a refresh can evict them. If perspective 0 refreshed first, the other hints are still fresh.
+        const int prefetched = s19PrefetchEarly && !(full[1] && n) ? n : 0;
+        s19ApplyRows(accs, rows, add, n, prefetched);
     }
 
     inline void rRefreshSide(const Board& b, int p) {
@@ -2409,7 +2444,7 @@ namespace NNUE {
 #elif defined(__aarch64__) && defined(__ARM_NEON)
         tests[nt++] = {"neon", s19ApplyRowsNeon};
 #endif
-        tests[nt++] = {"active", s19ApplyRows};
+        tests[nt++] = {"active", s19ApplyRowsActive};
         const int n = 64, cases = min(iters, 32) + 3;
         int bad = 0;
         for (int t = 0; t < nt; ++t) {
