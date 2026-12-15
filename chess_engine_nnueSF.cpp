@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cctype>
 #include <iostream>
+#include <iomanip>
 #include <sstream>
 #include <fstream>
 #include <string>
@@ -48,6 +49,119 @@
 
 
 using namespace std;
+
+// Opt-in sampling for sf19profile (build with PROFILE=1). Normal builds compile to empty scopes.
+// One 16-call batch per stride batches is timed, with a hashed phase per category/context/window;
+// unsampled calls only count. Batching keeps short-call branches predictable. Separate parent contexts
+// let exclusive time subtract independently sampled nested work without timing every child of a
+// sampled parent. The timer is calibrated once and subtracted.
+namespace Sf19Profile {
+    enum Category { IncrementalUpdate, RowUpdates, FullRefresh, Transform, Fc0, Fc1, Fc2, MoveGeneration,
+                    MakeUnmake, See, AttackDetection, TtProbes, Count };
+#ifdef SF19_PROFILE
+    static constexpr bool compiled = true;
+    struct Stat { uint64_t calls = 0, samples = 0, elapsed = 0; unsigned phase = 0; };
+    struct State { bool enabled = false; unsigned stride = 64, shift = 6; int parent = -1; uint64_t clockCost = 0;
+                   Stat stats[Count][Count + 1]{}; };
+    static thread_local State state;
+
+    static constexpr bool hasChildren(Category c) {
+        return c == IncrementalUpdate || c == FullRefresh || c == MoveGeneration || c == MakeUnmake || c == See;
+    }
+    inline uint32_t mix32(uint32_t x) {
+        x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+        return x;
+    }
+    inline uint64_t now() {
+        return (uint64_t)chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    inline void init(unsigned stride) {
+        state = State{};
+        state.stride = stride;
+        state.shift = 0;
+        for (unsigned n = stride; n > 1; n >>= 1) ++state.shift;
+        state.clockCost = UINT64_MAX;
+        for (int i = 0; i < 128; ++i) {
+            const uint64_t a = now(), b = now();
+            if (b > a && b - a < state.clockCost) state.clockCost = b - a;
+        }
+        if (state.clockCost == UINT64_MAX) state.clockCost = 0;
+    }
+    inline void enable(bool value) { state.enabled = value; }
+
+    __attribute__((noinline)) static void record(Category c, int parent, uint64_t elapsed) {
+        const uint64_t work = elapsed > state.clockCost ? elapsed - state.clockCost : 0;
+        Stat& s = state.stats[c][parent + 1];
+        ++s.samples; s.elapsed += work;
+    }
+    template<Category C> class Scope {
+        int parent = -2;  // -2 disabled, -1 root, otherwise parent category
+        uint64_t start = 0;
+        bool sampled = false;
+    public:
+        __attribute__((always_inline)) Scope() {
+            if (!state.enabled) return;
+            parent = state.parent;
+            Stat& s = state.stats[C][parent + 1];
+            ++s.calls;
+            const unsigned mask = state.stride - 1;
+            constexpr unsigned batchShift = 4;
+            const unsigned windowMask = (state.stride << batchShift) - 1;
+            if (mask && ((s.calls - 1) & windowMask) == 0)
+                s.phase = s.calls == 1 ? 0 : mix32((uint32_t)((s.calls - 1) >> (state.shift + batchShift))
+                                                     + (C + 1u) * 0x9e3779b9u
+                                                     + (unsigned)(parent + 2) * 0x85ebca6bu) & mask;
+            sampled = (((s.calls - 1) >> batchShift) & mask) == s.phase;
+            if constexpr (hasChildren(C)) state.parent = C;
+            if (sampled) start = now();
+        }
+        __attribute__((always_inline)) ~Scope() {
+            if (sampled) record(C, parent, now() - start);
+            if constexpr (hasChildren(C)) if (parent != -2) state.parent = parent;
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+    };
+
+    inline void report(uint64_t wallNs) {
+        static const char* names[Count] = {"incremental update", "row updates", "full refreshes", "transform", "fc0", "fc1",
+                                           "fc2", "move generation", "make/unmake", "SEE", "attack detection", "TT probes"};
+        ostringstream out;
+        out << "\nSF19 profile: 1/" << state.stride << " call sampling (16-call batches; first per context); search-only wall "
+            << fixed << setprecision(3) << wallNs / 1e9 << " s; timer " << state.clockCost << " ns\n";
+        out << "category              calls     samples   exclusive%  inclusive%  avg incl ns\n";
+        double nested[Count]{}, estimates[Count]{};
+        uint64_t calls[Count]{}, samples[Count]{};
+        for (int c = 0; c < Count; ++c) for (int ctx = 0; ctx <= Count; ++ctx) {
+            const Stat& s = state.stats[c][ctx];
+            calls[c] += s.calls; samples[c] += s.samples;
+            const double estimate = s.samples ? (double)s.elapsed * s.calls / s.samples : 0;
+            estimates[c] += estimate;
+            if (ctx) nested[ctx - 1] += estimate;
+        }
+        double total = 0;
+        for (int c = 0; c < Count; ++c) {
+            const double exclusive = wallNs ? max(0.0, estimates[c] - nested[c]) * 100 / wallNs : 0;
+            const double inclusive = wallNs ? estimates[c] * 100 / wallNs : 0;
+            total += exclusive;
+            out << left << setw(21) << names[c] << right << setw(10) << calls[c] << setw(11) << samples[c]
+                << setw(12) << fixed << setprecision(2) << exclusive << setw(12) << inclusive
+                << setw(13) << (calls[c] ? estimates[c] / calls[c] : 0) << '\n';
+        }
+        out << "exclusive total " << fixed << setprecision(2) << total << "%; other/unattributed "
+            << (total < 100 ? 100 - total : 0) << "%\n";
+        out << "exclusive subtracts sampled nested work; inclusive may overlap. Percentages are estimates.\n";
+        out << "Call counts exclude FEN setup/TT reset; SF19 counters retain bench totals. Other includes uninstrumented work/overhead.\n";
+        cout << out.str();
+    }
+#else
+    static constexpr bool compiled = false;
+    template<Category> struct Scope {};
+    inline void init(unsigned) {}
+    inline void enable(bool) {}
+    inline void report(uint64_t) {}
+#endif
+}
 
 // Non-aliasing qualifier for the NNUE row-arithmetic helpers. Without it the
 // compiler must assume the accumulator may alias the weight rows and refuses to
@@ -350,6 +464,7 @@ void setupStartPosition(Board& b){
 // does not exist on the board (the en passant capture moves two pawns at once); every other piece
 // of `bySide` is taken from the board as it stands.
 inline bool isSquareAttacked(const Board& b, int sq, int bySide, Bitboard occ, Bitboard pawns){
+    Sf19Profile::Scope<Sf19Profile::AttackDetection> profile;
     if (PAWN_ATT[1-bySide][sq] & pawns) return true;
     if (KNIGHT_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KNIGHT)]) return true;
     if (KING_ATT[sq] & b.pieceBB[makePiece(bySide,PT_KING)]) return true;
@@ -1354,6 +1469,7 @@ namespace NNUE {
 #endif
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                     const uint8_t* NN_RESTRICT add, int n) {
+        Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
         s19StatRows += (uint64_t)n;
         // A row is 16 cache lines, so one prefetch per row only covers the first of them; the
         // hardware prefetcher picks up the rest of each row once it starts. Two lines per row, all
@@ -1378,6 +1494,7 @@ namespace NNUE {
 
     // Rebuild one perspective's accumulator from scratch into `acc`.
     static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
+        Sf19Profile::Scope<Sf19Profile::FullRefresh> profile;
         const int ksq = kingSquare(b, p);
         const int block = s19Block(b.pieceBB, p);
         const S19Pos pos = s19MakePos(b.mailbox);
@@ -1482,6 +1599,7 @@ namespace NNUE {
     }
     // Apply the difference between the position before the move and the board as it now stands.
     static void s19ApplyMove(const Board& b, const Move& m) {
+        Sf19Profile::Scope<Sf19Profile::IncrementalUpdate> profile;
         ++s19StatMoves;
         const int side = colorOf(m.piece);  // independent of null moves that may intervene before flush
         const bool castle = (m.flag == CASTLE_K || m.flag == CASTLE_Q);
@@ -2309,36 +2427,42 @@ namespace NNUE {
         // accumulator have to follow the side to move, not the colour indexing used for features.
         const int16_t* accs[2] = {b.side == WHITE ? acc0 : acc1, b.side == WHITE ? acc1 : acc0};
         uint8_t x[S19_L];
+        {
+            Sf19Profile::Scope<Sf19Profile::Transform> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (s19HasAvx2()) { s19TransformAVX2(accs[0], x); s19TransformAVX2(accs[1], x + S19_HALF); }
-        else
+            if (s19HasAvx2()) { s19TransformAVX2(accs[0], x); s19TransformAVX2(accs[1], x + S19_HALF); }
+            else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (s19UseNeon()) { s19TransformNeon(accs[0], x); s19TransformNeon(accs[1], x + S19_HALF); }
-        else
+            if (s19UseNeon()) { s19TransformNeon(accs[0], x); s19TransformNeon(accs[1], x + S19_HALF); }
+            else
 #endif
-        { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
+            { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
+        }
         const S19Stack* st = &s19->stacks[s19->layerStack[s19RawStack(b)]];
 
         int32_t l0[S19_L2];
+        {
+            Sf19Profile::Scope<Sf19Profile::Fc0> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        const int fc0Variant = s19Fc0Variant();
-        if (s19HasVNNI()) {
-            s19Fc0AllVNNI(st->fc0w, x, st->fc0b, l0, S19_L2);
-        } else if (fc0Variant == 2) {
-            s19Fc0AllAVX2(st->fc0w, x, st->fc0b, l0, S19_L2);
-        } else
-        for (int o = 0; o < S19_L2; ++o) {
-            const int8_t* row = &st->fc0w[o * S19_L];
-            const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
-            l0[o] = st->fc0b[o] + dot;
-        }
+            const int fc0Variant = s19Fc0Variant();
+            if (s19HasVNNI()) {
+                s19Fc0AllVNNI(st->fc0w, x, st->fc0b, l0, S19_L2);
+            } else if (fc0Variant == 2) {
+                s19Fc0AllAVX2(st->fc0w, x, st->fc0b, l0, S19_L2);
+            } else
+            for (int o = 0; o < S19_L2; ++o) {
+                const int8_t* row = &st->fc0w[o * S19_L];
+                const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
+                l0[o] = st->fc0b[o] + dot;
+            }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (s19HasDotprod()) s19DotAllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-        else if (s19UseNeon()) s19DotAllNeon(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-        else s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+            if (s19HasDotprod()) s19DotAllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+            else if (s19UseNeon()) s19DotAllNeon(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+            else s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
 #else
-        s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+            s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
 #endif
+        }
         uint8_t sq0[S19_L2], cl0[S19_L2];
         for (int i = 0; i < S19_L2; ++i) {
             const int64_t s = ((int64_t)l0[i] * l0[i]) >> (2 * 7 + 7);    // squared clipped ReLU
@@ -2350,16 +2474,19 @@ namespace NNUE {
         for (int i = 0; i < S19_L2; ++i) { in1[i] = sq0[i]; in1[S19_L2 + i] = cl0[i]; }
 
         int32_t l1[S19_L3];
+        {
+            Sf19Profile::Scope<Sf19Profile::Fc1> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (s19HasVNNI())
-            s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
-        else
+            if (s19HasVNNI())
+                s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
-        else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
-        else
+            if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            else
 #endif
-        s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+        }
         uint8_t sq1[S19_L3], cl1[S19_L3];
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
@@ -2372,19 +2499,22 @@ namespace NNUE {
         for (int i = 0; i < S19_L3; ++i) { in2[2 * S19_L2 + i] = sq1[i]; in2[2 * S19_L2 + S19_L3 + i] = cl1[i]; }
 
         int32_t fc2 = st->fc2b;
+        {
+            Sf19Profile::Scope<Sf19Profile::Fc2> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (s19HasVNNI()) {
-            const int32_t bias = 0;
-            int32_t out1 = 0;
-            s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
-            fc2 = st->fc2b + out1;
-        } else
+            if (s19HasVNNI()) {
+                const int32_t bias = 0;
+                int32_t out1 = 0;
+                s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+                fc2 = st->fc2b + out1;
+            } else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (s19HasDotprod()) s19DotAllDotprod(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
-        else if (s19UseNeon()) s19DotAllNeon(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
-        else
+            if (s19HasDotprod()) s19DotAllDotprod(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+            else if (s19UseNeon()) s19DotAllNeon(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+            else
 #endif
-        fc2 += s19DotPortable(st->fc2w, in2, 2 * S19_L2 + 2 * S19_L3);
+            fc2 += s19DotPortable(st->fc2w, in2, 2 * S19_L2 + 2 * S19_L3);
+        }
         const int32_t fwdOut = fc2 + (l0[S19_L2 - 2] - l0[S19_L2 - 1]);   // skip term
         constexpr int64_t multiplier = 600;
         constexpr int64_t denominator = (int64_t)S19_HIDDEN_ONE * (1 << 6) * 2;
@@ -2656,6 +2786,7 @@ inline void clearPieceRaw(Board&b,int pc,int sq){ b.pieceBB[pc] &= ~sqBB(sq); b.
 inline void setPieceRaw(Board&b,int pc,int sq){ b.pieceBB[pc] |= sqBB(sq); b.mailbox[sq]=pc; }
 
 void makeMove(Board& b, const Move& m, Undo& u){
+    Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     int us = b.side;
     const bool s19 = NNUE::enabled && NNUE::isSf19;
     if (NNUE::enabled) {
@@ -2738,6 +2869,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
 }
 
 void unmakeMove(Board& b, const Move& m, const Undo& u){
+    Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     b.side = 1-b.side;
     int us = b.side;
     int finalPiece = (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) ? m.promo : m.piece;
@@ -2770,6 +2902,7 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
 }
 
 void makeNullMove(Board& b, NullUndo& u){
+    Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     u.epSquare = b.epSquare;
     u.hash = b.hash;
     uint64_t h = b.hash;
@@ -2780,6 +2913,7 @@ void makeNullMove(Board& b, NullUndo& u){
     b.hash = h;
 }
 void unmakeNullMove(Board& b, const NullUndo& u){
+    Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     b.side = 1-b.side;
     b.epSquare = u.epSquare;
     b.hash = u.hash;
@@ -2789,6 +2923,7 @@ void unmakeNullMove(Board& b, const NullUndo& u){
 // Move generation
 // ============================================================================
 void generateMoves(Board& b, MoveList& list, bool capturesOnly){
+    Sf19Profile::Scope<Sf19Profile::MoveGeneration> profile;
     list.count = 0;
     int us = b.side;
     Bitboard ownOcc = b.colorBB[us];
@@ -3563,6 +3698,7 @@ inline unique_lock<mutex> lockTT(size_t slot) {
     return guard;
 }
 inline TTEntry probeTT(uint64_t key) {
+    Sf19Profile::Scope<Sf19Profile::TtProbes> profile;
     const size_t base = ttBucketBase(key);
     auto guard = lockTT(base >> 1);          // one lock per bucket, not per entry
     return TT[base + 1].key == key ? TT[base + 1] : TT[base];   // a miss returns lane 0; the caller checks the key
@@ -3690,6 +3826,7 @@ void updateHistory(int piece, int to, int depth, bool good) {
 // gains at least `threshold` centipawns (pins are ignored, as in the usual swap algorithm).
 // ---------------------------------------------------------------------------
 inline Bitboard attackersTo(const Board& b, int sq, Bitboard occ){
+    Sf19Profile::Scope<Sf19Profile::AttackDetection> profile;
     return (PAWN_ATT[BLACK][sq] & b.pieceBB[WP]) | (PAWN_ATT[WHITE][sq] & b.pieceBB[BP])
          | (KNIGHT_ATT[sq] & (b.pieceBB[WN]|b.pieceBB[BN]))
          | (KING_ATT[sq]   & (b.pieceBB[WK]|b.pieceBB[BK]))
@@ -3698,6 +3835,7 @@ inline Bitboard attackersTo(const Board& b, int sq, Bitboard occ){
 }
 
 bool seeGE(const Board& b, const Move& m, int threshold){
+    Sf19Profile::Scope<Sf19Profile::See> profile;
     if (m.flag==CASTLE_K || m.flag==CASTLE_Q) return 0 >= threshold;
     if (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) return true;   // never prune/demote promotions
     int to = m.to, from = m.from;
@@ -6006,8 +6144,8 @@ int s19KernelsMain(char* argv[]) {
     return NNUE::s19KernelsSelfTest(iters) == 0 ? 0 : 1;
 }
 
-// "bench" mode:  ./engine bench [depth]
-int benchMain(int depth) {
+// "bench" mode: ./engine bench [depth]; sf19profile uses the same workload with opt-in sampling.
+int benchMain(int depth, unsigned profileStride = 0) {
     static const char* fens[] = {
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -6021,7 +6159,8 @@ int benchMain(int depth) {
     std::ostringstream sink;
     std::streambuf* oldBuf = cout.rdbuf();
     cout << "Bench: depth " << depth << ", " << (NNUE::enabled ? "NNUE" : "classical") << " evaluation" << endl;
-    uint64_t totalNodes = 0;
+    uint64_t totalNodes = 0, searchWallNs = 0;
+    if (profileStride) Sf19Profile::init(profileStride);
     auto t0 = chrono::steady_clock::now();
     searchMaxDepth = depth;
     for (const char* f : fens) {
@@ -6038,12 +6177,20 @@ int benchMain(int depth) {
         stopFlag = false; ponderFlag = false;
         SearchStats st;
         cout.rdbuf(sink.rdbuf());
-        runSearch(b, 1000000000LL, st);
+        if (profileStride) {
+            Sf19Profile::enable(true);
+            const auto a = chrono::steady_clock::now();
+            runSearch(b, 1000000000LL, st);
+            const auto z = chrono::steady_clock::now();
+            Sf19Profile::enable(false);
+            searchWallNs += (uint64_t)chrono::duration_cast<chrono::nanoseconds>(z - a).count();
+        } else runSearch(b, 1000000000LL, st);
         cout.rdbuf(oldBuf);
         totalNodes += st.nodes;
         cout << "  nodes " << st.nodes << "  depth " << st.depth << "   " << f << endl;
     }
-    double secs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - t0).count() / 1000.0;
+    const auto t1 = chrono::steady_clock::now();
+    double secs = chrono::duration_cast<chrono::milliseconds>(t1 - t0).count() / 1000.0;
     cout << "TOTAL nodes " << totalNodes << "   time " << secs << " s   nps " << (uint64_t)(totalNodes / (secs > 0 ? secs : 1)) << endl;
     if (NNUE::isSf19) {
         cout << "sf19 rows: " << NNUE::s19StatRows << " for " << NNUE::s19StatMoves << " updates + "
@@ -6052,7 +6199,38 @@ int benchMain(int depth) {
         cout << "sf19 counters: evals " << NNUE::s19StatEval << " full evals " << NNUE::s19StatEvalFull
              << " refreshes " << NNUE::s19StatRefresh << " moves " << NNUE::s19StatMoves << endl;
     }
+    if (profileStride) Sf19Profile::report(searchWallNs);
     return 0;
+}
+
+// "sf19profile" mode: ./engine sf19profile [depth] [sample-stride] [netfile]
+// The stride and network can also be reversed; one call per 64 is timed by default.
+int s19ProfileMain(int argc, char* argv[]) {
+    if (!Sf19Profile::compiled) {
+        cerr << "sf19profile: rebuild with make clean && make PROFILE=1 ARCH=''\n";
+        return 1;
+    }
+    int depth = argc > 2 ? atoi(argv[2]) : 10;
+    if (depth < 1) { cerr << "sf19profile: depth must be positive\n"; return 1; }
+    unsigned stride = 64;
+    string net;
+    for (int i = 3; i < argc; ++i) {
+        const string arg = argv[i];
+        const bool numeric = !arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); });
+        if (numeric) {
+            const long n = strtol(arg.c_str(), nullptr, 10);
+            if (n < 1 || n > 1024 || (n & (n - 1))) {
+                cerr << "sf19profile: sample stride must be a power of two from 1 to 1024\n"; return 1;
+            }
+            stride = (unsigned)n;
+        } else net = arg;
+    }
+    if (!net.empty()) {
+        string err;
+        if (!NNUE::load(net, err)) { cerr << "NET LOAD FAILED: " << err << endl; return 1; }
+    }
+    if (!NNUE::isSf19) { cerr << "sf19profile requires a Stockfish-19 network\n"; return 1; }
+    return benchMain(depth, stride);
 }
 
 int main(int argc, char* argv[]) {
@@ -6078,6 +6256,7 @@ int main(int argc, char* argv[]) {
         cerr << msg << endl; (void)ok;
     }
 
+    if (argc > 1 && string(argv[1]) == "sf19profile") return s19ProfileMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "bench") {
         // an optional third argument selects the network, so the two generations can be compared
         // with everything else (node counts, search) held fixed
