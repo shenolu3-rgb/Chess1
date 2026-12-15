@@ -515,6 +515,20 @@ namespace NNUE {
     static thread_local uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0,
                 s19StatMoves = 0, s19StatRows = 0;
 
+    // AArch64 always has NEON, but keep an explicit portable escape hatch for testing and A/B runs.
+    // NN_NO_DOTPROD only disables the optional dot-product extension, not plain NEON.
+    static bool s19UseNeon() {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        static const bool ok = [] {
+            const char* off = getenv("NN_NO_NEON");
+            return !(off && *off && *off != '0');
+        }();
+        return ok;
+#else
+        return false;
+#endif
+    }
+
     // ------------------------------------------------------------------------
     // How many 64-byte lines of each weight row the row batches prefetch. Four is the value that was
     // measured here (8 and 16 were inside the noise on x86, one line was clearly worse); a machine
@@ -998,6 +1012,33 @@ namespace NNUE {
     // difference of the two index sets is what gets subtracted and added. Everything outside that
     // region is provably unchanged.
     // ------------------------------------------------------------------------
+    static inline int16_t s19Wrap16(int v) {
+        if (v > 32767) v -= 65536;
+        else if (v < -32768) v += 65536;
+        return (int16_t)v;
+    }
+    static inline void s19RowAddPortable(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
+        for (int i = 0; i < S19_L; ++i) a[i] = s19Wrap16((int)a[i] + w[i]);
+    }
+    static inline void s19RowSubPortable(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
+        for (int i = 0; i < S19_L; ++i) a[i] = s19Wrap16((int)a[i] - w[i]);
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static inline void s19RowAddNeon(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
+        for (int i = 0; i < S19_L; i += 16) {
+            const int8x16_t bytes = vld1q_s8(w + i);
+            vst1q_s16(a + i, vaddw_s8(vld1q_s16(a + i), vget_low_s8(bytes)));
+            vst1q_s16(a + i + 8, vaddw_high_s8(vld1q_s16(a + i + 8), bytes));
+        }
+    }
+    static inline void s19RowSubNeon(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
+        for (int i = 0; i < S19_L; i += 16) {
+            const int8x16_t bytes = vld1q_s8(w + i);
+            vst1q_s16(a + i, vsubw_s8(vld1q_s16(a + i), vget_low_s8(bytes)));
+            vst1q_s16(a + i + 8, vsubw_high_s8(vld1q_s16(a + i + 8), bytes));
+        }
+    }
+#endif
     inline void s19RowAdd(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
 #if defined(__SSE2__)
         const __m128i zero = _mm_setzero_si128();
@@ -1006,8 +1047,11 @@ namespace NNUE {
             const __m128i wide = _mm_unpacklo_epi8(bytes, _mm_cmpgt_epi8(zero, bytes));
             _mm_storeu_si128((__m128i*)(a + i), _mm_add_epi16(_mm_loadu_si128((const __m128i*)(a + i)), wide));
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19RowAddNeon(a, w);
+        else s19RowAddPortable(a, w);
 #else
-        for (int i = 0; i < S19_L; ++i) a[i] = (int16_t)(a[i] + w[i]);
+        s19RowAddPortable(a, w);
 #endif
     }
     inline void s19RowSub(int16_t* NN_RESTRICT a, const int8_t* NN_RESTRICT w) {
@@ -1018,8 +1062,11 @@ namespace NNUE {
             const __m128i wide = _mm_unpacklo_epi8(bytes, _mm_cmpgt_epi8(zero, bytes));
             _mm_storeu_si128((__m128i*)(a + i), _mm_sub_epi16(_mm_loadu_si128((const __m128i*)(a + i)), wide));
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19RowSubNeon(a, w);
+        else s19RowSubPortable(a, w);
 #else
-        for (int i = 0; i < S19_L; ++i) a[i] = (int16_t)(a[i] - w[i]);
+        s19RowSubPortable(a, w);
 #endif
     }
     // A position in the shape the feature code wants it, built in one pass over the mailbox.
@@ -1183,6 +1230,60 @@ namespace NNUE {
     // so it is sized from the caps rather than guessed: 32 + 1024 + 512 = 1568 for a refresh and
     // 2 * (7 + 384 + 384) = 1550 for an update. The asserts below check that this stays true.
     static constexpr int S19_MAX_ROWS = 2048;
+    static void s19ApplyRowsPortable(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                     const uint8_t* NN_RESTRICT add, int n) {
+        for (int i = 0; i < n; ++i) {
+            if (add[i]) s19RowAddPortable(accs[i], rows[i]);
+            else        s19RowSubPortable(accs[i], rows[i]);
+        }
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                                          const uint8_t* NN_RESTRICT add, int n) {
+        // Eight 128-bit registers hold 64 int16 lanes (one sixteenth of an accumulator). Keep
+        // them across every consecutive row for the same perspective, just like the x86 batch.
+        // Explicit names leave room for weight loads and prevent spills in the inner row loop.
+#define S19_NEON_PAIR(op, a, b, off) do { \
+            const int8x16_t bytes = vld1q_s8(w + (off)); \
+            a = v##op##w_s8(a, vget_low_s8(bytes)); \
+            b = v##op##w_high_s8(b, bytes); \
+        } while (0)
+#define S19_NEON_APPLY(op) do { \
+            S19_NEON_PAIR(op, r0, r1,  0); S19_NEON_PAIR(op, r2, r3, 16); \
+            S19_NEON_PAIR(op, r4, r5, 32); S19_NEON_PAIR(op, r6, r7, 48); \
+        } while (0)
+        int i = 0;
+        while (i < n) {
+            int k = i;
+            while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            if (k == i) {
+                if (add[i]) s19RowAddNeon(accs[i], rows[i]);
+                else        s19RowSubNeon(accs[i], rows[i]);
+                ++i;
+                continue;
+            }
+            for (int base = 0; base < S19_L; base += 64) {
+                int16_t* acc = accs[i] + base;
+                int16x8_t r0 = vld1q_s16(acc),      r1 = vld1q_s16(acc + 8);
+                int16x8_t r2 = vld1q_s16(acc + 16), r3 = vld1q_s16(acc + 24);
+                int16x8_t r4 = vld1q_s16(acc + 32), r5 = vld1q_s16(acc + 40);
+                int16x8_t r6 = vld1q_s16(acc + 48), r7 = vld1q_s16(acc + 56);
+                for (int t = i; t <= k; ++t) {
+                    const int8_t* w = rows[t] + base;
+                    if (add[t]) { S19_NEON_APPLY(add); }
+                    else        { S19_NEON_APPLY(sub); }
+                }
+                vst1q_s16(acc, r0);       vst1q_s16(acc + 8, r1);
+                vst1q_s16(acc + 16, r2); vst1q_s16(acc + 24, r3);
+                vst1q_s16(acc + 32, r4); vst1q_s16(acc + 40, r5);
+                vst1q_s16(acc + 48, r6); vst1q_s16(acc + 56, r7);
+            }
+            i = k + 1;
+        }
+#undef S19_NEON_APPLY
+#undef S19_NEON_PAIR
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
@@ -1273,6 +1374,9 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) { s19ApplyRowsNeon(accs, rows, add, n); return; }
+        s19ApplyRowsPortable(accs, rows, add, n); return;
 #endif
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
@@ -1647,6 +1751,39 @@ namespace NNUE {
         const int many = (officers[0] > officers[1] ? officers[0] : officers[1]) >= 2;
         return ((band * 4 + qs) * 3 + layout) * 2 + many;
     }
+    // Dense layers: int8 weights times uint8 activations. The activations are at most 127, so
+    // signed byte dot products are exact on ARM too; the portable path remains available for
+    // non-SIMD builds and NN_NO_NEON. The widest row is 1024, well below int32 overflow.
+    static inline int32_t s19DotPortable(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x, int k) {
+        int32_t sum = 0;
+        for (int j = 0; j < k; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
+        return sum;
+    }
+    static void s19DotAllPortable(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                                  const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
+        for (int o = 0; o < n; ++o) out[o] = bias[o] + s19DotPortable(w + (size_t)o * k, x, k);
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static inline int32_t s19DotNeon(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x, int k) {
+        int32x4_t acc = vdupq_n_s32(0);
+        int j = 0;
+        for (; j + 16 <= k; j += 16) {
+            const int8x16_t wv = vld1q_s8(w + j);
+            const int8x16_t xv = vreinterpretq_s8_u8(vld1q_u8(x + j));
+            const int16x8_t lo = vmull_s8(vget_low_s8(wv), vget_low_s8(xv));
+            const int16x8_t hi = vmull_s8(vget_high_s8(wv), vget_high_s8(xv));
+            acc = vpadalq_s16(acc, lo);
+            acc = vpadalq_s16(acc, hi);
+        }
+        int32_t sum = vaddvq_s32(acc);
+        for (; j < k; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
+        return sum;
+    }
+    static void s19DotAllNeon(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
+        for (int o = 0; o < n; ++o) out[o] = bias[o] + s19DotNeon(w + (size_t)o * k, x, k);
+    }
+#endif
     // First layer as int8 rows times the uint8 transformed features. The activations are at most
     // 127 and the weights at most 128, so the pairwise sums cannot saturate: the byte multiply and
     // add (VPMADDUBSW / PMADDUBSW) is exact here, and the horizontal reduce happens once per row.
@@ -1723,27 +1860,25 @@ namespace NNUE {
         return v;
     }
 #endif
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_NEON)
     // ------------------------------------------------------------------------
     // ASIMD dot product ("asimddp" in /proc/cpuinfo, HWCAP_ASIMDDP): SDOT multiplies 16 signed
-    // bytes pairwise into four int32 lanes, 16 multiply-adds per instruction, where the portable
-    // loop gets a few per instruction out of the SMULL/UDOT-region code clang emits. It cannot be
-    // used implicitly: the build passes no -march (ARCH="" in the Makefile), so nothing is enabled
-    // for the whole file; this one function carries its own target attribute and is picked at run
-    // time, which is also what keeps the binary safe on a CPU without the feature.
-    // Both operands are read as signed, which is exact here because the transform produces
-    // activations in [0,127] -- ((lo*hi) >> 9) with both halves clipped to [0,255]. The self-test
-    // ('sf19kernels') covers that boundary explicitly.
+    // bytes pairwise into four int32 lanes. The target attribute keeps a generic ARM64 build safe
+    // on CPUs without the extension; the runtime check picks it only when advertised by the OS.
+    // Both operands are read as signed, exact because activations are in [0,127].
     // ------------------------------------------------------------------------
     __attribute__((target("+dotprod")))
-    static void s19Fc0AllDotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
-                                 const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n) {
+    static void s19DotAllDotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                                 const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
         for (int o = 0; o < n; ++o) {
-            const int8_t* row = w + (size_t)o * S19_L;
+            const int8_t* row = w + (size_t)o * k;
             int32x4_t acc = vdupq_n_s32(0);
-            for (int j = 0; j < S19_L; j += 16)
+            int j = 0;
+            for (; j + 16 <= k; j += 16)
                 acc = vdotq_s32(acc, vld1q_s8(row + j), vreinterpretq_s8_u8(vld1q_u8(x + j)));
-            out[o] = bias[o] + vaddvq_s32(acc);
+            int32_t sum = vaddvq_s32(acc);
+            for (; j < k; ++j) sum += (int32_t)row[j] * (int32_t)x[j];
+            out[o] = bias[o] + sum;
         }
     }
     // Hardware only: safe to execute the kernel when this is true.
@@ -1752,15 +1887,15 @@ namespace NNUE {
 #if defined(NN_S19_HAVE_AUXV)
             return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
 #else
-            return false;      // no getauxval: stay on the portable loop
+            return false;      // no getauxval: stay on plain NEON
 #endif
         }();
         return ok;
     }
-    // What the first layer actually uses: the above, minus the NN_NO_DOTPROD escape hatch
-    // (any value not starting with '0' forces the portable loop, for A/B runs on the tablet).
+    // NN_NO_DOTPROD selects plain NEON; NN_NO_NEON also disables DotProd and selects portable.
     static bool s19HasDotprod() {
         static const bool ok = [] {
+            if (!s19UseNeon()) return false;
             const char* off = getenv("NN_NO_DOTPROD");
             if (off && *off && *off != '0') return false;
             return s19CpuHasDotprod();
@@ -1774,124 +1909,74 @@ namespace NNUE {
         if (s19HasVNNI()) return "vnni";
         const int v = s19Fc0Variant();
         return v == 2 ? "avx2" : (v == 1 ? "ssse3" : "portable");
-#elif defined(__aarch64__)
-        return s19HasDotprod() ? "dotprod" : "portable";
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        return s19HasDotprod() ? "dotprod" : (s19UseNeon() ? "neon" : "portable");
+#else
+        return "portable";
+#endif
+    }
+    static const char* s19DenseInUse() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        return s19HasVNNI() ? "vnni" : "portable";
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        return s19HasDotprod() ? "dotprod" : (s19UseNeon() ? "neon" : "portable");
+#else
+        return "portable";
+#endif
+    }
+    static const char* s19RowInUse() {
+#if defined(__SSE2__)
+        return "sse2";
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        return s19UseNeon() ? "neon" : "portable";
+#else
+        return "portable";
+#endif
+    }
+    static const char* s19BatchInUse() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        return s19HasVNNI() ? "vnni" : (s19HasAvx2() ? "avx2" : "sse2");
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        return s19UseNeon() ? "neon" : "portable";
+#else
+        return "portable";
+#endif
+    }
+    static const char* s19TransformInUse() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        return s19HasAvx2() ? "avx2" : "portable";
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        return s19UseNeon() ? "neon" : "portable";
 #else
         return "portable";
 #endif
     }
     static inline int32_t s19Fc0Row(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x) {
-        int32_t sum = 0;
-        for (int j = 0; j < S19_L; ++j) sum += (int32_t)w[j] * (int32_t)x[j];
-        return sum;
+        return s19DotPortable(w, x, S19_L);
     }
 
-    // ------------------------------------------------------------------------
-    // Self-test for the first hidden layer (fc0): every kernel variant compiled into this binary is
-    // run over random rows and compared with an independent 64-bit reference.
-    //
-    // It is a separate mode ("./engine sf19kernels") because it needs neither a network nor a
-    // position, and because it is the check that has to pass on a machine whose instructions the
-    // ordinary suite cannot reach on this host: a wrong kernel there changes every evaluation, and
-    // the suite would only report that the numbers moved, not where.
-    //
-    // The activations are generated in [0, 127] deliberately. The transform produces
-    // ((lo * hi) >> 9) with lo, hi clipped to [0, 255], so 127 is the largest value it can emit;
-    // the x86 byte multiply reads them as unsigned and the ARM dot product reads bytes as signed,
-    // so an activation of 128 would silently come out negative in the dot-product form.
-    // ------------------------------------------------------------------------
-    struct S19Fc0Test {
-        const char* name;
-        int32_t (*fn)(const int8_t* w, const uint8_t* x);
-    };
-#if defined(__aarch64__)
-    static int32_t s19Fc0TestDotprod(const int8_t* w, const uint8_t* x) {
-        const int32_t bias = 0; int32_t out = 0;
-        s19Fc0AllDotprod(w, x, &bias, &out, 1);
-        return out;
-    }
-#endif
-    static int32_t s19Fc0Reference(const int8_t* w, const uint8_t* x) {
-        int64_t sum = 0;
-        for (int j = 0; j < S19_L; ++j) sum += (int64_t)w[j] * (int64_t)x[j];
-        return (int32_t)sum;                    // |sum| <= 1024 * 128 * 127, cannot overflow int32
-    }
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    static int32_t s19Fc0TestAVX2(const int8_t* w, const uint8_t* x) {
-        const int32_t bias = 0; int32_t out = 0;
-        s19Fc0AllAVX2(w, x, &bias, &out, 1);
-        return out;
-    }
-    static int32_t s19Fc0TestVNNI(const int8_t* w, const uint8_t* x) {
-        const int32_t bias = 0; int32_t out = 0;
-        s19Fc0AllVNNI(w, x, &bias, &out, 1);
-        return out;
-    }
-#endif
-    // Prints one line per kernel and a final RESULT; returns the number of kernels that disagreed.
-    static int s19Fc0SelfTest(int iters) {
-        S19Fc0Test tests[6];
-        int nt = 0;
-        tests[nt++] = S19Fc0Test{"portable", &s19Fc0Row};
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (__builtin_cpu_supports("ssse3")) tests[nt++] = S19Fc0Test{"ssse3", &s19Fc0RowSSSE3};
-        if (s19HasAvx2()) tests[nt++] = S19Fc0Test{"avx2", &s19Fc0TestAVX2};
-        if (s19HasVNNI()) tests[nt++] = S19Fc0Test{"vnni", &s19Fc0TestVNNI};
-#endif
-#if defined(__aarch64__)
-        // hardware check, not s19HasDotprod(): the kernel is tested even under NN_NO_DOTPROD
-        if (s19CpuHasDotprod()) tests[nt++] = S19Fc0Test{"dotprod", &s19Fc0TestDotprod};
-#endif
-        int bad = 0;
-        for (int t = 0; t < nt; ++t) {
-            int64_t mismatches = 0, worst = 0, rows = 0;
-            int8_t w[S19_L]; uint8_t x[S19_L];
-            uint64_t rng = 0x2545F4914F6CDD1DULL;
-            auto next = [&rng]() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
-            // three fixed extremes first (maximal magnitudes, both signs), then random rows
-            for (int pat = 0; pat < 3 + iters; ++pat) {
-                if (pat < 3) {
-                    const int8_t wv = pat == 0 ? 127 : -128;
-                    const uint8_t xv = pat == 1 ? 127 : (pat == 2 ? 127 : 0);
-                    for (int j = 0; j < S19_L; ++j) { w[j] = wv; x[j] = xv; }
-                } else {
-                    for (int j = 0; j < S19_L; ++j) w[j] = (int8_t)(uint8_t)next();
-                    for (int j = 0; j < S19_L; ++j) x[j] = (uint8_t)(next() & 0x7F);
-                }
-                const int32_t ref = s19Fc0Reference(w, x);
-                const int32_t got = tests[t].fn(w, x);
-                ++rows;
-                if (got != ref) {
-                    ++mismatches;
-                    const int64_t d = (got > ref ? (int64_t)got - ref : (int64_t)ref - got);
-                    if (d > worst) worst = d;
-                }
-            }
-            const bool ok = mismatches == 0;
-            if (!ok) ++bad;
-            cout << "fc0 " << tests[t].name << "  rows " << (long long)rows
-                 << "  mismatches " << (long long)mismatches
-                 << "  max|delta| " << (long long)worst << "  " << (ok ? "MATCH" : "MISMATCH") << "\n";
+    static void s19TransformPortable(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
+        for (int j = 0; j < S19_HALF; ++j) {
+            int lo = acc[j], hi = acc[j + S19_HALF];
+            lo = lo < 0 ? 0 : (lo > S19_FT_MAX ? S19_FT_MAX : lo);
+            hi = hi < 0 ? 0 : (hi > S19_FT_MAX ? S19_FT_MAX : hi);
+            out[j] = (uint8_t)((lo * hi) >> 9);
         }
-        {   // the range the dot-product kernel depends on: ((lo*hi) >> 9) with both halves clipped
-            // to [0,255] is at most 127, so a signed byte read cannot change a product. Checked at run
-            // time so that a change to the clip bound cannot quietly break the ARM path only.
-            int worst = 0;
-            for (int a = 0; a <= 255; a += 5)
-                for (int b = 0; b <= 255; b += 5) { const int v = (a * b) >> 9; if (v > worst) worst = v; }
-            if ((255 * 255) >> 9 > worst) worst = (255 * 255) >> 9;
-            cout << "transform max activation " << worst << " (must be <= 127) "
-                 << (worst <= 127 ? "OK" : "TOO LARGE") << "\n";
-        }
-        cout << "first layer in use: " << s19Fc0InUse() << "\n";
-        cout << "RESULT: " << (bad ? "MISMATCH" : "MATCH") << " (" << nt << " kernel(s), "
-             << iters + 3 << " rows each)" << endl;
-        return bad;
     }
-    // The two perspectives' accumulators -> Stockfish's internal units.
-    // The transform is 1024 clamps and multiplies per position, and in the scalar form it was the
-    // second-largest part of an evaluation after fc0. Clamp both halves of the accumulator to
-    // [0,255], multiply and shift, and pack 32 bytes of activations at a time.
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static void s19TransformNeon(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
+        const int16x8_t zero = vdupq_n_s16(0), vmax = vdupq_n_s16(S19_FT_MAX);
+        for (int j = 0; j < S19_HALF; j += 16) {
+            const int16x8_t l0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j), zero), vmax);
+            const int16x8_t l1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + 8), zero), vmax);
+            const int16x8_t h0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF), zero), vmax);
+            const int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
+            const uint16x8_t p0 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0)), 9);
+            const uint16x8_t p1 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1)), 9);
+            vst1q_u8(out + j, vcombine_u8(vmovn_u16(p0), vmovn_u16(p1)));
+        }
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx2")))
     static void s19TransformAVX2(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
@@ -1914,6 +1999,285 @@ namespace NNUE {
         }
     }
 #endif
+
+    // ------------------------------------------------------------------------
+    // sf19kernels: every compiled kernel is checked against independent integer references.
+    // It needs neither a network nor a position. The ARM paths are tested explicitly even when
+    // NN_NO_DOTPROD / NN_NO_NEON select another runtime path; DotProd is only executed if the OS
+    // advertises the instruction. Activations are always [0,127], as the transform guarantees.
+    // ------------------------------------------------------------------------
+    static uint64_t s19TestNext(uint64_t& rng) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng;
+    }
+    static int32_t s19DotReference(const int8_t* w, const uint8_t* x, int k) {
+        int64_t sum = 0;
+        for (int j = 0; j < k; ++j) sum += (int64_t)w[j] * (int64_t)x[j];
+        return (int32_t)sum;
+    }
+    static int16_t s19RowReference(int16_t a, int8_t w, bool add) {
+        int v = (int)a + (add ? (int)w : -(int)w);
+        if (v > 32767) v -= 65536;
+        if (v < -32768) v += 65536;
+        return (int16_t)v;
+    }
+    static uint8_t s19TransformReference(int16_t lo, int16_t hi) {
+        int l = lo < 0 ? 0 : (lo > S19_FT_MAX ? S19_FT_MAX : lo);
+        int h = hi < 0 ? 0 : (hi > S19_FT_MAX ? S19_FT_MAX : hi);
+        return (uint8_t)((l * h) >> 9);
+    }
+    static int64_t s19TestDelta(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
+    static bool s19TestLine(const char* group, const char* name, int64_t cases, int64_t mismatches, int64_t worst) {
+        const bool ok = mismatches == 0;
+        cout << group << ' ' << name << "  cases " << cases << "  mismatches " << mismatches
+             << "  max|delta| " << worst << "  " << (ok ? "MATCH" : "MISMATCH") << '\n';
+        return ok;
+    }
+
+    struct S19Fc0Test {
+        const char* name;
+        int32_t (*fn)(const int8_t* w, const uint8_t* x);
+    };
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static int32_t s19Fc0TestNeon(const int8_t* w, const uint8_t* x) { return s19DotNeon(w, x, S19_L); }
+    static int32_t s19Fc0TestDotprod(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19DotAllDotprod(w, x, &bias, &out, 1, S19_L);
+        return out;
+    }
+#endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static int32_t s19Fc0TestAVX2(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19Fc0AllAVX2(w, x, &bias, &out, 1);
+        return out;
+    }
+    static int32_t s19Fc0TestVNNI(const int8_t* w, const uint8_t* x) {
+        const int32_t bias = 0; int32_t out = 0;
+        s19Fc0AllVNNI(w, x, &bias, &out, 1);
+        return out;
+    }
+#endif
+    static int s19Fc0SelfTest(int iters, int& nt) {
+        S19Fc0Test tests[6]; nt = 0;
+        tests[nt++] = S19Fc0Test{"portable", &s19Fc0Row};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (__builtin_cpu_supports("ssse3")) tests[nt++] = S19Fc0Test{"ssse3", &s19Fc0RowSSSE3};
+        if (s19HasAvx2()) tests[nt++] = S19Fc0Test{"avx2", &s19Fc0TestAVX2};
+        if (s19HasVNNI()) tests[nt++] = S19Fc0Test{"vnni", &s19Fc0TestVNNI};
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        tests[nt++] = S19Fc0Test{"neon", &s19Fc0TestNeon};
+        if (s19CpuHasDotprod()) tests[nt++] = S19Fc0Test{"dotprod", &s19Fc0TestDotprod};
+#endif
+        int bad = 0;
+        for (int t = 0; t < nt; ++t) {
+            int64_t mismatches = 0, worst = 0;
+            int8_t w[S19_L + 1]; uint8_t x[S19_L + 1];
+            uint64_t rng = 0x2545F4914F6CDD1DULL;
+            for (int pat = 0; pat < 3 + iters; ++pat) {
+                if (pat < 3) {
+                    const int8_t wv = pat == 0 ? 127 : -128;
+                    const uint8_t xv = pat == 0 ? 0 : 127;
+                    for (int j = 0; j < S19_L; ++j) { w[j + 1] = wv; x[j + 1] = xv; }
+                } else {
+                    for (int j = 0; j < S19_L; ++j) w[j + 1] = (int8_t)(uint8_t)s19TestNext(rng);
+                    for (int j = 0; j < S19_L; ++j) x[j + 1] = (uint8_t)(s19TestNext(rng) & 0x7F);
+                }
+                const int32_t ref = s19DotReference(w + 1, x + 1, S19_L);
+                const int32_t got = tests[t].fn(w + 1, x + 1);
+                if (got != ref) { ++mismatches; worst = max(worst, s19TestDelta(got, ref)); }
+            }
+            const bool ok = mismatches == 0;
+            if (!ok) ++bad;
+            cout << "fc0 " << tests[t].name << "  rows " << iters + 3 << "  mismatches " << mismatches
+                 << "  max|delta| " << worst << "  " << (ok ? "MATCH" : "MISMATCH") << '\n';
+        }
+        return bad;
+    }
+
+    struct S19RowTest { const char* name; void (*fn)(int16_t*, const int8_t*); bool add; };
+    static int s19RowSelfTest(int iters) {
+        S19RowTest tests[8]; int nt = 0;
+        tests[nt++] = {"portable add", s19RowAddPortable, true};
+        tests[nt++] = {"portable sub", s19RowSubPortable, false};
+#if defined(__SSE2__)
+        tests[nt++] = {"sse2 add", s19RowAdd, true};
+        tests[nt++] = {"sse2 sub", s19RowSub, false};
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        tests[nt++] = {"neon add", s19RowAddNeon, true};
+        tests[nt++] = {"neon sub", s19RowSubNeon, false};
+#endif
+        int bad = 0; const int cases = min(iters, 256) + 3;
+        for (int t = 0; t < nt; ++t) {
+            int64_t mismatches = 0, worst = 0;
+            int16_t a[S19_L + 1], got[S19_L + 1]; int8_t w[S19_L + 1];
+            uint64_t rng = 0x6A09E667F3BCC909ULL;
+            for (int pat = 0; pat < cases; ++pat) {
+                for (int j = 0; j < S19_L; ++j) {
+                    if (pat == 0) { a[j + 1] = 32767; w[j + 1] = 127; }
+                    else if (pat == 1) { a[j + 1] = -32768; w[j + 1] = -128; }
+                    else if (pat == 2) { a[j + 1] = (j & 1) ? -32768 : 32767; w[j + 1] = (j & 1) ? 127 : -128; }
+                    else { a[j + 1] = (int16_t)s19TestNext(rng); w[j + 1] = (int8_t)s19TestNext(rng); }
+                }
+                memcpy(got, a, sizeof(a)); tests[t].fn(got + 1, w + 1);
+                for (int j = 0; j < S19_L; ++j) {
+                    const int16_t ref = s19RowReference(a[j + 1], w[j + 1], tests[t].add);
+                    if (got[j + 1] != ref) { ++mismatches; worst = max(worst, s19TestDelta(got[j + 1], ref)); }
+                }
+            }
+            if (!s19TestLine("row", tests[t].name, cases, mismatches, worst)) ++bad;
+        }
+        return bad;
+    }
+
+    struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int); };
+    static int s19BatchSelfTest(int iters) {
+        S19BatchTest tests[6]; int nt = 0;
+        tests[nt++] = {"portable", s19ApplyRowsPortable};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) tests[nt++] = {"avx2", s19ApplyRowsAVX2};
+        if (s19HasVNNI()) tests[nt++] = {"vnni", s19ApplyRowsAVX512};
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        tests[nt++] = {"neon", s19ApplyRowsNeon};
+#endif
+        tests[nt++] = {"active", s19ApplyRows};
+        const int n = 64, cases = min(iters, 32) + 3;
+        int bad = 0;
+        for (int t = 0; t < nt; ++t) {
+            int64_t mismatches = 0, worst = 0;
+            int16_t initial[3][S19_L], got[3][S19_L], ref[3][S19_L];
+            vector<int8_t> weights((size_t)n * S19_L);
+            const int8_t* rows[n]; int16_t* accs[n]; uint8_t add[n]; int which[n];
+            uint64_t rng = 0xBB67AE8584CAA73BULL;
+            for (int pat = 0; pat < cases; ++pat) {
+                for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
+                    initial[p][j] = pat == 0 ? 32767 : (pat == 1 ? -32768 : (int16_t)s19TestNext(rng));
+                for (int i = 0; i < n; ++i) {
+                    which[i] = i < 12 ? 0 : (i < 13 ? 1 : (i < 28 ? 0 : (i < 29 ? 2 : (i < 45 ? 2 : 1))));
+                    rows[i] = weights.data() + (size_t)i * S19_L; add[i] = (i % 3) != 1;
+                    for (int j = 0; j < S19_L; ++j) weights[(size_t)i * S19_L + j] =
+                        pat == 0 ? 127 : (pat == 1 ? -128 : (int8_t)s19TestNext(rng));
+                }
+                memcpy(got, initial, sizeof(got)); memcpy(ref, initial, sizeof(ref));
+                for (int i = 0; i < n; ++i) accs[i] = got[which[i]];
+                tests[t].fn(accs, rows, add, n);
+                for (int i = 0; i < n; ++i) for (int j = 0; j < S19_L; ++j)
+                    ref[which[i]][j] = s19RowReference(ref[which[i]][j], rows[i][j], add[i]);
+                for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
+                    if (got[p][j] != ref[p][j]) { ++mismatches; worst = max(worst, s19TestDelta(got[p][j], ref[p][j])); }
+            }
+            if (!s19TestLine("batch", tests[t].name, cases, mismatches, worst)) ++bad;
+        }
+        return bad;
+    }
+
+    struct S19TransformTest { const char* name; void (*fn)(const int16_t*, uint8_t*); };
+    static int s19TransformSelfTest(int iters) {
+        S19TransformTest tests[4]; int nt = 0;
+        tests[nt++] = {"portable", s19TransformPortable};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) tests[nt++] = {"avx2", s19TransformAVX2};
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        tests[nt++] = {"neon", s19TransformNeon};
+#endif
+        const int cases = min(iters, 256) + 3; int bad = 0;
+        for (int t = 0; t < nt; ++t) {
+            int64_t mismatches = 0, worst = 0;
+            int16_t acc[S19_L + 1]; uint8_t got[S19_HALF + 1];
+            uint64_t rng = 0x3C6EF372FE94F82BULL;
+            for (int pat = 0; pat < cases; ++pat) {
+                for (int j = 0; j < S19_L; ++j) {
+                    if (pat == 0) acc[j + 1] = -32768;
+                    else if (pat == 1) acc[j + 1] = 32767;
+                    else if (pat == 2) { static const int16_t edges[] = {-1, 0, 1, 254, 255, 256, 32767}; acc[j + 1] = edges[j % 7]; }
+                    else acc[j + 1] = (int16_t)s19TestNext(rng);
+                }
+                tests[t].fn(acc + 1, got + 1);
+                for (int j = 0; j < S19_HALF; ++j) {
+                    const uint8_t ref = s19TransformReference(acc[j + 1], acc[j + 1 + S19_HALF]);
+                    if (got[j + 1] != ref) { ++mismatches; worst = max(worst, s19TestDelta(got[j + 1], ref)); }
+                }
+            }
+            if (!s19TestLine("transform", tests[t].name, cases, mismatches, worst)) ++bad;
+        }
+        int worst = 0;
+        for (int a = 0; a <= 255; a += 5) for (int b = 0; b <= 255; b += 5)
+            worst = max(worst, (a * b) >> 9);
+        worst = max(worst, (255 * 255) >> 9);
+        const bool rangeOk = worst <= 127;
+        cout << "transform max activation " << worst << " (must be <= 127) " << (rangeOk ? "OK" : "TOO LARGE") << '\n';
+        if (!rangeOk) ++bad;
+        return bad;
+    }
+
+    struct S19DenseTest { const char* name; void (*fn)(const int8_t*, const uint8_t*, const int32_t*, int32_t*, int, int); };
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static void s19Fc0AllAVX2Test(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
+        if (k == S19_L) s19Fc0AllAVX2(w, x, bias, out, n);
+    }
+    static void s19Fc0AllVNNITest(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
+        if (k == S19_L) s19Fc0AllVNNI(w, x, bias, out, n);
+    }
+#endif
+    static int s19DenseSelfTest(int iters) {
+        const int ks[] = {S19_L, 2 * S19_L2, 2 * S19_L2 + 2 * S19_L3};
+        const int ns[] = {3, S19_L3, 1};
+        const char* names[] = {"fc0-all", "fc1", "fc2"};
+        int bad = 0;
+        for (int layer = 0; layer < 3; ++layer) {
+            const int k = ks[layer], n = ns[layer], cases = min(iters, layer == 0 ? 16 : 64) + 3;
+            S19DenseTest tests[6]; int nt = 0;
+            tests[nt++] = {"portable", s19DotAllPortable};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (layer == 0) {
+                if (s19HasAvx2()) tests[nt++] = {"avx2", s19Fc0AllAVX2Test};
+                if (s19HasVNNI()) tests[nt++] = {"vnni", s19Fc0AllVNNITest};
+            } else if (s19HasVNNI()) tests[nt++] = {"vnni", s19Fc1AllVNNI};
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            tests[nt++] = {"neon", s19DotAllNeon};
+            if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19DotAllDotprod};
+#endif
+            for (int t = 0; t < nt; ++t) {
+                int64_t mismatches = 0, worst = 0;
+                vector<int8_t> w((size_t)n * k + 1); vector<uint8_t> x(k + 1);
+                vector<int32_t> bias(n), got(n);
+                uint64_t rng = 0xA0761D6478BD642FULL + layer * 97 + t;
+                for (int pat = 0; pat < cases; ++pat) {
+                    for (int j = 0; j < n * k; ++j) w[j + 1] = pat == 0 ? 127 : (pat == 1 ? -128 : (int8_t)s19TestNext(rng));
+                    for (int j = 0; j < k; ++j) x[j + 1] = pat == 0 ? 0 : (pat == 1 ? 127 : (uint8_t)(s19TestNext(rng) & 0x7F));
+                    for (int o = 0; o < n; ++o) bias[o] = (int32_t)(s19TestNext(rng) % 200001) - 100000;
+                    tests[t].fn(w.data() + 1, x.data() + 1, bias.data(), got.data(), n, k);
+                    for (int o = 0; o < n; ++o) {
+                        const int32_t ref = bias[o] + s19DotReference(w.data() + 1 + (size_t)o * k, x.data() + 1, k);
+                        if (got[o] != ref) { ++mismatches; worst = max(worst, s19TestDelta(got[o], ref)); }
+                    }
+                }
+                if (!s19TestLine(names[layer], tests[t].name, cases, mismatches, worst)) ++bad;
+            }
+        }
+        return bad;
+    }
+
+    static int s19KernelsSelfTest(int iters) {
+        int nt = 0, bad = 0;
+        bad += s19Fc0SelfTest(iters, nt);
+        bad += s19RowSelfTest(iters);
+        bad += s19BatchSelfTest(iters);
+        bad += s19TransformSelfTest(iters);
+        bad += s19DenseSelfTest(iters);
+        cout << "row kernel in use: " << s19RowInUse() << '\n';
+        cout << "row batch in use: " << s19BatchInUse() << '\n';
+        cout << "transform in use: " << s19TransformInUse() << '\n';
+        cout << "first layer in use: " << s19Fc0InUse() << '\n';
+        cout << "dense layers in use: " << s19DenseInUse() << '\n';
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        cout << "dotprod hardware: " << (s19CpuHasDotprod() ? "yes" : "no (kernel skipped)") << '\n';
+#endif
+        cout << "RESULT: " << (bad ? "MISMATCH" : "MATCH") << " (" << nt << " fc0 kernel(s), "
+             << iters + 3 << " rows each; row, batch, transform, fc1 and fc2 tested)" << endl;
+        return bad;
+    }
+
+    // The two perspectives' accumulators -> Stockfish's internal units.
     static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1) {
         // The transformed feature vector is ordered side-to-move first, so the two halves of the
         // accumulator have to follow the side to move, not the colour indexing used for features.
@@ -1922,15 +2286,11 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasAvx2()) { s19TransformAVX2(accs[0], x); s19TransformAVX2(accs[1], x + S19_HALF); }
         else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) { s19TransformNeon(accs[0], x); s19TransformNeon(accs[1], x + S19_HALF); }
+        else
 #endif
-        for (int p = 0; p < 2; ++p) {
-            for (int j = 0; j < S19_HALF; ++j) {
-                int lo = accs[p][j], hi = accs[p][j + S19_HALF];
-                lo = lo < 0 ? 0 : (lo > S19_FT_MAX ? S19_FT_MAX : lo);
-                hi = hi < 0 ? 0 : (hi > S19_FT_MAX ? S19_FT_MAX : hi);
-                x[p * S19_HALF + j] = (uint8_t)((lo * hi) >> 9);
-            }
-        }
+        { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
         const S19Stack* st = &s19->stacks[s19->layerStack[s19RawStack(b)]];
 
         int32_t l0[S19_L2];
@@ -1946,13 +2306,12 @@ namespace NNUE {
             const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
             l0[o] = st->fc0b[o] + dot;
         }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19HasDotprod()) s19DotAllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+        else if (s19UseNeon()) s19DotAllNeon(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
+        else s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
 #else
-#if defined(__aarch64__)
-        if (s19HasDotprod()) {
-            s19Fc0AllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2);
-        } else
-#endif
-        for (int o = 0; o < S19_L2; ++o) l0[o] = st->fc0b[o] + s19Fc0Row(&st->fc0w[o * S19_L], x);
+        s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
 #endif
         uint8_t sq0[S19_L2], cl0[S19_L2];
         for (int i = 0; i < S19_L2; ++i) {
@@ -1969,13 +2328,12 @@ namespace NNUE {
         if (s19HasVNNI())
             s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
         else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+        else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+        else
 #endif
-        for (int o = 0; o < S19_L3; ++o) {
-            const int8_t* NN_RESTRICT row = &st->fc1w[o * 2 * S19_L2];
-            int32_t sum = st->fc1b[o];
-            for (int j = 0; j < 2 * S19_L2; ++j) sum += (int32_t)row[j] * (int32_t)in1[j];
-            l1[o] = sum;
-        }
+        s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
         uint8_t sq1[S19_L3], cl1[S19_L3];
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
@@ -1995,8 +2353,12 @@ namespace NNUE {
             s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
             fc2 = st->fc2b + out1;
         } else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19HasDotprod()) s19DotAllDotprod(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+        else if (s19UseNeon()) s19DotAllNeon(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+        else
 #endif
-        for (int j = 0; j < 2 * S19_L2 + 2 * S19_L3; ++j) fc2 += (int32_t)st->fc2w[j] * (int32_t)in2[j];
+        fc2 += s19DotPortable(st->fc2w, in2, 2 * S19_L2 + 2 * S19_L3);
         const int32_t fwdOut = fc2 + (l0[S19_L2 - 2] - l0[S19_L2 - 1]);   // skip term
         constexpr int64_t multiplier = 600;
         constexpr int64_t denominator = (int64_t)S19_HIDDEN_ONE * (1 << 6) * 2;
@@ -5568,12 +5930,12 @@ int s19SpeedMain(char* argv[]) {
 }
 
 // "sf19kernels" mode:  ./engine sf19kernels [rows]
-// Runs the first-layer kernels against the reference; needs no network and no position.
+// Tests row add/sub, register batches, transform and all dense kernels; needs no network or position.
 int s19KernelsMain(char* argv[]) {
     int iters = 2048;
     if (argv[2] && isdigit((unsigned char)argv[2][0])) iters = atoi(argv[2]);
     if (iters < 1) iters = 1;
-    return NNUE::s19Fc0SelfTest(iters) == 0 ? 0 : 1;
+    return NNUE::s19KernelsSelfTest(iters) == 0 ? 0 : 1;
 }
 
 // "bench" mode:  ./engine bench [depth]
