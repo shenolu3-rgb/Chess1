@@ -3062,6 +3062,44 @@ static inline size_t ttBucketBase(uint64_t key) {
     return i & ~(size_t)(TT_BUCKET - 1);                        // base is always even, so base + 1 is in range
 }
 
+// ---- how much memory the machine can actually spare -----------------------------------------------
+// Android does not fail a large allocation the way a desktop does: the pages are handed out, and the
+// low-memory killer then kills every app on the device as soon as the search touches them (a Hash of
+// 4096 on a 3 GB tablet does exactly that, twice). So where the kernel publishes MemAvailable -- the
+// amount it can give out without swapping -- the requested Hash is clamped to a fraction of it.
+//
+// A quarter of MemAvailable: that number already counts reclaimable page cache, so it is an
+// optimistic figure, and the table is touched in a search pattern that keeps little of it hot. A
+// quarter leaves three quarters for the kernel, the other apps on the device, the network file and
+// the search stacks, while still permitting 300-450 MB on a 3 GB tablet -- three to four times the
+// 96 MB default, and far more than a Threads 1-2 search can use. CHESS_MEMINFO points the reader at
+// another path, which is how the clamp is tested without a tablet.
+const int HASH_CAP_DIVISOR = 4;
+static const char* meminfoPath() {
+    const char* p = getenv("CHESS_MEMINFO");
+    return (p && *p) ? p : "/proc/meminfo";
+}
+// MemAvailable in MB, or -1 where there is no such number (non-Linux, unreadable file, no entry).
+static long long memAvailableMB() {
+    ifstream f(meminfoPath());
+    if (!f) return -1;
+    string line;
+    while (getline(f, line)) {
+        if (line.compare(0, 13, "MemAvailable:") == 0) {          // "MemAvailable:   1234567 kB"
+            long long kb = atoll(line.c_str() + 13);
+            if (kb > 0) return kb / 1024;
+        }
+    }
+    return -1;
+}
+// The largest Hash this machine should be handed, in MB; 0 means "no opinion, do not cap".
+static int hashCapMB(long long availableMB) {
+    if (availableMB <= 0) return 0;
+    long long cap = availableMB / HASH_CAP_DIVISOR;
+    if (cap < 1) cap = 1;
+    return (int)cap;
+}
+
 void ttResize(size_t mb) {
     size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
     if (entries < 1024) entries = 1024;
@@ -3079,7 +3117,22 @@ void ttResize(size_t mb) {
 // sizing just removed, only in the reporting.
 inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry) + (1ULL << 19)) >> 20); }
 // Entry points other than main() (and any harness including this file) get the default size lazily.
-inline void ttEnsure() { if (TT.empty()) ttResize(TT_DEFAULT_MB); }
+inline void ttEnsure() {
+    if (!TT.empty()) return;
+    size_t mb = TT_DEFAULT_MB;
+    const long long available = memAvailableMB();       // the default is small, but it too must fit
+    const int cap = hashCapMB(available);
+    if (cap > 0 && (long long)mb > cap) {
+        static bool told = false;
+        if (!told) {
+            told = true;
+            cout << "info string Hash capped to " << cap << " MB (requested " << mb
+                 << " MB, available " << available << " MB)" << endl;
+        }
+        mb = (size_t)cap;
+    }
+    ttResize(mb);
+}
 
 // What a stored entry depends on: repetition hashes must not include the rule-50 clock, and the
 // score hardly does either.  Every node already knows its own clock, and a 50-move draw is detected
@@ -4853,6 +4906,17 @@ void uciLoop(string pending = "") {
         } else if (token == "isready") {
             ttEnsure();
             cout << "readyok" << endl;
+        } else if (token == "memcap") {
+            // Diagnostic only: reports what the Hash cap would do. Allocates nothing.
+            const long long available = memAvailableMB();
+            const int cap = hashCapMB(available);
+            if (available <= 0)
+                cout << "info string memcap: " << meminfoPath()
+                     << " has no readable MemAvailable: no Hash cap on this platform" << endl;
+            else
+                cout << "info string memcap: MemAvailable " << available << " MB, Hash cap " << cap
+                     << " MB (" << (100 / HASH_CAP_DIVISOR) << "% of MemAvailable), Hash now "
+                     << ttSizeMB() << " MB; this command allocates nothing" << endl;
         } else if (token == "ucinewgame") {
             ++historyEpoch;
             searchAge = 0;                       // entries are all invalidated below; restart the age counter too
@@ -4893,6 +4957,13 @@ void uciLoop(string pending = "") {
             if (name == "Hash") {
                 long long mb = (long long)TT_DEFAULT_MB;
                 try { mb = max(1LL, min(4096LL, stoll(value))); } catch (...) {}
+                const long long available = memAvailableMB();
+                const int cap = hashCapMB(available);
+                if (cap > 0 && mb > cap) {
+                    cout << "info string Hash capped to " << cap << " MB (requested " << mb
+                         << " MB, available " << available << " MB)" << endl;
+                    mb = cap;
+                }
                 try { ttResize((size_t)mb); cout << "info string Hash set to " << ttSizeMB() << " MB" << endl; }
                 catch (const std::exception&) { cout << "info string Hash allocation failed, keeping " << ttSizeMB() << " MB" << endl; }
             } else if (name == "Threads") {

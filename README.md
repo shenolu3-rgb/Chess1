@@ -22,6 +22,37 @@ forces the portable first layer (see below), and `NN_PREFETCH_LINES=4|8|16` sets
 lines of each weight row the accumulator row batches prefetch — 4 is the default and the value that
 measured best on x86, 16 prefetches the whole 1 KB row.
 
+## Memory: the Hash cap
+
+On Linux and Android the requested `Hash` is clamped to 25% of `MemAvailable` from `/proc/meminfo`,
+and one line says so:
+
+```
+info string Hash capped to 448 MB (requested 4096 MB, available 1793 MB)
+```
+
+The reason: Android does not fail a too-large allocation. It hands out the pages and then the
+low-memory killer kills every app on the device when the search touches them, so `Hash 4096` on a
+3 GB tablet takes the tablet down instead of printing an allocation error. A quarter of
+`MemAvailable` is deliberate -- that number already counts reclaimable page cache, so it is
+optimistic, and the table is touched in a search pattern that keeps little of it hot; a quarter
+leaves the rest for the kernel, the other apps, the network file and the search stacks, and still
+allows 300-450 MB on a 3 GB tablet, three to four times the 96 MB default. Nothing changes for a
+request below the cap (`Hash 1`, `Hash 64` and `Hash 96` are unaffected on any machine with 384 MB
+free), and nothing changes at all where the file cannot be read or on other platforms -- there the
+engine behaves exactly as before and an allocation failure is reported as before.
+
+`memcap` reports what the cap would do and allocates nothing, which is the way to check the logic on
+a device without risking the device:
+
+```
+$ printf 'uci\nmemcap\nquit\n' | ./engine_nnueSF | grep memcap
+info string memcap: MemAvailable 1793 MB, Hash cap 448 MB (25% of MemAvailable), Hash now 96 MB; this command allocates nothing
+```
+
+`CHESS_MEMINFO=<path>` points the reader at another file, which is how the clamp is tested with
+synthetic values.
+
 ## Running the suite
 
 ```
