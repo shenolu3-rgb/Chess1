@@ -576,6 +576,7 @@ namespace NNUE {
     static constexpr int S19_L = 1024;                  // feature transformer width
     static constexpr int S19_HALF = S19_L / 2;
     static constexpr int S19_L2 = 32, S19_L3 = 32;      // first and second hidden layers
+    static constexpr int S19_FC0_GROUPS = S19_L / 4, S19_FC0_PACKED_GROUP = S19_L2 * 4;
     static constexpr int S19_THREATS = 59808;
     static constexpr int S19_PAIRS = 4560;
     static constexpr int S19_PAIR_BASE = S19_THREATS;   // pairs are indexed right after the threats
@@ -603,6 +604,7 @@ namespace NNUE {
         int layerStack[S19_RAW_STACKS];     // raw stack -> stored stack
         int storedStacks;
         S19Stack* stacks = nullptr;
+        int8_t* fc0SparseW = nullptr;  // [stored stack][256 groups][32 outputs][4 bytes], for ARM sparse
 
         S19Net() = default;
         S19Net(const S19Net&) = delete;
@@ -612,12 +614,38 @@ namespace NNUE {
             delete[] pairW;
             delete[] psqW;
             delete[] stacks;
+            delete[] fc0SparseW;
         }
     };
     static unique_ptr<S19Net> s19;
     static bool isSf19 = false;
     static thread_local uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0,
                 s19StatMoves = 0, s19StatRows = 0;
+
+    // Pack four bytes per output for each aligned input group. Each 16-byte vector then contains
+    // four outputs, so ARM DotProd can accumulate four outputs in parallel for one nonzero group.
+    static void s19PackFc0(const int8_t* rowMajor, int8_t* packed) {
+        for (int g = 0; g < S19_FC0_GROUPS; ++g) for (int o = 0; o < S19_L2; ++o)
+            memcpy(packed + g * S19_FC0_PACKED_GROUP + o * 4, rowMajor + o * S19_L + g * 4, 4);
+    }
+    enum S19Fc0SparseMode { S19Fc0SparseAuto, S19Fc0SparseOn, S19Fc0SparseOff };
+    static S19Fc0SparseMode s19Fc0SparseMode = S19Fc0SparseAuto;
+    static int s19Fc0SparseMin = 64;  // 25% zero groups; dense fallback below this threshold
+    static void s19InitFc0Sparse() {
+        const char* v = getenv("NN_FC0_SPARSE");
+        if (v && *v) {
+            if (strcmp(v, "auto") == 0) s19Fc0SparseMode = S19Fc0SparseAuto;
+            else if (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "sparse") == 0) s19Fc0SparseMode = S19Fc0SparseOn;
+            else if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "dense") == 0) s19Fc0SparseMode = S19Fc0SparseOff;
+            else cerr << "info string NN_FC0_SPARSE=" << v << " ignored (auto, 1 or 0)" << endl;
+        }
+        v = getenv("NN_FC0_SPARSE_MIN");
+        if (v && *v) {
+            const int n = atoi(v);
+            if (n >= 0 && n <= S19_FC0_GROUPS) s19Fc0SparseMin = n;
+            else cerr << "info string NN_FC0_SPARSE_MIN=" << v << " ignored (0..256)" << endl;
+        }
+    }
 
     // AArch64 always has NEON, but keep an explicit portable escape hatch for testing and A/B runs.
     // NN_NO_DOTPROD only disables the optional dot-product extension, not plain NEON.
@@ -914,6 +942,9 @@ namespace NNUE {
                 return false;
             }
         }
+        n->fc0SparseW = new int8_t[(size_t)n->storedStacks * S19_L2 * S19_L];
+        for (int s = 0; s < n->storedStacks; ++s)
+            s19PackFc0(n->stacks[s].fc0w, n->fc0SparseW + (size_t)s * S19_L2 * S19_L);
         if (fgetc(f) != EOF || ferror(f) || second) {
             err = "trailing bytes after the last layer stack";
             return false;
@@ -2208,6 +2239,133 @@ namespace NNUE {
         return ok;
     }
 #endif
+    // Scan once, then share the nonzero group list across all 32 outputs. The branchless store
+    // keeps the 36.8%-zero search distribution from turning into 256 unpredictable branches.
+    static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+        int n = 0;
+        for (int g = 0; g < S19_FC0_GROUPS; ++g) {
+            uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
+            groups[n] = (uint8_t)g;
+            n += v != 0;
+        }
+        return n;
+    }
+    static void s19Fc0SparsePortable(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                      int32_t* out, const uint8_t* groups, int n) {
+        for (int o = 0; o < S19_L2; ++o) out[o] = bias[o];
+        for (int i = 0; i < n; ++i) {
+            const int g = groups[i];
+            const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
+            for (int o = 0; o < S19_L2; ++o) for (int k = 0; k < 4; ++k)
+                out[o] += (int32_t)w[o * 4 + k] * (int32_t)x[g * 4 + k];
+        }
+    }
+    // Independent row-major sparse reference: it does not use the packed layout or group list.
+    static void s19Fc0SparseReference(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out) {
+        for (int o = 0; o < S19_L2; ++o) {
+            int32_t sum = bias[o];
+            for (int g = 0; g < S19_FC0_GROUPS; ++g) {
+                const int j = g * 4;
+                if (!(x[j] | x[j + 1] | x[j + 2] | x[j + 3])) continue;
+                for (int k = 0; k < 4; ++k) sum += (int32_t)w[o * S19_L + j + k] * (int32_t)x[j + k];
+            }
+            out[o] = sum;
+        }
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static inline int32x4_t s19Fc0SparseNeonBlock(int32x4_t acc, const int8_t* w, int8x16_t x) {
+        const int8x16_t weights = vld1q_s8(w);
+        const int16x8_t lo = vmull_s8(vget_low_s8(weights), vget_low_s8(x));
+        const int16x8_t hi = vmull_high_s8(weights, x);
+        const int16x8_t pairs = vpaddq_s16(lo, hi);  // each pair <= 32512, so int16 is safe
+        return vaddq_s32(acc, vpaddq_s32(vmovl_s16(vget_low_s16(pairs)), vmovl_s16(vget_high_s16(pairs))));
+    }
+    static void s19Fc0SparseNeon(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                 int32_t* out, const uint8_t* groups, int n) {
+        int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+        int32x4_t a4 = vdupq_n_s32(0), a5 = vdupq_n_s32(0), a6 = vdupq_n_s32(0), a7 = vdupq_n_s32(0);
+        for (int i = 0; i < n; ++i) {
+            const int g = groups[i]; uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
+            const int8x16_t xv = vreinterpretq_s8_u32(vdupq_n_u32(v));
+            const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
+            a0 = s19Fc0SparseNeonBlock(a0, w, xv);       a1 = s19Fc0SparseNeonBlock(a1, w + 16, xv);
+            a2 = s19Fc0SparseNeonBlock(a2, w + 32, xv);  a3 = s19Fc0SparseNeonBlock(a3, w + 48, xv);
+            a4 = s19Fc0SparseNeonBlock(a4, w + 64, xv);  a5 = s19Fc0SparseNeonBlock(a5, w + 80, xv);
+            a6 = s19Fc0SparseNeonBlock(a6, w + 96, xv);  a7 = s19Fc0SparseNeonBlock(a7, w + 112, xv);
+        }
+        vst1q_s32(out,      vaddq_s32(a0, vld1q_s32(bias)));
+        vst1q_s32(out + 4,  vaddq_s32(a1, vld1q_s32(bias + 4)));
+        vst1q_s32(out + 8,  vaddq_s32(a2, vld1q_s32(bias + 8)));
+        vst1q_s32(out + 12, vaddq_s32(a3, vld1q_s32(bias + 12)));
+        vst1q_s32(out + 16, vaddq_s32(a4, vld1q_s32(bias + 16)));
+        vst1q_s32(out + 20, vaddq_s32(a5, vld1q_s32(bias + 20)));
+        vst1q_s32(out + 24, vaddq_s32(a6, vld1q_s32(bias + 24)));
+        vst1q_s32(out + 28, vaddq_s32(a7, vld1q_s32(bias + 28)));
+    }
+    __attribute__((target("+dotprod")))
+    static void s19Fc0SparseDotprod(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                    int32_t* out, const uint8_t* groups, int n) {
+        int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
+        int32x4_t a4 = vdupq_n_s32(0), a5 = vdupq_n_s32(0), a6 = vdupq_n_s32(0), a7 = vdupq_n_s32(0);
+        for (int i = 0; i < n; ++i) {
+            const int g = groups[i]; uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
+            const int8x16_t xv = vreinterpretq_s8_u32(vdupq_n_u32(v));
+            const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
+            a0 = vdotq_s32(a0, vld1q_s8(w), xv);       a1 = vdotq_s32(a1, vld1q_s8(w + 16), xv);
+            a2 = vdotq_s32(a2, vld1q_s8(w + 32), xv);  a3 = vdotq_s32(a3, vld1q_s8(w + 48), xv);
+            a4 = vdotq_s32(a4, vld1q_s8(w + 64), xv);  a5 = vdotq_s32(a5, vld1q_s8(w + 80), xv);
+            a6 = vdotq_s32(a6, vld1q_s8(w + 96), xv);  a7 = vdotq_s32(a7, vld1q_s8(w + 112), xv);
+        }
+        vst1q_s32(out,      vaddq_s32(a0, vld1q_s32(bias)));
+        vst1q_s32(out + 4,  vaddq_s32(a1, vld1q_s32(bias + 4)));
+        vst1q_s32(out + 8,  vaddq_s32(a2, vld1q_s32(bias + 8)));
+        vst1q_s32(out + 12, vaddq_s32(a3, vld1q_s32(bias + 12)));
+        vst1q_s32(out + 16, vaddq_s32(a4, vld1q_s32(bias + 16)));
+        vst1q_s32(out + 20, vaddq_s32(a5, vld1q_s32(bias + 20)));
+        vst1q_s32(out + 24, vaddq_s32(a6, vld1q_s32(bias + 24)));
+        vst1q_s32(out + 28, vaddq_s32(a7, vld1q_s32(bias + 28)));
+    }
+#endif
+    static void s19Fc0Dense(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        const int v = s19Fc0Variant();
+        if (s19HasVNNI()) s19Fc0AllVNNI(w, x, bias, out, S19_L2);
+        else if (v == 2) s19Fc0AllAVX2(w, x, bias, out, S19_L2);
+        else for (int o = 0; o < S19_L2; ++o) {
+            const int8_t* row = w + o * S19_L;
+            out[o] = bias[o] + (v == 1 ? s19Fc0RowSSSE3(row, x) : s19DotPortable(row, x, S19_L));
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19HasDotprod()) s19DotAllDotprod(w, x, bias, out, S19_L2, S19_L);
+        else if (s19UseNeon()) s19DotAllNeon(w, x, bias, out, S19_L2, S19_L);
+        else s19DotAllPortable(w, x, bias, out, S19_L2, S19_L);
+#else
+        s19DotAllPortable(w, x, bias, out, S19_L2, S19_L);
+#endif
+    }
+    static void s19Fc0SparsePacked(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                    int32_t* out, const uint8_t* groups, int n) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19HasDotprod()) { s19Fc0SparseDotprod(packed, x, bias, out, groups, n); return; }
+        if (s19UseNeon()) { s19Fc0SparseNeon(packed, x, bias, out, groups, n); return; }
+#endif
+        s19Fc0SparsePortable(packed, x, bias, out, groups, n);
+    }
+    static void s19Fc0All(const int8_t* rowMajor, const int8_t* packed, const uint8_t* x,
+                          const int32_t* bias, int32_t* out) {
+        bool trySparse = s19Fc0SparseMode == S19Fc0SparseOn;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19Fc0SparseMode == S19Fc0SparseAuto && s19UseNeon()) trySparse = true;
+#endif
+        if (trySparse && packed) {
+            uint8_t groups[S19_FC0_GROUPS];
+            const int n = s19Fc0NonzeroGroups(x, groups);
+            if (s19Fc0SparseMode == S19Fc0SparseOn || S19_FC0_GROUPS - n >= s19Fc0SparseMin) {
+                s19Fc0SparsePacked(packed, x, bias, out, groups, n); return;
+            }
+        }
+        s19Fc0Dense(rowMajor, x, bias, out);
+    }
     // Name of the kernel the first layer will actually use, for the self-test report.
     static const char* s19Fc0InUse() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -2309,6 +2467,9 @@ namespace NNUE {
              << 100.0 * s.zeroBytes / (s.evals * S19_L) << "%)\n";
         cout << "  zero groups/eval: min " << s.minimum << ", p10 " << percentile(10) << ", median " << percentile(50)
              << ", p90 " << percentile(90) << ", max " << s.maximum << "; all-zero evals " << s.histogram[S19_L / 4] << '\n';
+        uint64_t eligible = 0; for (int i = 64; i <= S19_L / 4; ++i) eligible += s.histogram[i];
+        cout << "  evaluations with >=64 zero groups: " << eligible << " / " << s.evals << " ("
+             << 100.0 * eligible / s.evals << "%)\n";
         cout << "  zero runs: " << s.runs << ", average " << (s.runs ? (double)s.zero4 / s.runs : 0.0)
              << " groups, longest " << s.longest << '\n';
     }
@@ -2449,6 +2610,68 @@ namespace NNUE {
             cout << "fc0 " << tests[t].name << "  rows " << iters + 3 << "  mismatches " << mismatches
                  << "  max|delta| " << worst << "  " << (ok ? "MATCH" : "MISMATCH") << '\n';
         }
+        return bad;
+    }
+
+    struct S19SparseTest { const char* name; void (*fn)(const int8_t*, const uint8_t*, const int32_t*, int32_t*, const uint8_t*, int); };
+    static int s19Fc0SparseSelfTest(int iters) {
+        S19SparseTest tests[4]; int nt = 0;
+        tests[nt++] = {"portable packed", s19Fc0SparsePortable};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        tests[nt++] = {"neon", s19Fc0SparseNeon};
+        if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19Fc0SparseDotprod};
+#endif
+        const int cases = min(iters, 32) + 6;
+        vector<int8_t> w((size_t)S19_L2 * S19_L + 1), packed((size_t)S19_L2 * S19_L + 1);
+        vector<uint8_t> x(S19_L + 1);
+        int32_t bias[S19_L2 + 1], ref[S19_L2 + 1], rowRef[S19_L2 + 1], got[S19_L2 + 1];
+        uint8_t groups[S19_FC0_GROUPS];
+        int64_t mismatch[4]{}, worst[4]{}; int64_t refMismatch = 0, refWorst = 0, groupMismatch = 0;
+        uint64_t rng = 0xD1B54A32D192ED03ULL;
+        for (int pat = 0; pat < cases; ++pat) {
+            for (int j = 0; j < S19_L2 * S19_L; ++j)
+                w[j + 1] = pat < 2 ? (j & 1 ? -128 : 127) : (int8_t)(uint8_t)s19TestNext(rng);
+            for (int o = 0; o < S19_L2; ++o) bias[o + 1] = (int32_t)(s19TestNext(rng) % 200001) - 100000;
+            for (int g = 0; g < S19_FC0_GROUPS; ++g) {
+                bool zero = false;
+                if (pat == 0) zero = true;
+                else if (pat == 2) zero = (g & 1) == 0;
+                else if (pat == 3) zero = (g % 16) < 8;
+                else if (pat == 4) zero = g != S19_FC0_GROUPS - 1;
+                else if (pat == 5) zero = g != 0 && g != S19_FC0_GROUPS - 1;
+                else if (pat >= 6) zero = (s19TestNext(rng) % 100) < 37;
+                for (int k = 0; k < 4; ++k) {
+                    if (zero) x[g * 4 + k + 1] = 0;
+                    else if (pat == 1) x[g * 4 + k + 1] = 127;
+                    else if (pat == 2) x[g * 4 + k + 1] = k == 0 ? 127 : (k == 2 ? 0 : 1);
+                    else x[g * 4 + k + 1] = (uint8_t)(s19TestNext(rng) & 127);
+                }
+            }
+            s19PackFc0(w.data() + 1, packed.data() + 1);
+            int expectedN = 0; uint8_t expected[S19_FC0_GROUPS];
+            for (int g = 0; g < S19_FC0_GROUPS; ++g) {
+                const int j = g * 4 + 1;
+                if (x[j] | x[j + 1] | x[j + 2] | x[j + 3]) expected[expectedN++] = (uint8_t)g;
+            }
+            const int n = s19Fc0NonzeroGroups(x.data() + 1, groups);
+            if (n != expectedN || memcmp(groups, expected, (size_t)n)) ++groupMismatch;
+            s19DotAllPortable(w.data() + 1, x.data() + 1, bias + 1, ref + 1, S19_L2, S19_L);
+            s19Fc0SparseReference(w.data() + 1, x.data() + 1, bias + 1, rowRef + 1);
+            for (int o = 0; o < S19_L2; ++o) if (rowRef[o + 1] != ref[o + 1]) {
+                ++refMismatch; refWorst = max(refWorst, s19TestDelta(rowRef[o + 1], ref[o + 1]));
+            }
+            for (int t = 0; t < nt; ++t) {
+                tests[t].fn(packed.data() + 1, x.data() + 1, bias + 1, got + 1, groups, n);
+                for (int o = 0; o < S19_L2; ++o) if (got[o + 1] != ref[o + 1]) {
+                    ++mismatch[t]; worst[t] = max(worst[t], s19TestDelta(got[o + 1], ref[o + 1]));
+                }
+            }
+        }
+        int bad = 0;
+        if (!s19TestLine("fc0-sparse", "group list", cases, groupMismatch, 0)) ++bad;
+        if (!s19TestLine("fc0-sparse", "row-major reference", cases * S19_L2, refMismatch, refWorst)) ++bad;
+        for (int t = 0; t < nt; ++t)
+            if (!s19TestLine("fc0-sparse", tests[t].name, cases * S19_L2, mismatch[t], worst[t])) ++bad;
         return bad;
     }
 
@@ -2618,6 +2841,7 @@ namespace NNUE {
     static int s19KernelsSelfTest(int iters) {
         int nt = 0, bad = 0;
         bad += s19Fc0SelfTest(iters, nt);
+        bad += s19Fc0SparseSelfTest(iters);
         bad += s19RowSelfTest(iters);
         bad += s19BatchSelfTest(iters);
         bad += s19TransformSelfTest(iters);
@@ -2631,7 +2855,7 @@ namespace NNUE {
         cout << "dotprod hardware: " << (s19CpuHasDotprod() ? "yes" : "no (kernel skipped)") << '\n';
 #endif
         cout << "RESULT: " << (bad ? "MISMATCH" : "MATCH") << " (" << nt << " fc0 kernel(s), "
-             << iters + 3 << " rows each; row, batch, transform, fc1 and fc2 tested)" << endl;
+             << iters + 3 << " rows each; sparse fc0, row, batch, transform, fc1 and fc2 tested)" << endl;
         return bad;
     }
 
@@ -2652,31 +2876,15 @@ namespace NNUE {
 #endif
             { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
         }
-        const S19Stack* st = &s19->stacks[s19->layerStack[s19RawStack(b)]];
+        const int stack = s19->layerStack[s19RawStack(b)];
+        const S19Stack* st = &s19->stacks[stack];
+        const int8_t* packed = s19->fc0SparseW ? s19->fc0SparseW + (size_t)stack * S19_L2 * S19_L : nullptr;
         if (s19Fc0StatsEnabled) s19Fc0StatsRecord(x);
 
         int32_t l0[S19_L2];
         {
             Sf19Profile::Scope<Sf19Profile::Fc0> profile;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            const int fc0Variant = s19Fc0Variant();
-            if (s19HasVNNI()) {
-                s19Fc0AllVNNI(st->fc0w, x, st->fc0b, l0, S19_L2);
-            } else if (fc0Variant == 2) {
-                s19Fc0AllAVX2(st->fc0w, x, st->fc0b, l0, S19_L2);
-            } else
-            for (int o = 0; o < S19_L2; ++o) {
-                const int8_t* row = &st->fc0w[o * S19_L];
-                const int32_t dot = fc0Variant == 1 ? s19Fc0RowSSSE3(row, x) : s19Fc0Row(row, x);
-                l0[o] = st->fc0b[o] + dot;
-            }
-#elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-            else if (s19UseNeon()) s19DotAllNeon(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-            else s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-#else
-            s19DotAllPortable(st->fc0w, x, st->fc0b, l0, S19_L2, S19_L);
-#endif
+            s19Fc0All(st->fc0w, packed, x, st->fc0b, l0);
         }
         uint8_t sq0[S19_L2], cl0[S19_L2];
         for (int i = 0; i < S19_L2; ++i) {
@@ -6366,6 +6574,135 @@ int s19RowBenchMain(int argc, char* argv[]) {
     return NNUE::s19RowBench(iterations);
 }
 
+// "sf19fc0bench" mode: ./engine sf19fc0bench [netfile] [iterations]
+// Directly compares dense, packed sparse and portable fc0 kernels with real network weights.
+struct S19Fc0BenchSample { uint8_t x[NNUE::S19_L]; int stack; };
+struct S19Fc0BenchKernel {
+    const char* name;
+    void (*fn)(const int8_t*, const int8_t*, const uint8_t*, const int32_t*, int32_t*);
+};
+static void s19Fc0BenchPortableDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19DotAllPortable(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
+}
+static void s19Fc0BenchActiveDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19Fc0Dense(w, x, bias, out);
+}
+static void s19Fc0BenchPortableSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparsePortable(packed, x, bias, out, groups, n);
+}
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static void s19Fc0BenchNeonDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19DotAllNeon(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
+}
+static void s19Fc0BenchNeonSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseNeon(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchDotprodDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19DotAllDotprod(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
+}
+static void s19Fc0BenchDotprodSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseDotprod(packed, x, bias, out, groups, n);
+}
+#endif
+int s19Fc0BenchMain(int argc, char* argv[]) {
+    string net, err; int iterations = 10000;
+    for (int i = 2; i < argc; ++i) {
+        const string arg = argv[i];
+        if (!arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); })) iterations = atoi(arg.c_str());
+        else net = arg;
+    }
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET LOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (!NNUE::isSf19) { cerr << "sf19fc0bench requires a Stockfish-19 network\n"; return 1; }
+    iterations = min(max(iterations, 128), 200000);
+    vector<S19Fc0BenchSample> dense(1), sparse(1), real;
+    dense[0].stack = sparse[0].stack = 0;
+    for (int j = 0; j < NNUE::S19_L; ++j) dense[0].x[j] = 127;
+    uint32_t rng = 0x6A09E667u;
+    for (int g = 0; g < NNUE::S19_FC0_GROUPS; ++g) {
+        rng = rng * 1664525u + 1013904223u;
+        const bool zero = (rng >> 16) % 100 < 37;
+        for (int k = 0; k < 4; ++k) {
+            rng = rng * 1664525u + 1013904223u;
+            sparse[0].x[g * 4 + k] = zero ? 0 : (uint8_t)((rng >> 16) & 127);
+        }
+    }
+    const char* fens[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9",
+        "8/8/4k3/8/2K5/4P3/8/8 w - - 0 1"
+    };
+    for (const char* fen : fens) {
+        Board b; if (!parseFen(b, fen)) { cerr << "bad fc0 benchmark FEN\n"; return 1; }
+        S19Fc0BenchSample s{}; s.stack = NNUE::s19->layerStack[NNUE::s19RawStack(b)];
+        const int16_t* a0 = b.nnAcc[b.side], *a1 = b.nnAcc[1 - b.side];
+        NNUE::s19TransformPortable(a0, s.x); NNUE::s19TransformPortable(a1, s.x + NNUE::S19_HALF);
+        real.push_back(s);
+    }
+    S19Fc0BenchKernel kernels[8]; int nk = 0;
+    kernels[nk++] = {"portable-dense", s19Fc0BenchPortableDense};
+    kernels[nk++] = {"active-dense", s19Fc0BenchActiveDense};
+    kernels[nk++] = {"portable-sparse", s19Fc0BenchPortableSparse};
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    kernels[nk++] = {"neon-dense", s19Fc0BenchNeonDense};
+    kernels[nk++] = {"neon-sparse", s19Fc0BenchNeonSparse};
+    if (NNUE::s19CpuHasDotprod()) {
+        kernels[nk++] = {"dotprod-dense", s19Fc0BenchDotprodDense};
+        kernels[nk++] = {"dotprod-sparse", s19Fc0BenchDotprodSparse};
+    }
+#endif
+    struct Pattern { const char* name; const vector<S19Fc0BenchSample>* samples; };
+    const Pattern patterns[] = {{"dense", &dense}, {"sparse37", &sparse}, {"real-fen", &real}};
+    auto weights = [&](const S19Fc0BenchSample& s) { return &NNUE::s19->stacks[s.stack]; };
+    auto packed = [&](const S19Fc0BenchSample& s) { return NNUE::s19->fc0SparseW + (size_t)s.stack * NNUE::S19_L2 * NNUE::S19_L; };
+    volatile uint64_t sink = 0; bool ok = true;
+    cout << "SF19 fc0 benchmark: " << iterations << " evaluations/case; median of 3; ns/evaluation (lower is better)\n";
+    for (const Pattern& p : patterns) {
+        int zeros = 0;
+        for (const auto& s : *p.samples) {
+            uint8_t groups[NNUE::S19_FC0_GROUPS];
+            zeros += NNUE::S19_FC0_GROUPS - NNUE::s19Fc0NonzeroGroups(s.x, groups);
+        }
+        cout << p.name << " zero 4-byte groups: " << fixed << setprecision(2) << (double)zeros / p.samples->size()
+             << " / " << NNUE::S19_FC0_GROUPS << " (" << p.samples->size() << " samples)\n";
+        double runs[8][3]{};
+        for (int r = 0; r < 3; ++r) for (int q = 0; q < nk; ++q) {
+            const int k = (q + r) % nk;
+            int32_t out[NNUE::S19_L2];
+            for (const auto& s : *p.samples) {
+                int32_t ref[NNUE::S19_L2]; const auto* st = weights(s);
+                s19Fc0BenchPortableDense(st->fc0w, packed(s), s.x, st->fc0b, ref);
+                kernels[k].fn(st->fc0w, packed(s), s.x, st->fc0b, out);
+                if (memcmp(ref, out, sizeof(ref))) { ok = false; cerr << "fc0 benchmark mismatch: " << p.name << ' ' << kernels[k].name << '\n'; }
+            }
+            const auto t0 = chrono::steady_clock::now();
+            for (int i = 0; i < iterations; ++i) {
+                const auto& s = (*p.samples)[i % p.samples->size()]; const auto* st = weights(s);
+                kernels[k].fn(st->fc0w, packed(s), s.x, st->fc0b, out);
+            }
+            const auto t1 = chrono::steady_clock::now();
+            runs[k][r] = chrono::duration_cast<chrono::nanoseconds>(t1 - t0).count() / (double)iterations;
+            for (int o = 0; o < NNUE::S19_L2; ++o) sink ^= (uint64_t)(uint32_t)out[o];
+        }
+        for (int k = 0; k < nk; ++k) {
+            double median[3] = {runs[k][0], runs[k][1], runs[k][2]}; std::sort(median, median + 3);
+            cout << "  " << left << setw(18) << kernels[k].name << right << setw(10) << median[1]
+                 << "   " << runs[k][0] << ' ' << runs[k][1] << ' ' << runs[k][2] << '\n';
+        }
+    }
+    cout << "RESULT: " << (ok ? "MATCH" : "MISMATCH") << " (all kernels vs portable dense)\n";
+    return ok ? 0 : 1;
+}
+
 // "sf19kernels" mode:  ./engine sf19kernels [rows]
 // Tests row add/sub, register batches, transform and all dense kernels; needs no network or position.
 int s19KernelsMain(char* argv[]) {
@@ -6490,7 +6827,8 @@ int main(int argc, char* argv[]) {
     setbuf(stdin, NULL);
     initTables();
     initZobrist();
-    NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES, read once: no effect unless it is set
+    NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES / MODE, read once
+    NNUE::s19InitFc0Sparse();        // NN_FC0_SPARSE / MIN, read once
     execDir = executableDir(argc > 0 ? argv[0] : "");
     memset(history, 0, sizeof(history));
     memset(capHist, 0, sizeof(capHist));
@@ -6503,6 +6841,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19fc0stats") return s19Fc0StatsMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "sf19fc0bench") return s19Fc0BenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up
