@@ -2,8 +2,8 @@
 
 A single-file UCI chess engine (C++17) with a Stockfish-19 network file, Syzygy tablebase support
 through Fathom, and an x86 as well as an ARM build. `chess_engine_nnueSF.cpp` is the whole engine;
-`tests/run_suite.sh` is the regression suite (perft, accumulator self-checks, en-passant/hash
-differential, evaluation against a frozen Stockfish oracle, benchmark); `REVIEW.md` and
+`tests/run_suite.sh` is the regression suite (perft, accumulator self-checks, transposition-table
+invariants, en-passant/hash differential, evaluation against a frozen Stockfish oracle, benchmark); `REVIEW.md` and
 `benchmarks/RESULTS.md` hold the review and the measurements behind the changes made from it.
 
 ## Building
@@ -33,9 +33,23 @@ It needs a C++17 compiler (`CXX`, default `g++`), a C compiler for Fathom's `tbp
 default `gcc`), `python3` for the eval comparison, and the network file `nn-6abd563d6cfa.nnue` with
 its `.part_aa`/`.part_ab` pieces in the repo root. Fathom is optional: without it the Syzygy parts
 are skipped and everything else still runs. Sections: perft, `nnuecheck`, `nnuelazy`, the
-en-passant/hash differential, `sf19kernels`, the 41-position comparison against the frozen Stockfish
-oracle, and `bench 15`. It exits non-zero unless every section is a clean pass, and logs the lot to
+en-passant/hash differential, `sf19kernels`, the transposition-table invariants, the 41-position
+comparison against the frozen Stockfish oracle, and `bench 15`. It exits non-zero unless every section is a clean pass, and logs the lot to
 `tests/out/<label>.txt`.
+
+The transposition-table invariants are also worth running on their own while changing anything in
+the table, because they build the engine into a test harness and take a fraction of a second:
+
+```
+g++ -O2 -std=c++17 -pthread -I. tests/tt_test.cpp -o tt_test && ./tt_test
+```
+
+`ARCH=`/`CXX=` apply as above (on the tablet: `clang++ -O2 -std=c++17 -pthread -I.`). It prints
+`RESULT: PASS` or the individual violations, uses only `probeTT()`/`storeTT()` -- no engine behaviour
+is changed by being tested -- and checks that a probe never reports a hit for another position, that
+a hit carries the fields stored for that position, that no two entries end up with the same key (with
+four threads and the stripe locks engaged), that a shallow store cannot evict the deeper entry of a
+different position, and that `Hash N MB` allocates exactly N MB.
 
 ## ARM: dot-product first layer
 

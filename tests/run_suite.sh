@@ -84,6 +84,15 @@ $CXX -O2 $ARCH -std=c++17 -pthread -I"$INC" tests/ep_enpassant_diff.cpp ${TBOBJ:
      ${TBOBJ:+-I"$FATHOM" -DTB_NO_HELPER_API -DUSE_SYZYGY} -o "$OUT/epdiff_$L" 2>"$OUT/build_ep_$L.log"
 "$OUT/epdiff_$L" 1 | tail -2 | tee -a "$LOG"
 
+# ---- transposition table invariants -------------------------------------------------------------
+# Built against the engine source itself, so it tests the real probeTT()/storeTT()/ttBucketBase():
+# no probe may report a hit for another position, no store may leave one key in both lanes, a shallow
+# store may not evict a deeper entry of a different position, and Hash N MB must be exactly N MB.
+# Fast (a fraction of a second) and it needs no NNUE file or tablebases.
+say "--- TT invariants (probe/store keys, replacement order, exact sizing, 4 threads)"
+$CXX -O2 $ARCH -std=c++17 -pthread -I"$INC" tests/tt_test.cpp -o "$OUT/tttest_$L" 2>"$OUT/build_tt_$L.log"
+"$OUT/tttest_$L" | tail -3 | tee -a "$LOG"
+
 # ---- evaluation against Stockfish's own NNUE ----------------------------------------------------
 say "--- eval vs Stockfish (frozen oracle: tests/sf_expected.txt)"
 if [ -f tests/sf_expected.txt ]; then
