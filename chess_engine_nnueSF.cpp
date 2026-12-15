@@ -3645,19 +3645,22 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     if (!hasExcluded && tbSearch(b, depth, ply, inCheck, tbValue)) return tbValue;
 #endif
 
-    // Raw static eval: reuse the one cached in the TT when present (saves a network evaluation), then apply the 50-move scaling.
-    int evalRaw = (ttHit && tte.eval != EVAL_NONE) ? (int)tte.eval : evaluate(b);
-    // Stockfish's "TT refinement": record that this position is on a PV before it is searched, so its
-    // children inherit ttPv instead of finding an empty slot.
-    if (!ttHit && pvNode) storeTT(key, -1, 0, TT_ALPHA, NO_MOVE, evalRaw, 1);
-    int rawEval = scaleEval(evalRaw, b);
-    int staticEval = rawEval;
-    int corrIdx = corrIndex(b);
+    // Static evaluation is never used in check. Keep the PV refinement below, but do not
+    // evaluate or cache a static score for an in-check position.
+    int evalRaw = EVAL_NONE;
+    int rawEval = 0, staticEval = 0, corrIdx = 0;
     if (!inCheck) {
+        evalRaw = (ttHit && tte.eval != EVAL_NONE) ? (int)tte.eval : evaluate(b);
+        rawEval = scaleEval(evalRaw, b);
+        staticEval = rawEval;
+        corrIdx = corrIndex(b);
         staticEval += corrHist[b.side][corrIdx] / CORR_GRAIN;
         if (staticEval >  MATE_THRESHOLD-1) staticEval =  MATE_THRESHOLD-1;
         if (staticEval < -MATE_THRESHOLD+1) staticEval = -MATE_THRESHOLD+1;
     }
+    // Stockfish's "TT refinement": record that this position is on a PV before it is searched, so its
+    // children inherit ttPv instead of finding an empty slot. EVAL_NONE keeps in-check entries eval-free.
+    if (!ttHit && pvNode) storeTT(key, -1, 0, TT_ALPHA, NO_MOVE, evalRaw, 1);
 
     // Use the TT score as a better evaluation estimate when its bound points the right way.
     // NOTE: this must ask whether the position was in the table *before* the refinement write above,
