@@ -3047,6 +3047,21 @@ static inline size_t ttIndex(uint64_t key) {
 #endif
 }
 
+// Two entries per bucket, side by side in the same 48 bytes. A position that collides with this one
+// no longer evicts it outright: the two live together and the one that is replaced is chosen by
+// depth and age. The bucket is still exactly what ttIndex() picked, so the table keeps its exact
+// size and the distribution does not change; only the eviction policy does.
+//
+// The allocation is an exact entry count, so it can be odd; then the last complete pair is used
+// instead of the final single entry (at most 24 bytes of the requested memory go unreferenced,
+// and the allocation itself is unchanged).
+constexpr int TT_BUCKET = 2;
+static inline size_t ttBucketBase(uint64_t key) {
+    size_t i = ttIndex(key);
+    if (i + TT_BUCKET > TT.size()) i = TT.size() - TT_BUCKET;   // top of the table: use the last full pair
+    return i & ~(size_t)(TT_BUCKET - 1);                        // base is always even, so base + 1 is in range
+}
+
 void ttResize(size_t mb) {
     size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
     if (entries < 1024) entries = 1024;
@@ -3092,27 +3107,46 @@ inline unique_lock<mutex> lockTT(size_t slot) {
     return guard;
 }
 inline TTEntry probeTT(uint64_t key) {
-    const size_t slot = ttIndex(key);
-    auto guard = lockTT(slot);
-    return TT[slot];
+    const size_t base = ttBucketBase(key);
+    auto guard = lockTT(base >> 1);          // one lock per bucket, not per entry
+    return TT[base + 1].key == key ? TT[base + 1] : TT[base];   // a miss returns lane 0; the caller checks the key
 }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
-inline void prefetchTT(uint64_t key){ __builtin_prefetch(&TT[ttIndex(key)]); }
+inline void prefetchTT(uint64_t key){
+    const size_t base = ttBucketBase(key);
+    __builtin_prefetch(&TT[base]);
+    __builtin_prefetch(&TT[base + 1]);       // 48 bytes: usually the same line, sometimes not
+}
 
 inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
-    const size_t slot = ttIndex(key);
-    auto guard = lockTT(slot);
-    TTEntry& e = TT[slot];
+    const size_t base = ttBucketBase(key);
+    auto guard = lockTT(base >> 1);
+    TTEntry* bucket = &TT[base];
+    // Which of the two entries: the one already holding this position, else an empty one, else the
+    // one from an older search, else the shallower of the two (on a tie, the second).
+    int lane;
+    if (bucket[0].key == key) lane = 0;
+    else if (bucket[1].key == key) lane = 1;
+    else if (bucket[0].key == 0) lane = 0;
+    else if (bucket[1].key == 0) lane = 1;
+    else {
+        const bool stale0 = bucket[0].age != searchAge, stale1 = bucket[1].age != searchAge;
+        if (stale0 != stale1) lane = stale0 ? 0 : 1;
+        else lane = bucket[0].depth < bucket[1].depth ? 0 : 1;
+    }
+    TTEntry& e = bucket[lane];
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
-    // entry of the same position from the current search.
+    // entry of the same position from the current search -- nor evict a deeper entry of a
+    // different position that this search has already stored.
     const bool wasCurrent = e.key != 0 && e.age == searchAge;
-    if (e.key == 0 || e.age != searchAge || depth >= e.depth) {
-        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this slot just became used
+    if (!wasCurrent || depth >= e.depth) {
+        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this entry just became used
+        const bool samePos = (e.key == key);
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
-        if (best.from != -1 || e.key != key) e.best = best;
-        if (eval != EVAL_NONE || e.key != key) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
-        if (pv || e.key != key) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
+        if (best.from != -1 || !samePos) e.best = best;
+        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
+        if (pv || !samePos) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
         e.key = key; 
         e.depth = (int8_t)(depth > 127 ? 127 : depth); 
         e.score = score; 
