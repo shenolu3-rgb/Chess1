@@ -3598,6 +3598,19 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     return alpha;
 }
 
+// Does this pseudo-legal move give check?  The pruning tests below must not throw away checking
+// moves -- a check can beat the static estimate by a wide margin -- and this is how they ask without
+// paying for the answer on the hot path: it costs one make/unmake and is called only for a move that
+// is already about to be pruned.  (Legality is not this function's business: the caller checks it
+// after its own makeMove, exactly as it always does.)
+static inline bool moveGivesCheck(Board& b, Move m, int ply) {
+    Undo& u = undoStack[ply];
+    makeMove(b, m, u);
+    const bool gc = isInCheck(b, b.side);
+    unmakeMove(b, m, u);
+    return gc;
+}
+
 int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, bool cutNode = false){
     if (stopFlag) return 0;
     if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
@@ -3776,9 +3789,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
 
-        // Futility Pruning
+        // Futility Pruning (never a checking move: a check is exactly what a static estimate misses)
         if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
-            if (eval + 120 * depth <= alpha) continue;
+            if (eval + 120 * depth <= alpha && !moveGivesCheck(b, m, ply)) continue;
         }
 
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
@@ -3786,9 +3799,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
             legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -90*depth)) continue;
 
-        // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
+        // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange
+        // (but not a checking move -- that is the one quiet move the SEE estimate cannot judge).
         if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -24*depth*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -24*depth*depth) &&
+            !moveGivesCheck(b, m, ply)) continue;
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
@@ -3807,10 +3822,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             else if (ttScoreV >= beta) extension = -1;
         }
 
-        // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history record.
+        // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history
+        // record -- unless the move gives check, which the history record does not reflect.
         if (!pvNode && !inCheck && isQuiet && depth<=4 && legalCount>0 && bestScore > -MATE_THRESHOLD) {
             int hs = history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
-            if (hs < -3500*depth) continue;
+            if (hs < -3500*depth && !moveGivesCheck(b, m, ply)) continue;
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.

@@ -107,8 +107,9 @@ say "--- bench 15"
 # bench 15 is deterministic and architecture independent, so its node count is a check that the
 # search did not change. Update this number when a change is *meant* to move it.
 #   10479394 = base branch (one entry per position)
-#    7885532 = this branch (two entries per bucket, depth+age replacement)
-EXPECTED_BENCH15=${EXPECTED_BENCH15:-7885532}
+#    7885532 = two entries per bucket, depth+age replacement
+#    9598105 = ... plus (a): futility / history / quiet-SEE pruning spare checking moves
+EXPECTED_BENCH15=${EXPECTED_BENCH15:-9598105}
 T0=$(date +%s%N)
 "$ENG" bench 15 2>/dev/null | grep -E "TOTAL|sf19 rows|sf19 counters" | tee -a "$LOG"
 T1=$(date +%s%N)
