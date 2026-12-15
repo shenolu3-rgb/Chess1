@@ -2260,6 +2260,59 @@ namespace NNUE {
         return s19DotPortable(w, x, S19_L);
     }
 
+    // Opt-in fc0 input sparsity measurement. The normal path only checks a startup-set boolean;
+    // the scan itself is disabled unless sf19fc0stats is requested. It never changes evaluation.
+    struct S19Fc0Stats {
+        uint64_t evals = 0, groups = 0, zero4 = 0, zero16 = 0, zeroBytes = 0, runs = 0;
+        int longest = 0, minimum = S19_L / 4, maximum = 0;
+        uint64_t histogram[S19_L / 4 + 1]{};
+    };
+    static bool s19Fc0StatsEnabled = false;
+    static thread_local S19Fc0Stats s19Fc0Stats;
+    static void s19Fc0StatsReset() { s19Fc0Stats = S19Fc0Stats{}; }
+    static void s19Fc0StatsRecord(const uint8_t* x) {
+        ++s19Fc0Stats.evals;
+        int zeros = 0, run = 0, in16 = 0;
+        for (int j = 0; j < S19_L; j += 4) {
+            if ((j & 15) == 0) in16 = 0;
+            uint32_t v; memcpy(&v, x + j, sizeof(v));
+            ++s19Fc0Stats.groups;
+            if (!v) {
+                ++zeros; ++run; ++in16;
+                if (run == 1) ++s19Fc0Stats.runs;
+                s19Fc0Stats.longest = max(s19Fc0Stats.longest, run);
+            } else { run = 0; in16 = 0; }
+            if ((j & 15) == 12 && in16 == 4) ++s19Fc0Stats.zero16;
+            for (int k = 0; k < 4; ++k) if (!x[j + k]) ++s19Fc0Stats.zeroBytes;
+        }
+        s19Fc0Stats.zero4 += (uint64_t)zeros;
+        ++s19Fc0Stats.histogram[zeros];
+        s19Fc0Stats.minimum = min(s19Fc0Stats.minimum, zeros);
+        s19Fc0Stats.maximum = max(s19Fc0Stats.maximum, zeros);
+    }
+    static void s19Fc0StatsReport() {
+        const auto& s = s19Fc0Stats;
+        if (!s.evals) { cout << "SF19 fc0 sparsity: no evaluations\n"; return; }
+        auto percentile = [&](int percent) {
+            const uint64_t target = (s.evals * percent + 99) / 100;
+            uint64_t seen = 0;
+            for (int i = 0; i <= S19_L / 4; ++i) { seen += s.histogram[i]; if (seen >= target) return i; }
+            return S19_L / 4;
+        };
+        cout << fixed << setprecision(3);
+        cout << "SF19 fc0 sparsity: " << s.evals << " evaluations, " << s.groups << " aligned 4-byte groups\n";
+        cout << "  zero 4-byte groups: " << s.zero4 << " / " << s.groups << " ("
+             << 100.0 * s.zero4 / s.groups << "%)\n";
+        cout << "  zero 16-byte groups: " << s.zero16 << " / " << s.evals * (S19_L / 16) << " ("
+             << 100.0 * s.zero16 / (s.evals * (S19_L / 16)) << "%)\n";
+        cout << "  zero bytes: " << s.zeroBytes << " / " << s.evals * S19_L << " ("
+             << 100.0 * s.zeroBytes / (s.evals * S19_L) << "%)\n";
+        cout << "  zero groups/eval: min " << s.minimum << ", p10 " << percentile(10) << ", median " << percentile(50)
+             << ", p90 " << percentile(90) << ", max " << s.maximum << "; all-zero evals " << s.histogram[S19_L / 4] << '\n';
+        cout << "  zero runs: " << s.runs << ", average " << (s.runs ? (double)s.zero4 / s.runs : 0.0)
+             << " groups, longest " << s.longest << '\n';
+    }
+
     static void s19TransformPortable(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
         for (int j = 0; j < S19_HALF; ++j) {
             int lo = acc[j], hi = acc[j + S19_HALF];
@@ -2600,6 +2653,7 @@ namespace NNUE {
             { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
         }
         const S19Stack* st = &s19->stacks[s19->layerStack[s19RawStack(b)]];
+        if (s19Fc0StatsEnabled) s19Fc0StatsRecord(x);
 
         int32_t l0[S19_L2];
         {
@@ -6380,6 +6434,27 @@ int benchMain(int depth, unsigned profileStride = 0) {
     return 0;
 }
 
+// "sf19fc0stats" mode: ./engine sf19fc0stats [depth] [netfile]
+// Runs the same search workload as bench and reports aligned zero input groups before fc0.
+int s19Fc0StatsMain(int argc, char* argv[]) {
+    string net, err; int depth = 10;
+    for (int i = 2; i < argc; ++i) {
+        const string arg = argv[i];
+        if (!arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); })) depth = atoi(arg.c_str());
+        else net = arg;
+    }
+    if (depth < 1) { cerr << "sf19fc0stats: depth must be positive\n"; return 1; }
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET LOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (!NNUE::isSf19) { cerr << "sf19fc0stats requires a Stockfish-19 network\n"; return 1; }
+    NNUE::s19Fc0StatsReset(); NNUE::s19Fc0StatsEnabled = true;
+    const int result = benchMain(depth);
+    NNUE::s19Fc0StatsEnabled = false;
+    NNUE::s19Fc0StatsReport();
+    return result;
+}
+
 // "sf19profile" mode: ./engine sf19profile [depth] [sample-stride] [netfile]
 // The stride and network can also be reversed; one call per 64 is timed by default.
 int s19ProfileMain(int argc, char* argv[]) {
@@ -6427,6 +6502,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "sf19fc0stats") return s19Fc0StatsMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up

@@ -30,3 +30,11 @@ for round in 1 2 3; do
 done
 # Repeat the loop with NN_PREFETCH_LINES=8 and 16 to compare size.
 ```
+
+## SF19 fc0 input sparsity
+
+```sh
+./engine sf19fc0stats 10 nn-6abd563d6cfa.nnue
+```
+
+Runs the same eight search positions as `bench 10` and reports aligned zero 4-byte and 16-byte input groups, zero bytes, the per-evaluation distribution, and contiguous zero-run lengths before fc0. The scan is disabled for ordinary `bench`/UCI runs; it does not change SF19 counters or evaluations.
