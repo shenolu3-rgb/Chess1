@@ -326,6 +326,24 @@ Bitboard BLACK_PASSED_MASK[64];
 
 // Quiet reductions use 1024 units per ply until the final depth decision.
 constexpr int LMR_SCALE = 1024;
+#ifdef CHESS1_TUNE
+struct LmrOption { const char* name; int* target; };
+int LmrPvProtection = LMR_SCALE;
+int LmrCutNode = LMR_SCALE;
+int LmrNotImproving = LMR_SCALE;
+int LmrKillerProtection = LMR_SCALE;
+constexpr LmrOption lmrOptions[] = {
+    {"LmrPvProtection", &LmrPvProtection},
+    {"LmrCutNode", &LmrCutNode},
+    {"LmrNotImproving", &LmrNotImproving},
+    {"LmrKillerProtection", &LmrKillerProtection},
+};
+#else
+constexpr int LmrPvProtection = LMR_SCALE;
+constexpr int LmrCutNode = LMR_SCALE;
+constexpr int LmrNotImproving = LMR_SCALE;
+constexpr int LmrKillerProtection = LMR_SCALE;
+#endif
 int LMR_TABLE[64][256];
 
 // Signed quiet LMR discount: poor history adds at most half a ply.
@@ -5224,14 +5242,14 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             // Late Move Reductions (LMR)
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
                 int units = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
-                if (pvNode) units -= LMR_SCALE;
+                if (pvNode) units -= LmrPvProtection;
                 const int historyScore = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0)
                                          + (ch2 ? ch2[m.piece][m.to] : 0);
                 units -= quietHistoryDiscount(historyScore);
-                if (cutNode) units += LMR_SCALE;
+                if (cutNode) units += LmrCutNode;
                 if (ttPv && !pvNode) units += LMR_SCALE;
-                if (!improving) units += LMR_SCALE;
-                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) units -= LMR_SCALE;
+                if (!improving) units += LmrNotImproving;
+                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) units -= LmrKillerProtection;
                 if (ttMove.from != -1 && ttMove.captured != EMPTY) units += LMR_SCALE;
 
                 reduction = lmrPlies(units);
@@ -6312,6 +6330,11 @@ void uciLoop(string pending = "") {
             cout << "option name SyzygyProbeDepth type spin default 1 min 0 max 64" << endl;
             cout << "option name Syzygy50MoveRule type check default true" << endl;
 #endif
+#ifdef CHESS1_TUNE
+            for (auto& opt : lmrOptions)
+                cout << "option name " << opt.name << " type spin default " << LMR_SCALE
+                     << " min 0 max 2048" << endl;
+#endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
             cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
             cout << "option name OwnBook type check default true" << endl;
@@ -6348,6 +6371,28 @@ void uciLoop(string pending = "") {
             getline(ss, value);
             size_t a = value.find_first_not_of(" \t");
             value = (a == string::npos) ? "" : value.substr(a);
+#ifdef CHESS1_TUNE
+            // setoption joins the search worker before changing shared coefficients.
+            auto opt = find_if(begin(lmrOptions), end(lmrOptions),
+                               [&](const LmrOption& o) { return name == o.name; });
+            if (opt != end(lmrOptions)) {
+                istringstream input(value);
+                int v;
+                char extra;
+                if (!(input >> v) || (input >> extra) || v < 0 || v > 2048) {
+                    cout << "info string Invalid " << name << endl;
+                    continue;
+                }
+                if (*opt->target != v) {
+                    *opt->target = v;
+                    for (auto& e : TT) e.key = 0;
+                    ttResetFill();
+                    ++historyEpoch;
+                }
+                cout << "info string " << name << " set to " << v << endl;
+                continue;
+            }
+#endif
 #ifdef USE_SYZYGY
             if (name == "SyzygyPath" || name == "SyzygyProbeLimit" ||
                 name == "SyzygyProbeDepth" || name == "Syzygy50MoveRule") {

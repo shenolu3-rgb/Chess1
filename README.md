@@ -69,3 +69,23 @@ Example: pair 70 before White's 16th move:
 ```sh
 ./engine rootprofile 10 startpos moves e2e4 g7g6 d2d4 f8g7 b1c3 d7d6 c1e3 a7a6 h2h3 g8f6 g2g4 f6d7 d1d2 c7c5 g1f3 b8c6 d4d5 c6e5 f3e5 g7e5 f2f4 e5g7 e4e5 b7b5 e5e6 d7b6 f4f5 f7e6 d5e6 b5b4
 ```
+
+### V2T: optional LMR tuning build
+
+From Termux home with the updated C++ source and existing Fathom Makefile:
+
+```sh
+make -B -f fathom/Makefile CC=clang CXX=clang++ FATHOM=fathom ARCH="" CXXFLAGS="-O3 -DCHESS1_TUNE" && mv engine engine_tune
+printf 'uci\nquit\n' | ./engine_tune | grep '^option name Lmr'
+./engine_tune bench 12             # 2647762 nodes
+./engine_tune searchprofile 14     # 7110758 nodes
+```
+
+Only this build exposes four UCI spin options, each 0–2048, default 1024 (one ply).
+LmrPvProtection and LmrKillerProtection (including countermoves) subtract from quiet
+reductions; LmrCutNode and LmrNotImproving add to them. Example:
+`setoption name LmrPvProtection value 896`. Invalid values leave the setting unchanged.
+Changes invalidate cached bounds and history; options persist across `ucinewgame`.
+Set options between searches, issue `ucinewgame` before each game and wait for
+`readyok` after `isready`. Command-line benchmarks start fresh with defaults.
+Use `make -B` without the tuning flag for a normal constant-coefficient build.
