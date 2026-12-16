@@ -4666,6 +4666,126 @@ inline int scaleEval(int e, const Board& b){ return e * (200 - min(100, max(0, b
 
 // Only the single-threaded searchprofile command selects the instrumented
 // recursion. Ordinary search instantiations compile out every STAT update.
+// Counts are gathered only in the instrumented specialization. All history
+// samples are taken BEFORE the child can update the same history entries.
+struct HistorySamples {
+    static constexpr int edges[] = {-8000,-4000,-2000,-1000,-500,-250,-100,0,1,101,251,501,1001,2001,4001,8001};
+    uint64_t bins[17]{}, n = 0;
+    int64_t sum = 0;
+    int low = 0, high = 0;
+    void add(int x) {
+        low = n ? min(low,x) : x;
+        high = n ? max(high,x) : x;
+        ++n;
+        sum += x;
+        ++bins[upper_bound(begin(edges), end(edges), x) - begin(edges)];
+    }
+    void print(const char* name) const {
+        cout << name << " n=" << n;
+        if (!n) { cout << '\n'; return; }
+        cout << " min/mean/max=" << low << '/' << double(sum)/n << '/' << high << " bins:";
+        for (auto count : bins) cout << ' ' << count;
+        cout << '\n';
+    }
+};
+
+struct ReductionSample {
+    uint64_t count=0, plies=0, retry=0, confirmed=0, cutoff=0, pvRaise=0;
+    void add(int r, bool tried, bool held, int score, int alpha, int beta) {
+        ++count;
+        plies += r;
+        retry += tried;
+        confirmed += held;
+        cutoff += score >= beta;
+        pvRaise += score > alpha && score < beta;
+    }
+    void print(const string& label) const {
+        if (count) cout << label << ' ' << count << ' ' << double(plies)/count << ' '
+                        << retry << ' ' << confirmed << ' ' << retry-confirmed << ' '
+                        << cutoff << ' ' << pvRaise << '\n';
+    }
+};
+
+struct SearchDetail {
+    HistorySamples mainHist, previous, followup, combined;
+    static constexpr int thresholds[] = {100,250,500,1000,2000,3500};
+    uint64_t eligible[5]{}, wouldPrune[5][6]{}, rfp[7][2]{}, returns[7][2]{};
+    uint64_t candidates=0, clampLow=0, clampHigh=0, generated=0, searchedMoves=0;
+    ReductionSample all, kind[3], improving[2], remembered[2], size[7], byDepth[17], byMove[6], byHist[3], type[2];
+
+    void historyGate(int depth, int main, const int16_t* prev, const int16_t* next, int total) {
+        mainHist.add(main);
+        if (prev) previous.add(*prev);
+        if (next) followup.add(*next);
+        combined.add(total);
+        ++eligible[depth];
+        for (int i=0; i<6; ++i) wouldPrune[depth][i] += total < -thresholds[i]*depth;
+    }
+    void clamp(int raw, int cap) {
+        ++candidates;
+        clampLow += raw < 0;
+        clampHigh += raw > cap;
+    }
+    void reduction(int depth, int move, bool pv, bool cut, bool tt, bool better, bool quiet,
+                   int h, int r, bool tried, bool held, int score, int alpha, int beta) {
+        int group = move<=3 ? move-2 : move<=5 ? 2 : move<=9 ? 3 : move<=19 ? 4 : 5;
+        for (auto row : {&all, &kind[pv ? 0 : cut ? 1 : 2], &improving[better], &remembered[tt],
+                         &size[min(r,6)], &byDepth[min(depth,16)], &byMove[group], &type[quiet]})
+            row->add(r,tried,held,score,alpha,beta);
+        if (quiet) byHist[1+(h>0)-(h<0)].add(r,tried,held,score,alpha,beta);
+    }
+    void report() const {
+        cout << "\nMain move loop: generated " << generated << " searched " << searchedMoves
+             << "\nHistory gate (pseudo-legal; absent continuation rows omitted). Bin lower edges: -inf";
+        for (int x : HistorySamples::edges) cout << ' ' << x;
+        cout << '\n';
+        mainHist.print("main"); previous.print("continuation"); followup.print("followup"); combined.print("combined");
+        cout << "Depth eligible | combined < -depth *";
+        for (int x : thresholds) cout << ' ' << x;
+        cout << '\n';
+        for (int d=1; d<=4; ++d) {
+            cout << d << ' ' << eligible[d] << " |";
+            for (auto n : wouldPrune[d]) cout << ' ' << n;
+            cout << '\n';
+        }
+        cout << "Reverse futility returns/eligible: depth not-improving improving\n";
+        for (int d=1; d<=6; ++d) cout << d << ' ' << returns[d][0] << '/' << rfp[d][0]
+                                     << ' ' << returns[d][1] << '/' << rfp[d][1] << '\n';
+        cout << "LMR candidates " << candidates << " clamped-low " << clampLow << " clamped-high " << clampHigh
+             << "\nGroup reduced mean-plies retries confirmed failed final-beta PV-in-window\n";
+        all.print("total"); kind[0].print("PV"); kind[1].print("cut"); kind[2].print("all-node");
+        improving[0].print("not-improving"); improving[1].print("improving");
+        remembered[0].print("no-stored-PV"); remembered[1].print("stored-PV");
+        type[0].print("bad-capture"); type[1].print("quiet");
+        byHist[0].print("quiet-negative"); byHist[1].print("quiet-zero"); byHist[2].print("quiet-positive");
+        const char* labels[] = {"move2","move3","move4-5","move6-9","move10-19","move20+"};
+        for (int i=0; i<6; ++i) byMove[i].print(labels[i]);
+        for (int i=1; i<=6; ++i) size[i].print("R"+to_string(i)+(i==6 ? "+" : ""));
+        for (int i=3; i<=16; ++i) byDepth[i].print("D"+to_string(i)+(i==16 ? "+" : ""));
+    }
+};
+static SearchDetail detail;
+
+string moveToStr(const Move& m);
+struct RootTrace {
+    struct Row { Move move; int score, alpha, beta, hist, reduction; uint64_t nodes; };
+    vector<Row> rows;
+    bool enabled = false;
+    void print(int depth, int alpha, int beta, int score) const {
+        uint64_t total = 0;
+        for (const auto& row : rows) total += row.nodes;
+        cout << "depth " << depth << " window [" << alpha << ',' << beta << "] "
+             << (score<=alpha ? "fail-low" : score>=beta ? "fail-high" : "complete")
+             << "\nmove bound:score nodes effort% quiet-history initial-R\n";
+        for (const auto& r : rows) {
+            const char* bound = r.score<=r.alpha ? "upper" : r.score>=r.beta ? "lower" : "exact";
+            cout << moveToStr(r.move) << ' ' << bound << ':' << r.score << ' ' << r.nodes << ' '
+                 << (total ? 100.*r.nodes/total : 0.) << ' ' << r.hist << ' ' << r.reduction << '\n';
+        }
+    }
+};
+static RootTrace trace;
+
 struct SearchCounters {
     uint64_t mainNodes, qnodes, probes, hits, ttCuts;
     uint64_t betaCuts, firstCuts, cutIndex, hashMoveCuts;
@@ -4883,8 +5003,13 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Static Null Move Pruning / Reverse Futility Pruning
     if (!inCheck && !pvNode && !hasExcluded && depth<=6 && ply>0 && abs(beta)<MATE_THRESHOLD) {
+        if constexpr (Profile) ++detail.rfp[depth][improving];
         int margin = 120 * (depth - (improving ? 1 : 0));
-        if (eval - margin >= beta) { STAT(reverseFutility++); return hasNonCheckMove(b) ? eval - margin : 0; }
+        if (eval - margin >= beta) {
+            STAT(reverseFutility++);
+            if constexpr (Profile) ++detail.returns[depth][improving];
+            return hasNonCheckMove(b) ? eval - margin : 0;
+        }
     }
 
     // Razoring: far below alpha at low depth -> verify with a quiescence search and fail low if it agrees.
@@ -4970,6 +5095,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
 
     [[maybe_unused]] int searched = 0;
+    if constexpr (Profile) detail.generated += list.count;
     int bestScore = -INF_SCORE;
     Move bestMove = NO_MOVE;
     int origAlpha = alpha;
@@ -5020,6 +5146,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history record.
         if (!pvNode && !inCheck && isQuiet && depth<=4 && legalCount>0 && bestScore > -MATE_THRESHOLD) {
             int hs = history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
+            if constexpr (Profile) detail.historyGate(depth, history[m.piece][m.to],
+                ch ? &ch[m.piece][m.to] : nullptr, ch2 ? &ch2[m.piece][m.to] : nullptr, hs);
             if (hs < -3500*depth) { STAT(historyPrunes++); continue; }
         }
 
@@ -5051,7 +5179,16 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             continue;
         }
 
-        if constexpr (Profile) ++searched;
+        uint64_t before = 0;
+        int hist = 0, initialR = 0;
+        bool retried = false, held = false;
+        if constexpr (Profile) {
+            ++searched;
+            ++detail.searchedMoves;
+            before = nodeCount;
+            if (isQuiet) hist = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0)
+                                + (ch2 ? ch2[m.piece][m.to] : 0);
+        }
         if (legalCount==1) {
             score = -negamax<Profile>(b, newDepth, -beta, -alpha, ply+1, true, pvNode ? false : !cutNode);
         } else {
@@ -5067,6 +5204,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
                 if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
                 
+                if constexpr (Profile) detail.clamp(reduction, newDepth-1);
                 if (reduction < 0) reduction = 0;
                 if (reduction > newDepth - 1) reduction = newDepth - 1;
             } else if (badCapture && legalCount > 2 && !inCheck && !givesCheck) {
@@ -5074,6 +5212,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 reduction = 1;
                 if (!pvNode && legalCount > 5) reduction++;
                 if (cutNode) reduction++;
+                if constexpr (Profile) detail.clamp(reduction, newDepth-1);
                 if (reduction > newDepth - 1) reduction = newDepth - 1;
                 if (reduction < 0) reduction = 0;
             }
@@ -5084,7 +5223,12 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             
             if (score>alpha && reduction>0) {
                 STAT(researches++);
+                if constexpr (Profile) retried = true;
                 score = -negamax<Profile>(b, newDepth, -alpha-1, -alpha, ply+1, true, !cutNode);
+            }
+            if constexpr (Profile) {
+                initialR = reduction;
+                held = retried && score > alpha;
             }
             if (score>alpha && score<beta) {
                 score = -negamax<Profile>(b, newDepth, -beta, -alpha, ply+1, true, false);
@@ -5095,6 +5239,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         unmakeMove(b, m, u);
         if (stopFlag) return 0;
 
+        if constexpr (Profile) {
+            if (initialR > 0) detail.reduction(depth, legalCount, pvNode, cutNode, ttHit && tte.pv,
+                improving, isQuiet, hist, initialR, retried, held, score, alpha, beta);
+            if (!ply && trace.enabled) trace.rows.push_back({m,score,alpha,beta,hist,initialR,nodeCount-before});
+        }
         if (score > bestScore) {
             bestScore = score; bestMove = m;
         }
@@ -5530,20 +5679,27 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     Move lastIterBest = NO_MOVE;
     int stableCount = 0;
 
+    auto attempt = [&](int depth, int alpha, int beta) {
+        if (!profileSearch) return negamax<false>(board, depth, alpha, beta, 0, true);
+        trace.rows.clear();
+        int result = negamax<true>(board, depth, alpha, beta, 0, true);
+        if (trace.enabled && !stopFlag) trace.print(depth, alpha, beta, result);
+        return result;
+    };
     for (int depth=1; depth<=searchMaxDepth; depth++){
         int score;
         rootBestValid = false;
         selDepth = 0;
         curRootDepth = depth;
         if (depth<=2 || !isMain) {
-            score = (profileSearch ? negamax<true> : negamax<false>)(board, depth, -INF_SCORE, INF_SCORE, 0, true, false);
+            score = attempt(depth, -INF_SCORE, INF_SCORE);
         } else {
             int window = 30;
             int alpha = prevScore-window, beta = prevScore+window;
             while (true) {
                 // A completed iteration must actually search the advertised depth.
                 rootBestValid = false;
-                score = (profileSearch ? negamax<true> : negamax<false>)(board, depth, alpha, beta, 0, true, false);
+                score = attempt(depth, alpha, beta);
                 if (stopFlag) break;
                 if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2); }
                 else if (score >= beta) { beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2); }
@@ -5563,6 +5719,9 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         // The TT may contain an older/deeper bound or a colliding entry; use the
         // move from this completed root search, not whatever happens to be in it.
         if (rootBestValid) globalBestMove = rootBestMove;
+        if (trace.enabled && rootBestValid)
+            cout << "Completed depth " << depth << " best " << moveToStr(rootBestMove)
+                 << " score " << score << " cumulative nodes " << nodeCount << endl;
 
         if (!isMain) continue;
         const uint64_t nodes = totalSearchNodes();
@@ -7264,12 +7423,42 @@ int main(int argc, char* argv[]) {
     }
 
     if (argc > 1 && string(argv[1]) == "sf19profile") return s19ProfileMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "rootprofile") {
+        if (argc < 3 || atoi(argv[2]) < 1 || atoi(argv[2]) > MAX_SEARCH_DEPTH) {
+            cerr << "usage: rootprofile DEPTH [startpos | \"FEN\"] [moves UCI ...]\n";
+            return 1;
+        }
+        Board board;
+        if (argc < 4 || string(argv[3]) == "startpos") setupStartPosition(board);
+        else if (!parseFen(board, argv[3])) { cerr << "Invalid FEN\n"; return 1; }
+        positionHistory = {board.hash};
+        for (int i=4; i<argc; ++i) {
+            if (i==4 && string(argv[i])=="moves") continue;
+            vector<Move> legal;
+            generateLegalMoves(board, legal);
+            Move move;
+            if (!parseUserMove(board, legal, argv[i], move)) {
+                cerr << "Invalid move: " << argv[i] << endl;
+                return 1;
+            }
+            Undo u;
+            makeMove(board, move, u);
+            positionHistory.push_back(board.hash);
+        }
+        profileSearch = trace.enabled = true;
+        searchMaxDepth = atoi(argv[2]);
+        SearchStats result;
+        runSearch(board, 1000000000LL, result);
+        if (!result.nodes) cout << "No legal moves\n";
+        return 0;
+    }
     if (argc > 1 && string(argv[1]) == "searchprofile") {
         int depth = argc > 2 ? atoi(argv[2]) : 12;
         if (depth < 1 || depth > MAX_SEARCH_DEPTH) return 1;
         profileSearch = true;
         int result = benchMain(depth);
         stats.report();
+        detail.report();
         return result;
     }
     if (argc > 1 && string(argv[1]) == "bench") {

@@ -36,3 +36,36 @@ by the engine is a loss. Unresolved games at 400 plies count as draws.
 five bins count opening pairs scoring 0, 0.5, 1, 1.5 or 2 points. The approximate
 95% Elo interval uses the sample variance of pair scores, not individual games.
 It is not an SPRT or a reliable strength claim for small samples.
+
+## Patch 2A: search diagnostics
+
+`./engine searchprofile 12` (or `14`) includes the previous eight-position summary
+and extra counters. With nn-6abd563d6cfa the reference totals are 1,897,259 and
+5,416,587 nodes. Use ordinary `bench` for speed, not the instrumented search.
+
+- Generated counts pseudo-legal main move-loop entries; searched counts moves
+  actually searched, not retries. History samples are taken at the quiet pruning
+  gate before legality and late pruning. Histogram lower edges are inclusive.
+  Threshold columns are overlapping what-if counts on the unchanged tree, not
+  predictions of nodes saved. The 3500 column is the actual threshold.
+- Reverse futility shows early returns / eligible nodes by effective depth.
+- LMR candidates include reductions clamped to zero. The remaining tables count
+  only positive reductions. R is plies reduced, D is local depth after IIR,
+  move number is the search's legalCount (including late-pruned moves).
+  Stored-PV is the TT flag before combining with the current PV status.
+  Confirmed means the full-depth null-window retry still beat alpha. Final-beta
+  and PV-in-window are outcomes after any subsequent full-window search.
+  These counters cannot detect missed improvements that never triggered a retry.
+
+`rootprofile DEPTH [startpos | "FEN"] [moves UCI ...]` starts a fresh one-thread
+search without book or tablebases. Each aspiration attempt lists child node counts
+(including re-searches), share of that attempt's child nodes, quiet main history
+(zero for non-quiets), initial reduction and internal score bound relative to the
+move's search window. Upper bounds may be reduced-depth results, not exact scores.
+Move replay restores repetition history, not previous searches' TT or heuristics.
+
+Example: pair 70 before White's 16th move:
+
+```sh
+./engine rootprofile 10 startpos moves e2e4 g7g6 d2d4 f8g7 b1c3 d7d6 c1e3 a7a6 h2h3 g8f6 g2g4 f6d7 d1d2 c7c5 g1f3 b8c6 d4d5 c6e5 f3e5 g7e5 f2f4 e5g7 e4e5 b7b5 e5e6 d7b6 f4f5 f7e6 d5e6 b5b4
+```
