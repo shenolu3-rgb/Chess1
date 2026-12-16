@@ -324,7 +324,18 @@ Bitboard ADJ_FILE_MASKS[8];
 Bitboard WHITE_PASSED_MASK[64];
 Bitboard BLACK_PASSED_MASK[64];
 
+// Quiet reductions use 1024 units per ply until the final depth decision.
+constexpr int LMR_SCALE = 1024;
 int LMR_TABLE[64][256];
+
+// Round to nearest, ties toward +infinity. C++17 division truncates toward
+// zero, so correct negative values too (the profiler counts low clamps).
+constexpr int lmrPlies(int units) {
+    int biased = units + LMR_SCALE / 2;
+    return biased / LMR_SCALE - (biased % LMR_SCALE < 0);
+}
+static_assert(lmrPlies(511) == 0 && lmrPlies(512) == 1 &&
+              lmrPlies(-512) == 0 && lmrPlies(-513) == -1);
 
 void initTables(){
     // Attacks
@@ -376,7 +387,10 @@ void initTables(){
         for (int m=0; m<256; m++) {
             LMR_TABLE[d][m] = 0;
             if (d > 0 && m > 0) {
-                LMR_TABLE[d][m] = (int)(0.5 + log(d) * log(m) / 2.25);
+                // Truncate the nonnegative base rather than rounding twice:
+                // this preserves V2B half-ply boundaries for integer modifiers.
+                const double base = log(d) * log(m) / 2.25;
+                LMR_TABLE[d][m] = static_cast<int>(base * LMR_SCALE);
             }
         }
     }
@@ -5195,15 +5209,18 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             int reduction = 0;
             // Late Move Reductions (LMR)
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
-                reduction = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
-                if (pvNode) reduction--;
-                if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
-                if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
-                if (ttPv && !pvNode) reduction++;                                                 // Keep the current PV reduction discount.
-                if (!improving) reduction++;
-                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
-                if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
-                
+                int units = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
+                if (pvNode) units -= LMR_SCALE;
+                const int historyScore = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0)
+                                         + (ch2 ? ch2[m.piece][m.to] : 0);
+                if (historyScore > 0) units -= LMR_SCALE;
+                if (cutNode) units += LMR_SCALE;
+                if (ttPv && !pvNode) units += LMR_SCALE;
+                if (!improving) units += LMR_SCALE;
+                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) units -= LMR_SCALE;
+                if (ttMove.from != -1 && ttMove.captured != EMPTY) units += LMR_SCALE;
+
+                reduction = lmrPlies(units);
                 if constexpr (Profile) detail.clamp(reduction, newDepth-1);
                 if (reduction < 0) reduction = 0;
                 if (reduction > newDepth - 1) reduction = newDepth - 1;
