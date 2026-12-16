@@ -5199,7 +5199,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 if (pvNode) reduction--;
                 if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
                 if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
-                if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
+                if (ttPv && !pvNode) reduction++;                                                 // Keep the current PV reduction discount.
                 if (!improving) reduction++;
                 if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
                 if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
