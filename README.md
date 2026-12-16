@@ -39,14 +39,23 @@ done
 
 Runs the same eight search positions as `bench 10` and reports aligned zero 4-byte and 16-byte input groups, zero bytes, the per-evaluation distribution, and contiguous zero-run lengths before fc0. The scan is disabled for ordinary `bench`/UCI runs; it does not change SF19 counters or evaluations.
 
-ARM auto mode uses packed sparse fc0 when at least 64 of 256 aligned 4-byte groups are zero (25%); otherwise it uses the dense kernel. `NN_FC0_SPARSE=0` forces dense, `1` forces sparse (portable if NEON is disabled), and `auto` restores the default. `NN_FC0_SPARSE_MIN=0..256` changes the auto threshold. x86 stays dense by default; forcing sparse there uses the portable packed reference. `sf19kernels` compares packed sparse kernels to independent portable dense and row-major sparse references.
+ARM auto mode uses packed sparse fc0 when at least 64 of 256 aligned 4-byte groups are zero (25%); otherwise it uses the dense kernel. `NN_SPARSE=0` forces dense, `1` forces sparse (portable if NEON is disabled), and `auto` restores the default. `NN_FC0_SPARSE` remains a backward-compatible alias; if both are nonempty, `NN_SPARSE` wins. `NN_FC0_SPARSE_MIN=0..256` changes the auto threshold. x86 stays dense by default; forcing sparse there uses the portable packed reference. `sf19kernels` compares packed sparse kernels to independent portable dense and row-major sparse references. Defaults when unset: `NN_FINNY=1`, `NN_SPARSE=auto`, `NN_PREFETCH_MODE=split`, `NN_PREFETCH_LINES=4`.
 
 ```sh
 ./engine sf19fc0bench nn-6abd563d6cfa.nnue 10000
-# Search A/B: run each command three times and take the median NPS.
-NN_FC0_SPARSE=0 ./engine bench 10 nn-6abd563d6cfa.nnue
-NN_FC0_SPARSE=1 ./engine bench 10 nn-6abd563d6cfa.nnue
-NN_FC0_SPARSE=auto ./engine bench 10 nn-6abd563d6cfa.nnue
+# Independent tablet A/Bs; run each command three times and take the median NPS.
+NET=nn-6abd563d6cfa.nnue
+export NN_FINNY=1 NN_PREFETCH_LINES=4
+unset NN_SPARSE NN_FC0_SPARSE NN_PREFETCH_MODE
+for round in 1 2 3; do
+  echo "round=$round sparse=auto prefetch=split"; ./engine bench 10 "$NET"
+  echo "round=$round sparse=0 prefetch=split"; NN_SPARSE=0 ./engine bench 10 "$NET"
+  echo "round=$round sparse=1 prefetch=split"; NN_SPARSE=1 ./engine bench 10 "$NET"
+  for mode in off batch split both ahead4 ahead8 ahead16; do
+    echo "round=$round sparse=0 prefetch=$mode"
+    NN_SPARSE=0 NN_PREFETCH_MODE=$mode ./engine bench 10 "$NET"
+  done
+done
 ```
 
 `sf19fc0bench` reports medians for portable/active dense and portable/NEON/DotProd sparse kernels (when available), using real network weights, dense and 37%-zero synthetic inputs, and the eight bench FENs. Sparse timings include the one-time-per-evaluation group scan.

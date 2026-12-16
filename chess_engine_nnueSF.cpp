@@ -647,12 +647,15 @@ namespace NNUE {
     static S19Fc0SparseMode s19Fc0SparseMode = S19Fc0SparseAuto;
     static int s19Fc0SparseMin = 64;  // 25% zero groups; dense fallback below this threshold
     static void s19InitFc0Sparse() {
-        const char* v = getenv("NN_FC0_SPARSE");
+        // NN_SPARSE is the short tablet switch; the original name remains a fallback alias.
+        const char* name = "NN_SPARSE";
+        const char* v = getenv(name);
+        if (!v || !*v) { name = "NN_FC0_SPARSE"; v = getenv(name); }
         if (v && *v) {
             if (strcmp(v, "auto") == 0) s19Fc0SparseMode = S19Fc0SparseAuto;
             else if (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "sparse") == 0) s19Fc0SparseMode = S19Fc0SparseOn;
             else if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0 || strcmp(v, "dense") == 0) s19Fc0SparseMode = S19Fc0SparseOff;
-            else cerr << "info string NN_FC0_SPARSE=" << v << " ignored (auto, 1 or 0)" << endl;
+            else cerr << "info string " << name << '=' << v << " ignored (auto, 1 or 0)" << endl;
         }
         v = getenv("NN_FC0_SPARSE_MIN");
         if (v && *v) {
@@ -7139,7 +7142,7 @@ int main(int argc, char* argv[]) {
     initTables();
     initZobrist();
     NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES / MODE, read once
-    NNUE::s19InitFc0Sparse();        // NN_FC0_SPARSE / MIN, read once
+    NNUE::s19InitFc0Sparse();        // NN_SPARSE (legacy NN_FC0_SPARSE) / MIN, read once
     NNUE::s19InitFinny();            // NN_FINNY / STATS, read once
     execDir = executableDir(argc > 0 ? argv[0] : "");
     memset(history, 0, sizeof(history));
