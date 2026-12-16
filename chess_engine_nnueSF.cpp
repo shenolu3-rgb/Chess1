@@ -54,19 +54,26 @@ using namespace std;
 // One 16-call batch per stride batches is timed, with a hashed phase per category/context/window;
 // unsampled calls only count. Batching keeps short-call branches predictable. Separate parent contexts
 // let exclusive time subtract independently sampled nested work without timing every child of a
-// sampled parent. The timer is calibrated once and subtracted.
+// sampled parent. Finny refresh paths and make-flush updates are timed exactly; copies are sampled.
+// The timer is calibrated once and subtracted.
 namespace Sf19Profile {
-    enum Category { IncrementalUpdate, RowUpdates, FullRefresh, Transform, Fc0, Fc1, Fc2, MoveGeneration,
-                    MakeUnmake, See, AttackDetection, TtProbes, Count };
+    enum Category { IncrementalUpdate, RowUpdates, FullRefresh, FinnyDelta, FinnyRebuild, FinnyHit,
+                    Transform, Fc0, Fc0Scan, Fc0Sparse, Fc0Dense, Fc1, Fc2, MoveGeneration,
+                    MakeUnmake, AccSave, AccRestore, FlushMake, FlushEval, FlushNoop, See,
+                    AttackDetection, TtProbes, Count };
 #ifdef SF19_PROFILE
     static constexpr bool compiled = true;
     struct Stat { uint64_t calls = 0, samples = 0, elapsed = 0; unsigned phase = 0; };
     struct State { bool enabled = false; unsigned stride = 64, shift = 6; int parent = -1; uint64_t clockCost = 0;
+                   uint64_t pendingPruned = 0, immediateFlushes = 0, immediateUpdateNs = 0, wastedFlushes = 0,
+                            wastedUpdateNs = 0, lastMakeUpdateNs = 0, makeUpdateTotalNs = 0;
+                   uint64_t rowsRead[Count + 1]{}, rowsLogical[Count + 1]{};
                    Stat stats[Count][Count + 1]{}; };
     static thread_local State state;
 
     static constexpr bool hasChildren(Category c) {
-        return c == IncrementalUpdate || c == FullRefresh || c == MoveGeneration || c == MakeUnmake || c == See;
+        return c == IncrementalUpdate || c == FullRefresh || c == FinnyDelta || c == FinnyRebuild ||
+               c == Fc0 || c == MoveGeneration || c == MakeUnmake || c == FlushMake || c == FlushEval || c == See;
     }
     inline uint32_t mix32(uint32_t x) {
         x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
@@ -88,6 +95,23 @@ namespace Sf19Profile {
         if (state.clockCost == UINT64_MAX) state.clockCost = 0;
     }
     inline void enable(bool value) { state.enabled = value; }
+    inline bool active() { return state.enabled; }
+    inline void resetMakeUpdate() { if (state.enabled) state.lastMakeUpdateNs = 0; }
+    inline uint64_t makeUpdateNs() { return state.enabled ? state.lastMakeUpdateNs : 0; }
+    inline void pruned(bool parentFlush, uint64_t updateNs) {
+        if (!state.enabled) return;
+        ++state.pendingPruned;
+        if (parentFlush) { ++state.immediateFlushes; state.immediateUpdateNs += updateNs; }
+    }
+    inline void neverEvaluated(uint64_t updateNs) {
+        if (!state.enabled) return;
+        ++state.wastedFlushes; state.wastedUpdateNs += updateNs;
+    }
+    inline void rows(int n, int logical) {
+        if (!state.enabled) return;
+        state.rowsRead[state.parent + 1] += (uint64_t)n;
+        state.rowsLogical[state.parent + 1] += (uint64_t)(logical >= 0 ? logical : n);
+    }
 
     __attribute__((noinline)) static void record(Category c, int parent, uint64_t elapsed) {
         const uint64_t work = elapsed > state.clockCost ? elapsed - state.clockCost : 0;
@@ -97,7 +121,7 @@ namespace Sf19Profile {
     template<Category C> class Scope {
         int parent = -2;  // -2 disabled, -1 root, otherwise parent category
         uint64_t start = 0;
-        bool sampled = false;
+        bool sampled = false, exact = false;
     public:
         __attribute__((always_inline)) Scope() {
             if (!state.enabled) return;
@@ -112,11 +136,18 @@ namespace Sf19Profile {
                                                      + (C + 1u) * 0x9e3779b9u
                                                      + (unsigned)(parent + 2) * 0x85ebca6bu) & mask;
             sampled = (((s.calls - 1) >> batchShift) & mask) == s.phase;
+            if constexpr (C == IncrementalUpdate) exact = parent == FlushMake;
+            if constexpr (C == FullRefresh || C == FinnyDelta || C == FinnyRebuild || C == FinnyHit) exact = true;
             if constexpr (hasChildren(C)) state.parent = C;
-            if (sampled) start = now();
+            if (sampled || exact) start = now();
         }
         __attribute__((always_inline)) ~Scope() {
-            if (sampled) record(C, parent, now() - start);
+            if (sampled || exact) {
+                const uint64_t elapsed = now() - start;
+                const uint64_t work = elapsed > state.clockCost ? elapsed - state.clockCost : 0;
+                if (sampled || exact) record(C, parent, elapsed);
+                if constexpr (C == IncrementalUpdate) if (exact) { state.lastMakeUpdateNs = work; state.makeUpdateTotalNs += work; }
+            }
             if constexpr (hasChildren(C)) if (parent != -2) state.parent = parent;
         }
         Scope(const Scope&) = delete;
@@ -124,14 +155,20 @@ namespace Sf19Profile {
     };
 
     inline void report(uint64_t wallNs) {
-        static const char* names[Count] = {"incremental update", "row updates", "full refreshes", "transform", "fc0", "fc1",
-                                           "fc2", "move generation", "make/unmake", "SEE", "attack detection", "TT probes"};
+        static const char* names[Count] = {"incremental update", "row updates", "Finny refresh total", "Finny delta attempts",
+            "Finny rebuilds", "Finny identical", "transform", "fc0", "fc0 scan", "fc0 sparse", "fc0 dense", "fc1", "fc2",
+            "move generation", "make/unmake", "accumulator save", "accumulator restore", "flush at make", "flush at eval",
+            "flush no-op", "SEE", "attack detection", "TT probes"};
         ostringstream out;
         out << "\nSF19 profile: 1/" << state.stride << " call sampling (16-call batches; first per context); search-only wall "
             << fixed << setprecision(3) << wallNs / 1e9 << " s; timer " << state.clockCost << " ns\n";
-        out << "category              calls     samples   exclusive%  inclusive%  avg incl ns\n";
+        out << "category                  calls     samples   exclusive%  inclusive%  avg incl ns\n";
         double nested[Count]{}, estimates[Count]{};
         uint64_t calls[Count]{}, samples[Count]{};
+        auto context = [&](Category c, int parent) {
+            const Stat& s = state.stats[c][parent + 1];
+            return s.samples ? (double)s.elapsed * s.calls / s.samples : 0.0;
+        };
         for (int c = 0; c < Count; ++c) for (int ctx = 0; ctx <= Count; ++ctx) {
             const Stat& s = state.stats[c][ctx];
             calls[c] += s.calls; samples[c] += s.samples;
@@ -144,13 +181,51 @@ namespace Sf19Profile {
             const double exclusive = wallNs ? max(0.0, estimates[c] - nested[c]) * 100 / wallNs : 0;
             const double inclusive = wallNs ? estimates[c] * 100 / wallNs : 0;
             total += exclusive;
-            out << left << setw(21) << names[c] << right << setw(10) << calls[c] << setw(11) << samples[c]
+            out << left << setw(24) << names[c] << right << setw(10) << calls[c] << setw(11) << samples[c]
                 << setw(12) << fixed << setprecision(2) << exclusive << setw(12) << inclusive
                 << setw(13) << (calls[c] ? estimates[c] / calls[c] : 0) << '\n';
         }
+        const auto rowContext = [&](Category parent) { return state.stats[RowUpdates][parent + 1].calls; };
+        const auto read = [&](Category parent) { return state.rowsRead[parent + 1]; };
+        const auto logical = [&](Category parent) { return state.rowsLogical[parent + 1]; };
+        const double rowInc = context(RowUpdates, IncrementalUpdate), rowDelta = context(RowUpdates, FinnyDelta),
+                     rowRebuild = context(RowUpdates, FinnyRebuild);
+        const uint64_t rowKnown = rowContext(IncrementalUpdate) + rowContext(FinnyDelta) + rowContext(FinnyRebuild);
+        uint64_t readTotal = 0, logicalTotal = 0;
+        for (int ctx = 0; ctx <= Count; ++ctx) { readTotal += state.rowsRead[ctx]; logicalTotal += state.rowsLogical[ctx]; }
+        out << "row updates by parent (calls / actual rows / logical rows / ms): incremental " << rowContext(IncrementalUpdate)
+            << " / " << read(IncrementalUpdate) << " / " << logical(IncrementalUpdate) << " / " << fixed << setprecision(2) << rowInc / 1e6
+            << "; Finny delta " << rowContext(FinnyDelta) << " / " << read(FinnyDelta) << " / " << logical(FinnyDelta) << " / " << rowDelta / 1e6
+            << "; rebuild " << rowContext(FinnyRebuild) << " / " << read(FinnyRebuild) << " / " << logical(FinnyRebuild) << " / " << rowRebuild / 1e6
+            << "; other " << (calls[RowUpdates] - rowKnown) << " / " << readTotal - read(IncrementalUpdate) - read(FinnyDelta) - read(FinnyRebuild)
+            << " / " << logicalTotal - logical(IncrementalUpdate) - logical(FinnyDelta) - logical(FinnyRebuild)
+            << " / " << max(0.0, estimates[RowUpdates] - rowInc - rowDelta - rowRebuild) / 1e6 << " ms\n";
+        const double copyNs = estimates[AccSave] + estimates[AccRestore];
+        const uint64_t copyCalls = calls[AccSave] + calls[AccRestore];
+        const double wastedNs = (double)state.wastedUpdateNs;
+        const double upperNs = copyNs + wastedNs;
+        const double upperPct = wallNs ? upperNs * 100 / wallNs : 0;
+        out << "accumulator copies: save " << calls[AccSave] << " / " << estimates[AccSave] / 1e6
+            << " ms; restore " << calls[AccRestore] << " / " << estimates[AccRestore] / 1e6 << " ms; total "
+            << copyCalls << " / " << copyNs / 1e6 << " ms (" << (wallNs ? copyNs * 100 / wallNs : 0)
+            << "%, " << copyCalls * 4096.0 / 1048576.0 << " MiB at 4 KiB/call)\n";
+        out << "flushes: make " << calls[FlushMake] << ", eval " << calls[FlushEval] << ", no-op " << calls[FlushNoop]
+            << "; unflushed children " << state.pendingPruned << "; make->unflushed child " << state.immediateFlushes
+            << " / " << state.immediateUpdateNs / 1e6 << " ms; make flush never evaluated " << state.wastedFlushes
+            << " / " << wastedNs / 1e6 << " ms (" << (wallNs ? wastedNs * 100 / wallNs : 0) << "%)\n";
+        const auto noopMake = state.stats[FlushNoop][MakeUnmake + 1].calls;
+        const auto noopEval = state.stats[FlushNoop][0].calls;
+        out << "flush-at-make update work (exact): " << state.makeUpdateTotalNs / 1e6 << " ms ("
+            << (wallNs ? state.makeUpdateTotalNs * 100.0 / wallNs : 0) << "% of wall; copy excluded)\n";
+        out << "no-op flushes: at make " << noopMake << " / " << context(FlushNoop, MakeUnmake) / 1e6
+            << " ms; at eval " << noopEval << " / " << context(FlushNoop, -1) / 1e6
+            << " ms; other " << (calls[FlushNoop] - noopMake - noopEval) << " (excluded from upper bound)\n";
+        out << "per-ply stack upper bound: " << upperNs / 1e6 << " ms (" << upperPct << "% of wall; "
+            << (upperPct < 100 ? upperPct * 100 / (100 - upperPct) : 0) << "% NPS ceiling); copies + never-evaluated make updates only, no new stack cost\n";
         out << "exclusive total " << fixed << setprecision(2) << total << "%; other/unattributed "
             << (total < 100 ? 100 - total : 0) << "%\n";
-        out << "exclusive subtracts sampled nested work; inclusive may overlap. Percentages are estimates.\n";
+        out << "exclusive subtracts sampled nested work; inclusive may overlap. Finny refresh total is dispatch; delta attempts include fallbacks; rebuilds are separate.\n";
+        out << "Finny refresh paths and make-flush incremental updates are timed exactly; copies are sampled. A never-evaluated make flush was not needed by that position before unmake.\n";
         out << "Call counts exclude FEN setup/TT reset; SF19 counters retain bench totals. Other includes uninstrumented work/overhead.\n";
         cout << out.str();
     }
@@ -159,6 +234,12 @@ namespace Sf19Profile {
     template<Category> struct Scope {};
     inline void init(unsigned) {}
     inline void enable(bool) {}
+    inline bool active() { return false; }
+    inline void resetMakeUpdate() {}
+    inline uint64_t makeUpdateNs() { return 0; }
+    inline void pruned(bool, uint64_t) {}
+    inline void neverEvaluated(uint64_t) {}
+    inline void rows(int, int) {}
     inline void report(uint64_t) {}
 #endif
 }
@@ -268,6 +349,7 @@ static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
     return ((uint32_t)t.attacker << 17) | ((uint32_t)t.from << 11) | ((uint32_t)t.to << 5) | (uint32_t)attacked;
 }
 
+struct Undo;
 struct Board {
     Bitboard pieceBB[12];
     Bitboard colorBB[2];
@@ -281,7 +363,11 @@ struct Board {
     uint64_t hash;
     // Lazy NNUE update: inside the search a move only RECORDS what changed (nnPend); the accumulators are
     // brought up to date the first time they are needed (flush). Moves that get pruned never pay for it.
-    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
+    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false;
+#ifdef SF19_PROFILE
+        Undo* profileOwner = nullptr;     // live only for a search move; cleared when its Undo leaves scope
+#endif
+    };
     alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
@@ -297,6 +383,11 @@ struct Undo {
     int halfmoveClock;
     int fullmoveNumber;
     uint64_t hashBefore;
+#ifdef SF19_PROFILE
+    bool profileLazy = false, profileParentFlush = false, profileOwnFlushMake = false, profileOwnEval = false;
+    uint64_t profileParentFlushUpdateNs = 0, profileOwnUpdateNs = 0;
+    Undo* profilePreviousOwner = nullptr;
+#endif
 };
 
 struct NullUndo {
@@ -646,6 +737,9 @@ namespace NNUE {
     enum S19Fc0SparseMode { S19Fc0SparseAuto, S19Fc0SparseOn, S19Fc0SparseOff };
     static S19Fc0SparseMode s19Fc0SparseMode = S19Fc0SparseAuto;
     static int s19Fc0SparseMin = 64;  // 25% zero groups; dense fallback below this threshold
+    static const char* s19Fc0ModeName() {
+        return s19Fc0SparseMode == S19Fc0SparseOn ? "sparse" : (s19Fc0SparseMode == S19Fc0SparseOff ? "dense" : "auto");
+    }
     static void s19InitFc0Sparse() {
         // NN_SPARSE is the short tablet switch; the original name remains a fallback alias.
         const char* name = "NN_SPARSE";
@@ -693,6 +787,14 @@ namespace NNUE {
     static S19PrefetchMode s19PrefetchMode = S19PrefetchSplit;
     static bool s19PrefetchEarly = true;
     static int s19PrefetchLines = 4;
+    static const char* s19PrefetchModeName() {
+        switch (s19PrefetchMode) {
+            case S19PrefetchOff: return "off"; case S19PrefetchBatch: return "batch";
+            case S19PrefetchBoth: return "both"; case S19PrefetchAhead4: return "ahead4";
+            case S19PrefetchAhead8: return "ahead8"; case S19PrefetchAhead16: return "ahead16";
+            default: return "split";
+        }
+    }
     // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
     // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
     // Kept this way the default is four inlined prefetches and one predictable branch.
@@ -1565,6 +1667,7 @@ namespace NNUE {
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                     const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1) {
         Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
+        Sf19Profile::rows(n, logical);
         // Logical rows preserve the old full-refresh counter; n is what actually touched weights.
         s19StatRows += (uint64_t)(logical >= 0 ? logical : n);
         s19StatRowsRead += (uint64_t)n;
@@ -1720,6 +1823,7 @@ namespace NNUE {
 
     // Independent from-scratch reference; tests call this directly so Finny cannot mask a bug.
     static int s19RefreshFullInto(const Board& b, int p, int16_t* acc, const S19Pos* target = nullptr) {
+        Sf19Profile::Scope<Sf19Profile::FinnyRebuild> profile;
         const int ksq = kingSquare(b, p);
         const int block = s19Block(b.pieceBB, p);
         S19Pos own;
@@ -1777,6 +1881,7 @@ namespace NNUE {
     // target feature count, or -1 when a full rebuild is safer (large diff or local-list overflow).
     static int s19FinnyDiff(const Board& b, int p, int ksq, int block, const S19Pos& pos,
                              S19FinnyEntry& e, int16_t* acc, Bitboard dirty) {
+        Sf19Profile::Scope<Sf19Profile::FinnyDelta> profile;
         if (popcount(dirty) > 16) return -1;
         int16_t* accs[S19_MAX_ROWS]; const int8_t* rows[S19_MAX_ROWS]; uint8_t add[S19_MAX_ROWS];
         int n = 0, removed = 0, added = 0;
@@ -1868,6 +1973,7 @@ namespace NNUE {
                 for (int pc = 0; pc < 12; ++pc) dirty |= e.pos.bb[pc] ^ pos.bb[pc];
                 if (!dirty) {
                     ++s19StatFinnySame;
+                    Sf19Profile::Scope<Sf19Profile::FinnyHit> hitProfile;
                     memcpy(acc, e.acc, sizeof(e.acc));
                     s19StatRows += (uint64_t)e.featureCount;  // logical baseline, no weight rows read
                 } else {
@@ -2531,11 +2637,17 @@ namespace NNUE {
 #endif
         if (trySparse && packed) {
             uint8_t groups[S19_FC0_GROUPS];
-            const int n = s19Fc0NonzeroGroups(x, groups);
+            int n;
+            {
+                Sf19Profile::Scope<Sf19Profile::Fc0Scan> profile;
+                n = s19Fc0NonzeroGroups(x, groups);
+            }
             if (s19Fc0SparseMode == S19Fc0SparseOn || S19_FC0_GROUPS - n >= s19Fc0SparseMin) {
+                Sf19Profile::Scope<Sf19Profile::Fc0Sparse> profile;
                 s19Fc0SparsePacked(packed, x, bias, out, groups, n); return;
             }
         }
+        Sf19Profile::Scope<Sf19Profile::Fc0Dense> profile;
         s19Fc0Dense(rowMajor, x, bias, out);
     }
     // Name of the kernel the first layer will actually use, for the self-test report.
@@ -3183,17 +3295,26 @@ namespace NNUE {
     // move, so that unmakeMove can restore them.
     inline void flush(const Board& b) {
         Board::NNPend& q = b.nnPend;
-        if (!q.valid) return;
+        if (!q.valid) {
+            Sf19Profile::Scope<Sf19Profile::FlushNoop> profile;
+            return;
+        }
         nnSaveAcc(b, q.save);
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
         if (isSf19) s19ApplyMove(b, b.nnS19Move);
         else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
         q.valid = false;
+#ifdef SF19_PROFILE
+        if (!Sf19Profile::active()) q.profileOwner = nullptr;
+#endif
     }
 
     // Rebuild the accumulators of a board from scratch (after setting up a position, or after enabling NNUE).
     void refresh(Board& b) {
         b.nnPend.valid = false;
+#ifdef SF19_PROFILE
+        b.nnPend.profileOwner = nullptr;
+#endif
         if (!enabled) return;
         b.nnPsqt[0] = b.nnPsqt[1] = 0;
         if (isSf19) { s19RefreshSide(b,WHITE); s19RefreshSide(b,BLACK); return; }
@@ -3293,7 +3414,16 @@ namespace NNUE {
 
     // Fast version: uses the incrementally maintained accumulators stored in the board.
     inline int evaluateIncremental(const Board& b) {
+#ifdef SF19_PROFILE
+        if (isSf19 && b.nnLazy && Sf19Profile::active() && b.nnPend.profileOwner)
+            b.nnPend.profileOwner->profileOwnEval = true;
+        if (b.nnPend.valid) {
+            Sf19Profile::Scope<Sf19Profile::FlushEval> profile;
+            flush(b);
+        } else flush(b);
+#else
         flush(b);
+#endif
         if (isSf19) return s19EvaluateIncremental(b);
         if (isRenegade) return rOutput(b,b.nnAcc);
         return output<int16_t>(b.nnAcc, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
@@ -3364,9 +3494,11 @@ namespace NNUE {
 // goes per perspective and only as wide as the loaded network uses.
 inline size_t nnAccBytes() { return (size_t)NNUE::accWidth * sizeof(int16_t); }
 inline void nnSaveAcc(const Board& b, int16_t (*dst)[NN_H]) {
+    Sf19Profile::Scope<Sf19Profile::AccSave> profile;
     for (int p = 0; p < 2; ++p) memcpy(dst[p], b.nnAcc[p], nnAccBytes());
 }
 inline void nnLoadAcc(Board& b, const int16_t (*src)[NN_H]) {
+    Sf19Profile::Scope<Sf19Profile::AccRestore> profile;
     for (int p = 0; p < 2; ++p) memcpy(b.nnAcc[p], src[p], nnAccBytes());
 }
 inline void clearPiece(Board&b,int pc,int sq){
@@ -3384,9 +3516,31 @@ void makeMove(Board& b, const Move& m, Undo& u){
     Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     int us = b.side;
     const bool s19 = NNUE::enabled && NNUE::isSf19;
+#ifdef SF19_PROFILE
+    u.profileLazy = s19 && b.nnLazy;
+    u.profileParentFlush = false; u.profileOwnFlushMake = false; u.profileOwnEval = false;
+    u.profileParentFlushUpdateNs = 0; u.profileOwnUpdateNs = 0;
+    u.profilePreviousOwner = u.profileLazy ? b.nnPend.profileOwner : nullptr;
+#endif
     if (NNUE::enabled) {
-        if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
-        else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+        if (b.nnLazy) {
+#ifdef SF19_PROFILE
+            if (b.nnPend.valid) {
+                u.profileParentFlush = Sf19Profile::active();
+                Undo* owner = b.nnPend.profileOwner;
+                if (owner && u.profileParentFlush) owner->profileOwnFlushMake = true;
+                Sf19Profile::resetMakeUpdate();
+                {
+                    Sf19Profile::Scope<Sf19Profile::FlushMake> flushProfile;
+                    NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
+                }
+                u.profileParentFlushUpdateNs = Sf19Profile::makeUpdateNs();
+                if (owner && u.profileParentFlush) owner->profileOwnUpdateNs = u.profileParentFlushUpdateNs;
+            } else NNUE::flush(b);
+#else
+            NNUE::flush(b);                                  // lazy: the parent's pending update must be applied first
+#endif
+        } else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
     }
     // Same trick as the other networks: a search move that may never be evaluated only records
     // itself. The pre-position and threat diff are reconstructed in flush() when actually needed.
@@ -3395,6 +3549,9 @@ void makeMove(Board& b, const Move& m, Undo& u){
         b.nnS19Move = m;
         q.sub1Pc = -1; q.sub2Pc = -1;
         q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
+#ifdef SF19_PROFILE
+        q.profileOwner = &u;
+#endif
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -3490,8 +3647,18 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.fullmoveNumber = u.fullmoveNumber;
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
-        if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+        if (b.nnPend.valid) {
+#ifdef SF19_PROFILE
+            Sf19Profile::pruned(u.profileParentFlush, u.profileParentFlushUpdateNs);
+#endif
+            b.nnPend.valid = false;                              // the move was never applied: accumulators are still the old ones
+        } else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+#ifdef SF19_PROFILE
+        if (u.profileLazy) {
+            if (u.profileOwnFlushMake && !u.profileOwnEval) Sf19Profile::neverEvaluated(u.profileOwnUpdateNs);
+            b.nnPend.profileOwner = u.profilePreviousOwner;
+        }
+#endif
     }
     updateOccupancies(b);
 }
@@ -5287,6 +5454,9 @@ void extractPV(const Board& root, Move rootMove, vector<Move>& pv, int maxLen) {
     Board b = root;
     b.nnLazy = false;             // this is a throw-away copy: make/unmake eagerly so no pending update is left
     b.nnPend.valid = false;
+#ifdef SF19_PROFILE
+    b.nnPend.profileOwner = nullptr;
+#endif
     for (int i = 0; i < maxLen; i++) {
         uint64_t key = ttKey(b);
         // The root may be restricted by searchmoves, or replaced by a helper.
@@ -5389,7 +5559,12 @@ struct LazyNN {
     // nnPend.save points at the Undo of the move that recorded the pending update, which lives in
     // the search stack and is gone once we return. Leaving it marked valid would let a later
     // flush() write 6.4 KB through that dangling pointer.
-    ~LazyNN() { b.nnLazy = false; b.nnPend.valid = false; }
+    ~LazyNN() {
+        b.nnLazy = false; b.nnPend.valid = false;
+#ifdef SF19_PROFILE
+        b.nnPend.profileOwner = nullptr;
+#endif
+    }
 };
 
 // Changed only with workers idle. Each worker clears its own TLS on next use.
@@ -6940,7 +7115,12 @@ int benchMain(int depth, unsigned profileStride = 0) {
              << " refreshes " << NNUE::s19StatRefresh << " moves " << NNUE::s19StatMoves << endl;
         if (NNUE::s19FinnyStatsEnabled) NNUE::s19FinnyReport();
     }
-    if (profileStride) Sf19Profile::report(searchWallNs);
+    if (profileStride) {
+        cout << "sf19 profile config: Finny " << (NNUE::s19FinnyEnabled ? "on" : "off") << "; fc0 " << NNUE::s19Fc0ModeName()
+             << " (dense kernel " << NNUE::s19DenseInUse() << "); prefetch " << NNUE::s19PrefetchModeName()
+             << " x" << NNUE::s19PrefetchLines << "; row batch " << NNUE::s19BatchInUse() << '\n';
+        Sf19Profile::report(searchWallNs);
+    }
     return 0;
 }
 

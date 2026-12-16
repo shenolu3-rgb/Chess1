@@ -6,10 +6,14 @@ Build a separate profiler binary (normal builds have empty instrumentation):
 
 ```sh
 make clean && make PROFILE=1 ARCH=''
+# Termux/tablet, if Fathom sources are at fathom/:
+# make -f fathom/Makefile CC=clang CXX=clang++ FATHOM=fathom ARCH='' PROFILE=1
 ./engine sf19profile 10 64
 ```
 
-The command runs the same eight positions as `bench 10` and prints the usual node/SF19 counters plus call counts, samples, and estimated exclusive/inclusive shares. It times one 16-call batch per `stride` batches (default 64; powers of two from 1 to 1024), with a hashed phase that varies per category, parent context and window; the first batch in each context is always sampled. Batching keeps short-call sampling branches predictable. The denominator and call counts exclude FEN setup and TT clearing; the usual SF19 counters retain the bench totals. Nested work is subtracted from exclusive shares; inclusive shares may overlap, and `avg incl ns` is the estimated inclusive time per call. `other/unattributed` includes uninstrumented work and profiler overhead. `attack detection` covers `isSquareAttacked` and SEE's `attackersTo`. An optional network path can follow the stride (or precede it). Rebuild without `PROFILE=1` for normal speed measurements.
+The command runs the same eight positions as `bench 10` and prints the usual node/SF19 counters plus call counts, samples, and estimated exclusive/inclusive shares. It times one 16-call batch per `stride` batches (default 64; powers of two from 1 to 1024), with a hashed phase that varies per category, parent context and window; the first batch in each context is always sampled. Batching keeps short-call sampling branches predictable. Finny refresh dispatch, delta attempts (including fallbacks), from-scratch rebuilds and identical-copy hits are timed exactly; so are incremental updates flushed at `makeMove`. Accumulator save/restore copies remain sampled. The denominator and call counts exclude FEN setup and TT clearing; the usual SF19 counters retain the bench totals. Nested work is subtracted from exclusive shares; inclusive shares may overlap, and `avg incl ns` is the estimated inclusive time per call. `other/unattributed` includes uninstrumented work and profiler overhead. `attack detection` covers `isSquareAttacked` and SEE's `attackersTo`. An optional network path can follow the stride (or precede it). Rebuild without `PROFILE=1` for normal speed measurements.
+
+The report separates `fc0 scan`, `fc0 sparse` and `fc0 dense`; row calls, actual/logical rows and time are split into incremental, Finny delta and rebuild parents. It also reports 4-KiB accumulator save/restore copies, actual make/eval/no-op flushes, unflushed children, and make-flush updates whose position was never evaluated before unmake. The `per-ply stack upper bound` sums sampled copy time and exactly timed never-evaluated make updates (copy excluded from those updates); it is not a speed prediction and excludes stack bookkeeping, cache effects and no-op checks. The `make->unflushed child` subset is shown separately: a parent flushed at make whose immediate child never applied its update may still be evaluated later.
 
 ## SF19 row timing
 
@@ -49,6 +53,7 @@ export NN_FINNY=1 NN_PREFETCH_LINES=4
 unset NN_SPARSE NN_FC0_SPARSE NN_PREFETCH_MODE
 for round in 1 2 3; do
   echo "round=$round sparse=auto prefetch=split"; ./engine bench 10 "$NET"
+  echo "round=$round finny=0 sparse=auto prefetch=split"; NN_FINNY=0 ./engine bench 10 "$NET"
   echo "round=$round sparse=0 prefetch=split"; NN_SPARSE=0 ./engine bench 10 "$NET"
   echo "round=$round sparse=1 prefetch=split"; NN_SPARSE=1 ./engine bench 10 "$NET"
   for mode in off batch split both ahead4 ahead8 ahead16; do
@@ -58,7 +63,7 @@ for round in 1 2 3; do
 done
 ```
 
-`sf19fc0bench` reports medians for portable/active dense and portable/NEON/DotProd sparse kernels (when available), using real network weights, dense and 37%-zero synthetic inputs, and the eight bench FENs. Sparse timings include the one-time-per-evaluation group scan.
+`sf19fc0bench` reports medians for portable/active dense and portable/NEON/DotProd sparse kernels (when available), using real network weights, dense and 37%-zero synthetic inputs, and the eight bench FENs. Sparse timings include the one-time-per-evaluation group scan. For separate profiler runs: `NN_SPARSE=0 ./engine sf19profile 10 64 "$NET"`, `NN_SPARSE=1 ./engine sf19profile 10 64 "$NET"`, and `NN_FINNY=0 NN_FINNY_STATS=1 ./engine sf19profile 10 64 "$NET"`; add `NN_PREFETCH_MODE=...` to isolate prefetch. Do not use profiler NPS for speed comparisons.
 
 ## SF19 Finny refresh cache
 
