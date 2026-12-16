@@ -5248,7 +5248,9 @@ uint16_t getPolyglotMove(const Move& m) {
     return to | (from << 6) | (promo << 12);
 }
 
+static bool ownBook = true;
 Move probeBook(Board& b) {
+    if (!ownBook) return NO_MOVE;
     // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
     // then fall back to the current directory.
     FILE* f = nullptr;
@@ -6106,7 +6108,7 @@ void uciLoop(string pending = "") {
         ss >> token;
         // Search uses the TT, histories, network and positionHistory globally.
         // Stop it before any command that mutates these shared objects.
-        if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go") {
+        if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go" || token == "perft") {
             stopFlag = true;
             ponderFlag = false;
             workers[0].wait();
@@ -6122,6 +6124,7 @@ void uciLoop(string pending = "") {
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
             cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
+            cout << "option name OwnBook type check default true" << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6199,6 +6202,10 @@ void uciLoop(string pending = "") {
                 }
                 searchThreads = n;
                 cout << "info string Threads set to " << n << endl;
+            } else if (name == "OwnBook") {
+                for (char& c : value) c = tolower((unsigned char)c);
+                ownBook = (value == "true" || value == "1" || value == "on");
+                cout << "info string OwnBook " << (ownBook ? "on" : "off") << endl;
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
@@ -6269,7 +6276,12 @@ void uciLoop(string pending = "") {
             long long depth = 0;
             if (!(ss >> depth) || depth < 1) { cout << "info string usage: perft <depth>" << endl; continue; }
             if (depth > 15) { cout << "info string perft depth limited to 15" << endl; depth = 15; }
+            // UCI commands run with workers idle. Leave the live accumulators
+            // untouched: perft only needs board state and restores every move.
+            const bool wasEnabled = NNUE::enabled;
+            NNUE::enabled = false;
             perftCommand(board, (int)depth);
+            NNUE::enabled = wasEnabled;
         } else if (token == "ponderhit") {
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
             ponderFlag = false;

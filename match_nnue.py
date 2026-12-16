@@ -12,6 +12,8 @@ Usage:
     python match_nnue.py engine_nnueRG engine_nnueSF  (one match, 25 openings x 2 colours by default)
     python match_nnue.py nnueRG nnueSF 55 1.0         (the "engine_" part may be left out; 55 openings x 2 colours
                                                        = 110 games, 1 s per move)
+    python match_nnue.py v1 v15 25 --nodes 5000 --hash 64 --threads 1 --seed 42
+    python match_nnue.py --resume MATCH_DIRECTORY
     python match_nnue.py overnight                    (the plan in OVERNIGHT below, one match after the other)
     python match_nnue.py nnueRG nnueSF 55 1.0 + nnueSF nnueRG 55 1.0
                                                       (any number of matches chained with "+")
@@ -30,7 +32,12 @@ Needs:   pip install chess
 import math
 import os
 import random
-import subprocess
+import argparse
+import hashlib
+import json
+import shutil
+from contextlib import ExitStack
+from pathlib import Path
 import sys
 import tempfile
 import time
@@ -80,12 +87,8 @@ ENGINES_USE_OWN_BOOK = False
 ADJUDICATE = True
 WIN_CP, WIN_PLIES = 1000, 6                 # last 6 plies (both engines) all >= +10.00 for one side -> win
 DRAW_CP, DRAW_PLIES, DRAW_MIN_PLY = 10, 20, 120  # last 20 plies all within +-0.10 after ply 120 (move 60) -> draw
-MAX_PLIES = 400                             # hard cap on game length. At the cap the game is NOT simply a draw:
-MOVE_LIMIT_LOOKBACK = 10                    #   the last 10 plies' scores decide it - if their average is at least
-MOVE_LIMIT_WIN_CP = 200                     #   +/-2.00 for one side that side wins, otherwise it is a draw
+MAX_PLIES = 400  # unresolved games at the cap are draws
 
-# The plan started by "python match_nnue.py overnight": (first engine, second engine, openings, seconds per move)
-# Names can be written with or without the "engine_" prefix. Edit this list when you want a different plan.
 OVERNIGHT = [
     ("engine_nnueRG", "engine_nnueSF", 55, 1.0),     # (55 openings x 2 colours = 110 games)
 ]
@@ -309,12 +312,33 @@ def apply_hash(eng, name, hash_mb):
     print(f"  {name}: Hash set to {value} MB (this match only; the engine's default is {opt.default})")
 
 
-def start_engine(name, cwd, hash_mb=None):
-    path = ENGINES[name]
+def start_engine(name, stack, threads, hash_mb=None):
+    # Older Chess1 versions look beside argv[0] even when cwd is empty.
+    # Copy only the executable, linking its networks without duplicating weights.
+    source = Path(ENGINES[name]).resolve()
+    cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="nnue_match_", dir=HOME)))
+    path = source
+    if not ENGINES_USE_OWN_BOOK and (source.parent / "book.bin").exists():
+        path = cwd / source.name
+        shutil.copy2(source, path)
+        for net in source.parent.iterdir():
+            if net.is_file() and net.name != "book.bin" and (
+                    net.suffix in NET_SUFFIXES or net.suffix.startswith(".part_")):
+                (cwd / net.name).symlink_to(net)
+    path = str(path)
     # The engine's own start-up messages (which network it loaded) go to a file so they can be shown.
     err_path = os.path.join(cwd, name + ".stderr")
     with open(err_path, "ab") as err_file:
         eng = chess.engine.SimpleEngine.popen_uci(path, cwd=cwd, stderr=err_file)
+    stack.callback(safe_quit, eng)
+    if "OwnBook" in eng.options:
+        eng.configure({"OwnBook": ENGINES_USE_OWN_BOOK})
+    if "Threads" in eng.options:
+        eng.configure({"Threads": threads})
+    elif threads != 1:
+        raise ValueError(f"{name} has no Threads option")
+    else:
+        print(f"WARNING: {name} has no Threads option; using its default")
     try:
         with open(err_path, errors="replace") as f:
             lines = [ln.strip() for ln in f if "NNUE" in ln]
@@ -324,9 +348,8 @@ def start_engine(name, cwd, hash_mb=None):
     net = NET_OVERRIDES.get(name)
     if net:
         if "EvalFile" not in eng.options:
-            eng.quit()
             sys.exit(f"ERROR: {name} has no EvalFile option, so NET_OVERRIDES cannot be used for it.")
-        eng.configure({"EvalFile": net})
+        eng.configure({"EvalFile": os.path.abspath(net)})
     if "UseNNUE" in eng.options:
         eng.configure({"UseNNUE": True})
     apply_hash(eng, name, hash_mb)
@@ -354,22 +377,13 @@ def probe_tbhits(engine, name):
         return 0
 
 
-def start_engines(name_a, name_b, hash_mb=None):
+def start_engines(name_a, name_b, stack, threads, hash_mb=None):
     check_files([name_a, name_b])
-    # Both engines run in an empty folder: they cannot read their own book.bin, so every game depends only
-    # on evaluation + search (the opening lines are chosen by this script instead).
-    cwd = tempfile.mkdtemp(prefix="nnue_match_")
-    ea = start_engine(name_a, cwd, hash_mb)
-    try:
-        eb = start_engine(name_b, cwd, hash_mb)
-    except BaseException:
-        ea.quit()
-        raise
-
+    ea = start_engine(name_a, stack, threads, hash_mb)
+    eb = start_engine(name_b, stack, threads, hash_mb)
     print("Checking that every engine really uses its network:")
     ok_a, ok_b = verify_nnue_is_active(ea, name_a), verify_nnue_is_active(eb, name_b)
     if not (ok_a and ok_b):
-        ea.quit(); eb.quit()
         sys.exit("ERROR: an engine gives identical scores with UseNNUE on and off - its network is not being used.")
 
     # Tablebases: every engine that has a SyzygyPath option gets them (the match is NOT forced to be equal).
@@ -418,19 +432,7 @@ def adjudicate(white_scores, ply):
     return None
 
 
-def decide_at_move_limit(white_scores):
-    """Game reached MAX_PLIES: give the win to the side the engines clearly thought was ahead, else draw."""
-    recent = [x for x in white_scores[-MOVE_LIMIT_LOOKBACK:] if x is not None]
-    if len(recent) >= MOVE_LIMIT_LOOKBACK // 2:
-        avg = sum(recent) / len(recent)
-        if avg >= MOVE_LIMIT_WIN_CP:
-            return "1-0", f"move limit, White clearly ahead (avg {avg / 100:+.2f})"
-        if avg <= -MOVE_LIMIT_WIN_CP:
-            return "0-1", f"move limit, Black clearly ahead (avg {avg / 100:+.2f})"
-    return "1/2-1/2", "move limit, no clear winner"
-
-
-def play_game(white, black, opening_moves, game_id):
+def play_game(white, black, opening_moves, game_id, limit):
     board = chess.Board()
     for move in opening_moves:
         board.push(move)
@@ -447,11 +449,16 @@ def play_game(white, black, opening_moves, game_id):
         if board.is_fifty_moves():              # 100 half-moves without a capture or pawn move
             return board, "1/2-1/2", "fifty_moves"
         if len(board.move_stack) >= MAX_PLIES:
-            verdict = decide_at_move_limit(white_scores)
-            return board, verdict[0], verdict[1]
+            return board, "1/2-1/2", "move limit"
 
         engine = white if board.turn == chess.WHITE else black
-        res = engine.play(board, chess.engine.Limit(time=TIME_PER_MOVE), game=game_id, info=chess.engine.INFO_SCORE)
+        try:
+            res = engine.play(board, limit, game=game_id, info=chess.engine.INFO_SCORE)
+        except (chess.engine.EngineError, TimeoutError) as exc:
+            # A killed Termux process is not necessarily an engine loss. Keep
+            # the failed game pending, never silently drop half of a pair.
+            side = "White" if board.turn else "Black"
+            raise RuntimeError(f"{side}: {type(exc).__name__}: {exc}") from exc
         move = res.move
         if move is None or move not in board.legal_moves:
             loser_is_white = (board.turn == chess.WHITE)
@@ -470,49 +477,35 @@ def play_game(white, black, opening_moves, game_id):
 # Results
 # ----------------------------------------------------------------------------
 def elo_from_score(s):
-    return None if s <= 0 or s >= 1 else -400 * math.log10(1 / s - 1)
+    return None if s <= 0 or s >= 1 else 400 * math.log10(s / (1-s))
 
 
-def summarize(name_a, name_b, w, d, l):
-    """w, d, l are wins / draws / losses of engine B. Printed and appended to RESULTS_FILE."""
-    import io, contextlib
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        _summarize(name_a, name_b, w, d, l)
-    text = buf.getvalue()
-    print(text, end="")
-    try:
-        with open(RESULTS_FILE, "a") as f:
-            f.write(text)
-    except OSError:
-        pass
-
-
-def _summarize(name_a, name_b, w, d, l):
-    n = w + d + l
-    if n == 0:
-        print("No games finished.")
-        return
-    s = (w + 0.5 * d) / n
-    print(f"\n{name_b} vs {name_a}: +{w} ={d} -{l}   score {100 * s:.1f}% for {name_b}   ({n} games)")
-    elo = elo_from_score(s)
-    if elo is None:
-        print("Elo difference: not defined (score is 0% or 100%).")
-    else:
-        var = (w * (1 - s) ** 2 + d * (0.5 - s) ** 2 + l * s ** 2) / n
-        se = math.sqrt(var / n)
-        lo, hi = elo_from_score(s - 1.96 * se), elo_from_score(s + 1.96 * se)
-        if lo is not None and hi is not None:
-            print(f"Estimated Elo difference ({name_b} minus {name_a}): {round(elo):+d}   (95% range {round(lo):+d} to {round(hi):+d})")
+def paired_summary(scores):
+    """B scores in half-points. The independent sampling unit is an opening."""
+    pairs = [a + b for a, b in zip(scores[::2], scores[1::2])]
+    bins = [pairs.count(i) for i in range(5)]
+    n = len(pairs)
+    complete = scores[:2*n]
+    lines = [f"Complete pairs: {n}, pentanomial [0, 0.5, 1, 1.5, 2]: {bins}",
+             f"B: +{complete.count(2)} ={complete.count(1)} -{complete.count(0)}"]
+    if len(scores) % 2:
+        lines.append("One unpaired game saved but excluded from estimates.")
+    if n:
+        mean = sum(pairs) / (4*n)
+        elo = elo_from_score(mean)
+        lines.append(f"B score: {mean:.2%}, Elo B-A: " + (f"{elo:+.1f}" if elo is not None else "undefined"))
+        if n >= 2 and len(set(pairs)) > 1:
+            se = math.sqrt(sum((p/4 - mean)**2 for p in pairs) / (n*(n-1)))
+            lo, hi = (elo_from_score(mean + z*se) for z in (-1.96, 1.96))
+            if lo is not None and hi is not None:
+                lines.append(f"Approx. paired 95% Elo interval: [{lo:+.1f}, {hi:+.1f}]")
+            else:
+                lines.append("Paired interval reaches score boundary; Elo range unreliable.")
         else:
-            print(f"Estimated Elo difference ({name_b} minus {name_a}): {round(elo):+d}   (too few games for an error range)")
-    if TB_NOTE:
-        print(TB_NOTE)
-    if w + l > 0:
-        los = 0.5 * (1 + math.erf((w - l) / math.sqrt(2 * (w + l))))
-        print(f"Likelihood that {name_b} is really stronger than {name_a}: {100 * los:.0f}%")
-    if n < 100:
-        print("Note: with fewer than ~100 games the result is only a rough hint.")
+            lines.append("Insufficient pair variation for a reliable interval.")
+        if n < 50:
+            lines.append("Small sample: treat estimates as preliminary.")
+    return "\n".join(lines)
 
 
 def list_engines():
@@ -572,7 +565,7 @@ def check_spec(name_a, name_b, pairs, secs, hash_mb=None):
     name_a, name_b = resolved
     if name_a == name_b:
         sys.exit("Pick two different engines.")
-    if pairs < 1 or secs <= 0:
+    if pairs < 1 or not math.isfinite(secs) or secs <= 0:
         sys.exit("Openings must be at least 1 and seconds per move above 0.")
     if hash_mb is not None and hash_mb < 1:
         hash_mb = None
@@ -582,9 +575,7 @@ def check_spec(name_a, name_b, pairs, secs, hash_mb=None):
     return (name_a, name_b, pairs, secs, hash_mb)
 
 
-def parse_args():
-    """Returns a list of matches: [(engine A, engine B, openings, seconds per move, hash MB or None), ...]."""
-    args = sys.argv[1:]
+def parse_args(args, opts):
     if args and args[0] in ("list", "-l", "--list"):
         list_engines(); sys.exit(0)
     if len(ENGINES) < 2:
@@ -592,12 +583,12 @@ def parse_args():
         sys.exit("Need at least two engines to play a match.")
     if args and args[0] == "overnight":
         return [check_spec(*m) for m in OVERNIGHT]
-    if len(args) >= 2:
+    if args:
         matches, seg = [], []
         for tok in args + ["+"]:
             if tok != "+":
                 seg.append(tok); continue
-            if len(seg) < 2:
+            if not 2 <= len(seg) <= 5:
                 sys.exit("Each match needs two engine names, e.g.:  nnueRG nnueSF 55 1.0 + nnueSF nnueRG 55 1.0")
             try:
                 pairs = int(seg[2]) if len(seg) > 2 else NUM_PAIRS
@@ -612,8 +603,12 @@ def parse_args():
     name_a = ask_engine("First engine (A, number or name): ")
     name_b = ask_engine("Second engine (B, number or name): ", exclude=name_a)
     pairs = ask_number("Openings (each played twice, so games = 2 x this)", NUM_PAIRS, int)
-    secs = ask_number("Seconds per move", TIME_PER_MOVE, float)
-    hash_mb = ask_hash(DEFAULT_HASH_MB)
+    if opts.nodes is None:
+        opts.nodes = ask_number("Nodes per move (0 for timed)", 0, int) or None
+    secs = TIME_PER_MOVE if opts.nodes else ask_number("Seconds per move", TIME_PER_MOVE, float)
+    opts.threads = ask_number("Threads per engine", opts.threads, int)
+    opts.seed = ask_number("Opening seed", opts.seed, int)
+    hash_mb = ask_hash(DEFAULT_HASH_MB) if opts.hash is None else opts.hash
     return [check_spec(name_a, name_b, pairs, secs, hash_mb)]
 
 
@@ -624,114 +619,136 @@ def safe_quit(engine):
         pass
 
 
-def run_match(name_a, name_b, pairs, secs, hash_mb=None):
-    """Plays one match. Returns True if it finished, False if the user pressed Ctrl+C."""
-    global TIME_PER_MOVE
-    TIME_PER_MOVE = secs
-    pgn_output = f"match_{name_a}_vs_{name_b}.pgn"
-    hash_text = f"Hash {hash_mb} MB" if hash_mb else "default Hash"
-    print(f"\n=== Match: {name_b} vs {name_a}   |   {pairs} openings x 2 = {pairs * 2} games   |   {secs} s per move   |   {hash_text} ===")
+def atomic_write(path, text):
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(text, encoding='utf8')
+    tmp.replace(path)
 
-    openings = get_openings(pairs, BOOK_PLIES)
-    if not openings:
-        print("ERROR: no opening lines available - match skipped.")
+
+def identity(names):
+    return {name: hashlib.sha256(Path(ENGINES[name]).read_bytes()).hexdigest() for name in names}
+
+
+def match_policy(names):
+    return dict(book=ENGINES_USE_OWN_BOOK, syzygy=find_syzygy_dir(),
+                networks=[NET_OVERRIDES.get(n) for n in names],
+                adjudication=[ADJUDICATE, WIN_CP, WIN_PLIES, DRAW_CP, DRAW_PLIES,
+                              DRAW_MIN_PLY, MAX_PLIES])
+
+
+def new_match(spec, opts):
+    a, b, pairs, secs, size = spec
+    random.seed(opts.seed)
+    lines = get_openings(pairs, BOOK_PLIES)
+    if not lines:
+        sys.exit('No opening lines available.')
+    folder = Path(tempfile.mkdtemp(prefix=f'match_{a}_vs_{b}_', dir='.')).resolve()
+    size = size if opts.hash is None else opts.hash or None
+    config = dict(names=[a, b], policy=match_policy([a,b]), binaries=identity([a, b]), seed=opts.seed,
+                  threads=opts.threads, hash_mb=size, nodes=opts.nodes,
+                  seconds=None if opts.nodes else secs,
+                  openings=[[m.uci() for m in line] for line in lines])
+    atomic_write(folder / 'match.json', json.dumps(config, indent=2))
+    return folder
+
+
+def run_match(folder):
+    config = json.loads((folder / 'match.json').read_text())
+    a, b = config['names']
+    check_files([a, b])
+    if identity([a, b]) != config['binaries']:
+        sys.exit('Engine binary changed. Restore the original or start a new match.')
+    if config['policy'] != match_policy([a,b]):
+        sys.exit('Match settings changed. Restore original settings or start a new match.')
+    limit = chess.engine.Limit(nodes=config['nodes'], time=config['seconds'])
+    budget = f"{limit.nodes} nodes" if limit.nodes else f"{limit.time} s"
+    total = len(config['openings']) * 2
+    header = (f"{b} vs {a}: {total} games, {budget}/move, seed {config['seed']}, "
+              f"Threads {config['threads']}, Hash {config['hash_mb'] or 'default'}")
+    print(header, '\nResume: python match_nnue.py --resume', folder, flush=True)
+    # One atomic record per game is authoritative even after Android kills us.
+    # Rebuild the combined PGN on resume rather than trusting a partial append.
+    def record(idx):
+        return folder / f'game_{idx:06d}.json'
+
+    scores = []
+    output = folder / 'games.pgn'
+    with output.open('w', encoding='utf8') as pgn:
+        while record(len(scores)).exists():
+            saved = json.loads(record(len(scores)).read_text())
+            scores.append(saved['score'])
+            pgn.write(saved['pgn'])
+    if len(scores) == total:
+        print((folder / 'results.txt').read_text() if (folder / 'results.txt').exists() else paired_summary(scores))
         return True
-
-    engines = list(start_engines(name_a, name_b, hash_mb))       # [A, B]; replaced if an engine has to be restarted
-    w = d = l = skipped = 0                             # results of engine B
-    game_num = 0
-    total_games = len(openings) * 2
-    started = time.time()
-    finished = True
-
+    started = time.monotonic()
+    initial = len(scores)
+    context = "startup"
     try:
-        with open(pgn_output, "w") as pgn_file:
-            for pair_idx, opening in enumerate(openings, start=1):
-                for swap in range(2):
-                    game_num += 1
-                    b_white = (swap == 1)                       # colours swap inside each pair
-                    w_name, b_name = (name_b, name_a) if b_white else (name_a, name_b)
-
-                    outcome = None
-                    for attempt in (1, 2):                      # one retry if an engine crashes or hangs
-                        white, black = (engines[1], engines[0]) if b_white else (engines[0], engines[1])
-                        try:
-                            outcome = play_game(white, black, opening, game_num)
-                            break
-                        except KeyboardInterrupt:
-                            raise
-                        except Exception as exc:
-                            print(f"  Game {game_num}: engine problem ({type(exc).__name__}: {exc}); restarting both engines"
-                                  + (" and replaying the game" if attempt == 1 else ""))
-                            for e in engines:
-                                safe_quit(e)
-                            try:
-                                engines = list(start_engines(name_a, name_b, hash_mb))
-                            except BaseException as exc2:
-                                if isinstance(exc2, KeyboardInterrupt):
-                                    raise
-                                print(f"  Could not restart the engines ({exc2}); ending this match.")
-                                raise RuntimeError("engines could not be restarted")
-                    if outcome is None:
-                        skipped += 1
-                        print(f"Game {game_num}/{total_games}: skipped after two engine failures")
-                        continue
-                    board, result, reason = outcome
-
-                    if result == "1/2-1/2":
-                        d += 1
-                    elif (result == "1-0") == b_white:
-                        w += 1
-                    else:
-                        l += 1
-
-                    game = chess.pgn.Game.from_board(board)
-                    game.headers["Event"] = f"{name_b} vs {name_a} (book pairs)"
-                    game.headers["Round"] = f"{pair_idx}.{swap + 1}"
-                    game.headers["White"] = w_name
-                    game.headers["Black"] = b_name
-                    game.headers["Result"] = result
-                    game.headers["Termination"] = reason
-                    game.headers["TimeControl"] = f"{secs}/move"
-                    print(game, file=pgn_file, end="\n\n")
-                    pgn_file.flush()
-
-                    mins = (time.time() - started) / 60
-                    left = mins / game_num * (total_games - game_num)
-                    print(f"Game {game_num}/{total_games} {w_name} vs {b_name}: {result} ({reason}) | "
-                          f"{name_b}: +{w} ={d} -{l} | {mins:.1f} min, ~{left:.0f} min left")
+        with ExitStack() as stack, output.open('a', encoding='utf8') as pgn:
+            if initial < total:
+                engines = start_engines(a, b, stack, config['threads'], config['hash_mb'])
+            for idx in range(initial, total):
+                pair, swap = divmod(idx, 2)
+                moves = [chess.Move.from_uci(m) for m in config['openings'][pair]]
+                white, black = (b, a) if swap else (a, b)
+                context = f"White: {white}, Black: {black}"
+                board, result, reason = play_game(engines[swap], engines[1-swap], moves, idx+1, limit)
+                score = 1 if result == '1/2-1/2' else 2 * int((result == '1-0') == bool(swap))
+                game = chess.pgn.Game.from_board(board)
+                game.headers.update(Event=f'{b} vs {a}', Round=f'{pair+1}.{swap+1}',
+                                    White=white, Black=black, Result=result, Termination=reason,
+                                    TimeControl='-', SearchLimit=budget + '/move', OpeningSeed=str(config['seed']))
+                text = str(game) + '\n\n'
+                atomic_write(record(idx), json.dumps(dict(score=score, pgn=text)))
+                scores.append(score)
+                pgn.write(text)
+                pgn.flush()
+                elapsed = (time.monotonic()-started)/60
+                eta = elapsed * (total-len(scores)) / (len(scores)-initial)
+                print(f'{idx+1}/{total} {white} vs {black}: {result} ({reason}) | '
+                      f'{b}: +{scores.count(2)} ={scores.count(1)} -{scores.count(0)} | ~{eta:.1f} min left')
     except KeyboardInterrupt:
-        print("\nStopped by user - showing the games finished so far.")
-        finished = False
-    except RuntimeError as exc:
-        print(f"\nMatch ended early: {exc}")
+        print('Stopped. Completed games preserved.')
+    except Exception as exc:
+        message = f'{time.ctime()} game {len(scores)+1} ({context}): {type(exc).__name__}: {exc}'
+        with (folder / 'errors.log').open('a') as log:
+            print(message, file=log)
+        print(message)
     finally:
-        for e in engines:
-            safe_quit(e)
-        header = f"[{time.strftime('%Y-%m-%d %H:%M')}] {pairs} openings, {secs} s per move, {hash_text}" + \
-                 (f", {skipped} game(s) skipped" if skipped else "") + ("" if finished else " (STOPPED EARLY)")
-        with open(RESULTS_FILE, "a") as f:
-            f.write("\n" + header + "\n")
-        summarize(name_a, name_b, w, d, l)
-        print(f"Games saved in {pgn_output}")
-    return finished
+        summary = f'{folder}\n{header}\n{TB_NOTE}\n{paired_summary(scores)}\n'
+        print(summary)
+        atomic_write(folder / 'results.txt', summary)
+        with open(RESULTS_FILE, 'a') as f:
+            print(summary, file=f)
+    return len(scores) == total
 
 
 def main():
-    matches = parse_args()
-    if len(matches) > 1:
-        print("Matches that will be played one after the other:")
-        for i, (a, b, p, t, h) in enumerate(matches, start=1):
-            print(f"  {i}. {b} vs {a}: {p * 2} games, {t} s per move, " + (f"Hash {h} MB" if h else "default Hash"))
-    for i, (a, b, p, t, h) in enumerate(matches, start=1):
-        if len(matches) > 1:
-            print(f"\n##### Match {i} of {len(matches)} #####")
-        if not run_match(a, b, p, t, h):
-            print("Queue stopped by user.")
-            break
-    if len(matches) > 1:
-        print(f"\nAll results are also in {RESULTS_FILE}")
+    parser = argparse.ArgumentParser(description='Paired Chess1 matches (candidate is B)')
+    parser.add_argument('matches', nargs='*', help='A B [pairs [seconds [hash]]] or list / overnight')
+    parser.add_argument('-l', '--list', action='store_true')
+    parser.add_argument('--nodes', type=int, help='fixed nodes per move instead of seconds')
+    parser.add_argument('--threads', type=int, default=1)
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--hash', type=int, help='MB per engine; 0 keeps engine defaults')
+    parser.add_argument('--resume', type=Path, help='restore a saved match, including limits and openings')
+    opts = parser.parse_intermixed_args()
+    if opts.list:
+        list_engines()
+        return True
+    if opts.resume:
+        if len(sys.argv) != 3 or opts.matches:
+            parser.error('use --resume DIRECTORY alone')
+        return run_match(opts.resume.resolve())
+    specs = parse_args(opts.matches, opts)
+    if opts.threads < 1 or (opts.nodes is not None and opts.nodes < 1) or (opts.hash or 0) < 0:
+        parser.error('threads and nodes must be positive; hash cannot be negative')
+    for spec in specs:
+        if not run_match(new_match(spec, opts)):
+            return False
+    return True
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    sys.exit(0 if main() else 1)
