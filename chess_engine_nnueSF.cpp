@@ -328,6 +328,20 @@ Bitboard BLACK_PASSED_MASK[64];
 constexpr int LMR_SCALE = 1024;
 int LMR_TABLE[64][256];
 
+// Signed quiet LMR discount: poor history adds at most half a ply.
+// Positive history earns one ply at 400, then another half by 4400.
+constexpr int quietHistoryDiscount(int score) {
+    if (score <= 0) return max(score, -8000) * LMR_SCALE / 16000;
+    if (score <= 400) return score * LMR_SCALE / 400;
+    return LMR_SCALE + (min(score, 4400) - 400) * LMR_SCALE / 8000;
+}
+static_assert(quietHistoryDiscount(-9000) == -LMR_SCALE / 2 &&
+              quietHistoryDiscount(-4000) == -LMR_SCALE / 4 &&
+              quietHistoryDiscount(0) == 0 && quietHistoryDiscount(100) == LMR_SCALE / 4 &&
+              quietHistoryDiscount(400) == LMR_SCALE &&
+              quietHistoryDiscount(2400) == 5 * LMR_SCALE / 4 &&
+              quietHistoryDiscount(5000) == 3 * LMR_SCALE / 2);
+
 // Round to nearest, ties toward +infinity. C++17 division truncates toward
 // zero, so correct negative values too (the profiler counts low clamps).
 constexpr int lmrPlies(int units) {
@@ -5213,7 +5227,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 if (pvNode) units -= LMR_SCALE;
                 const int historyScore = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0)
                                          + (ch2 ? ch2[m.piece][m.to] : 0);
-                if (historyScore > 0) units -= LMR_SCALE;
+                units -= quietHistoryDiscount(historyScore);
                 if (cutNode) units += LMR_SCALE;
                 if (ttPv && !pvNode) units += LMR_SCALE;
                 if (!improving) units += LMR_SCALE;
