@@ -50,3 +50,20 @@ NN_FC0_SPARSE=auto ./engine bench 10 nn-6abd563d6cfa.nnue
 ```
 
 `sf19fc0bench` reports medians for portable/active dense and portable/NEON/DotProd sparse kernels (when available), using real network weights, dense and 37%-zero synthetic inputs, and the eight bench FENs. Sparse timings include the one-time-per-evaluation group scan.
+
+## SF19 Finny refresh cache
+
+A refresh normally rebuilds the whole accumulator when a king leaves its bucket/orientation or a material block changes. Finny keeps the last accumulator and position for each thread, perspective, king bucket, orientation and material block (384 entries, about 846 KiB per thread). A miss builds from scratch; a hit copies an identical accumulator or applies only changed piece-square, pawn-pair and threat rows. Large differences (more than 16 squares), local-list overflow, or a diff that would apply at least as many rows as a full rebuild use the full path. Successful network reloads invalidate entries lazily. `NN_FINNY=1` (default) enables it; `NN_FINNY=0` restores from-scratch refreshes for an A/B run.
+
+```sh
+./engine sf19finnycheck nn-6abd563d6cfa.nnue 64 256 12345
+./engine sf19finnystats 10 nn-6abd563d6cfa.nnue
+NN_FINNY=0 ./engine sf19finnystats 10 nn-6abd563d6cfa.nnue
+# The stats can also be added to ordinary bench output:
+NN_FINNY_STATS=1 ./engine bench 10 nn-6abd563d6cfa.nnue
+# Search A/B: run each three times and take the median NPS.
+NN_FINNY=0 ./engine bench 10 nn-6abd563d6cfa.nnue
+NN_FINNY=1 ./engine bench 10 nn-6abd563d6cfa.nnue
+```
+
+`sf19finnycheck` checks targeted slider/pawn/en-passant/castling/material-block transitions, network reload invalidation, and seeded legal random games (alternating eager/lazy updates). It compares cached and incremental accumulators against an independent full recompute, and checks that identical hits read zero rows. `sf19finnystats` runs the same eight positions as `bench 10`: it reports hits/misses/fallbacks/identical hits, logical versus actually applied feature rows for refreshes, and the same totals including incremental updates. Fallbacks and identical hits are subsets of hits. The usual `sf19 rows` and counters remain unchanged; total `before` is the baseline full-refresh row count, not a separate benchmark run. The stats are opt-in and do not change evaluations or search behavior.

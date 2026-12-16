@@ -252,7 +252,7 @@ constexpr int NN_H = 1600;  // largest supported accumulator; the original netwo
 // pending update at most, exactly like the other networks' lazy update) and works out the difference
 // when the accumulators are actually needed. These types live outside the NNUE namespace because the
 // board has to hold one of them.
-static constexpr int S19_MAX_LOCAL = 192;      // room for a local (per move) feature list
+static constexpr int S19_MAX_LOCAL = 192;      // room for a local (per move/refresh diff) feature list
 
 // A threat, perspective-independent: the piece on `from` attacks the piece on `to`. Which feature
 // index that is depends on the perspective, which is why enumeration happens once and indexing twice.
@@ -620,7 +620,22 @@ namespace NNUE {
     static unique_ptr<S19Net> s19;
     static bool isSf19 = false;
     static thread_local uint64_t s19StatRefresh = 0, s19StatEval = 0, s19StatEvalFull = 0,
-                s19StatMoves = 0, s19StatRows = 0;
+                s19StatMoves = 0, s19StatRows = 0, s19StatRowsRead = 0;
+    static thread_local uint64_t s19StatFinnyHits = 0, s19StatFinnyMisses = 0,
+                s19StatFinnyFallbacks = 0, s19StatFinnySame = 0,
+                s19StatRefreshRows = 0, s19StatRefreshRowsRead = 0;
+    static bool s19FinnyEnabled = true, s19FinnyStatsEnabled = false;
+    static std::atomic<uint64_t> s19FinnyGeneration{1};
+    static void s19InitFinny() {
+        const char* v = getenv("NN_FINNY");
+        if (v && *v) {
+            if (strcmp(v, "0") == 0 || strcmp(v, "off") == 0) s19FinnyEnabled = false;
+            else if (strcmp(v, "1") == 0 || strcmp(v, "on") == 0) s19FinnyEnabled = true;
+            else cerr << "info string NN_FINNY=" << v << " ignored (1 or 0)" << endl;
+        }
+        v = getenv("NN_FINNY_STATS");
+        if (v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0) s19FinnyStatsEnabled = true;
+    }
 
     // Pack four bytes per output for each aligned input group. Each 16-byte vector then contains
     // four outputs, so ARM DotProd can accumulate four outputs in parallel for one nonzero group.
@@ -977,6 +992,7 @@ namespace NNUE {
             unique_ptr<S19Net> n;
             if (!loadSf19(f, second.get(), n, err)) return false;
             s19 = std::move(n);
+            s19FinnyGeneration.fetch_add(1, std::memory_order_relaxed);
             delete renegade; renegade = nullptr;
             isSf19 = true; isRenegade = false; loaded = true;
             loadedPath = path + (second ? " (split parts)" : "");
@@ -1223,6 +1239,23 @@ namespace NNUE {
         Bitboard bb[12];
         Bitboard occ, pawnTargets, minorSliderTargets, queenTargets;
     };
+    // Finny cache: one last accumulator/occupancy per perspective, king bucket, orientation and
+    // material block. Thread-local so simultaneous searches never contend or share stale state.
+    static constexpr int S19_FINNY_ENTRIES = 2 * 32 * 2 * 3;
+    static_assert(EMPTY <= 255, "Finny mailbox must represent EMPTY and all pieces");
+    struct S19FinnyEntry {
+        uint64_t generation = 0;
+        int featureCount = 0;
+        S19Pos pos{};
+        uint8_t mailbox[64]{};
+        alignas(16) int16_t acc[S19_L]{};
+    };
+    static thread_local S19FinnyEntry s19FinnyCache[S19_FINNY_ENTRIES];
+    static int s19FinnyIndex(int p, int ksq, int block) {
+        const int bucket = S19_KingBucket[ksq ^ (56 * p)];
+        const int orientation = fileOf(ksq) < 4 ? 0 : 1;
+        return ((p * 32 + bucket) * 2 + orientation) * 3 + block;
+    }
     static S19Pos s19MakePos(const int* mb) {
         S19Pos p;
         for (int i = 0; i < 12; ++i) p.bb[i] = 0;
@@ -1527,9 +1560,11 @@ namespace NNUE {
         }
     }
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0) {
+                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1) {
         Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
-        s19StatRows += (uint64_t)n;
+        // Logical rows preserve the old full-refresh counter; n is what actually touched weights.
+        s19StatRows += (uint64_t)(logical >= 0 ? logical : n);
+        s19StatRowsRead += (uint64_t)n;
         if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
         if (s19PrefetchMode >= S19PrefetchAhead4) {
             const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
@@ -1680,12 +1715,13 @@ namespace NNUE {
         return ok ? 0 : 1;
     }
 
-    // Rebuild one perspective's accumulator from scratch into `acc`.
-    static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
-        Sf19Profile::Scope<Sf19Profile::FullRefresh> profile;
+    // Independent from-scratch reference; tests call this directly so Finny cannot mask a bug.
+    static int s19RefreshFullInto(const Board& b, int p, int16_t* acc, const S19Pos* target = nullptr) {
         const int ksq = kingSquare(b, p);
         const int block = s19Block(b.pieceBB, p);
-        const S19Pos pos = s19MakePos(b.mailbox);
+        S19Pos own;
+        if (!target) own = s19MakePos(b.mailbox);
+        const S19Pos& pos = target ? *target : own;
         int16_t* accs[S19_MAX_ROWS];
         const int8_t* rows[S19_MAX_ROWS];
         uint8_t add[S19_MAX_ROWS];
@@ -1722,8 +1758,141 @@ namespace NNUE {
             accs[n] = acc; add[n++] = 1;
         }
         s19ApplyRows(accs, rows, add, n, prefetched);
+        return n;
+    }
+    static void s19FinnyStore(S19FinnyEntry& e, const Board& b, const S19Pos& pos, const int16_t* acc,
+                              int features, uint64_t generation, Bitboard dirty) {
+        e.generation = generation; e.featureCount = features; e.pos = pos;
+        if (dirty == ~Bitboard(0)) {
+            for (int sq = 0; sq < 64; ++sq) e.mailbox[sq] = (uint8_t)b.mailbox[sq];
+        } else {
+            while (dirty) { const int sq = pop_lsb(dirty); e.mailbox[sq] = (uint8_t)b.mailbox[sq]; }
+        }
+        if (acc && acc != e.acc) memcpy(e.acc, acc, sizeof(e.acc));  // null: a delta already updated e.acc
+    }
+    // Apply only feature differences between the cached occupancy and this position. Return the
+    // target feature count, or -1 when a full rebuild is safer (large diff or local-list overflow).
+    static int s19FinnyDiff(const Board& b, int p, int ksq, int block, const S19Pos& pos,
+                             S19FinnyEntry& e, int16_t* acc, Bitboard dirty) {
+        if (popcount(dirty) > 16) return -1;
+        int16_t* accs[S19_MAX_ROWS]; const int8_t* rows[S19_MAX_ROWS]; uint8_t add[S19_MAX_ROWS];
+        int n = 0, removed = 0, added = 0;
+        auto push = [&](const int8_t* w, bool isAdd) {
+            if (n >= S19_MAX_ROWS) return false;
+            if (s19PrefetchEarly) s19PrefetchRow(w);
+            accs[n] = e.acc; rows[n] = w; add[n++] = (uint8_t)isAdd;
+            if (isAdd) ++added; else ++removed;
+            return true;
+        };
+        Bitboard squares = dirty;
+        while (squares) {
+            const int sq = pop_lsb(squares);
+            const int oldPc = e.mailbox[sq], newPc = b.mailbox[sq];
+            if (oldPc != EMPTY && !push(s19->psqW + (size_t)s19PsqIndex(p, sq, oldPc, ksq, block) * S19_L, false)) return -1;
+            if (newPc != EMPTY && !push(s19->psqW + (size_t)s19PsqIndex(p, sq, newPc, ksq, block) * S19_L, true)) return -1;
+        }
+        const Bitboard pawnDirty = (e.pos.bb[WP] ^ pos.bb[WP]) | (e.pos.bb[BP] ^ pos.bb[BP]);
+        if (pawnDirty) {
+            S19Pair before[S19_MAX_LOCAL], after[S19_MAX_LOCAL]; bool truncBefore = false, truncAfter = false;
+            const int bn = s19PairTuples(e.pos, before, S19_MAX_LOCAL, &truncBefore);
+            const int an = s19PairTuples(pos, after, S19_MAX_LOCAL, &truncAfter);
+            if (truncBefore || truncAfter) return -1;
+            auto pairRow = [&](const S19Pair& q) {
+                return s19->pairW + (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
+            };
+            int i = 0, j = 0;
+            while (i < bn || j < an) {
+                int cmp;
+                if (i >= bn) cmp = 1;
+                else if (j >= an) cmp = -1;
+                else cmp = (int)s19PairKey(before[i]) - (int)s19PairKey(after[j]);
+                if (cmp < 0) { if (!push(pairRow(before[i++]), false)) return -1; }
+                else if (cmp > 0) { if (!push(pairRow(after[j++]), true)) return -1; }
+                else { ++i; ++j; }
+            }
+        }
+        if (dirty) {
+            S19Tuple tuples[S19_MAX_LOCAL]; uint32_t before[S19_MAX_LOCAL], after[S19_MAX_LOCAL];
+            bool truncBefore = false, truncAfter = false;
+            const Bitboard srcBefore = dirty | s19AttackersOf(e.pos, dirty);
+            const Bitboard srcAfter = dirty | s19AttackersOf(pos, dirty);
+            int k = s19ThreatTuples(e.pos, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
+            int bn = 0, an = 0;
+            for (int i = 0; i < k; ++i) before[bn++] = s19ThreatKey(tuples[i], s19Piece(e.mailbox[tuples[i].to]));
+            k = s19ThreatTuples(pos, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
+            for (int i = 0; i < k; ++i) after[an++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
+            if (truncBefore || truncAfter) return -1;
+            const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
+            auto threatRow = [&](uint32_t key) {
+                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
+                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
+                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
+            };
+            int i = 0, j = 0;
+            while (i < bn || j < an) {
+                if (j < an && (i >= bn || after[j] < before[i])) {
+                    if (const int8_t* w = threatRow(after[j++])) { if (!push(w, true)) return -1; }
+                } else if (i < bn && (j >= an || before[i] < after[j])) {
+                    if (const int8_t* w = threatRow(before[i++])) { if (!push(w, false)) return -1; }
+                } else { ++i; ++j; }
+            }
+        }
+        const int features = e.featureCount - removed + added;
+        if (features < 0 || features > S19_MAX_ROWS || n >= features) return -1;
+        // Only mutate the cache after every overflow/economy check: fallback must leave it intact.
+        // Applying there and copying out once avoids a second 2-KiB round trip through the board.
+        s19ApplyRows(accs, rows, add, n, s19PrefetchEarly ? n : 0, features);
+        if (acc != e.acc) memcpy(acc, e.acc, sizeof(e.acc));
+        return features;
+    }
+    static void s19RefreshInto(const Board& b, int p, int16_t* acc) {
+        Sf19Profile::Scope<Sf19Profile::FullRefresh> profile;
+        const uint64_t logicalBefore = s19StatRows, readBefore = s19StatRowsRead;
+        if (!s19FinnyEnabled) {
+            s19RefreshFullInto(b, p, acc);
+        } else {
+            const int ksq = kingSquare(b, p), block = s19Block(b.pieceBB, p);
+            const S19Pos pos = s19MakePosFrom(b.pieceBB);
+            const uint64_t generation = s19FinnyGeneration.load(std::memory_order_relaxed);
+            S19FinnyEntry& e = s19FinnyCache[s19FinnyIndex(p, ksq, block)];
+            if (e.generation != generation) {
+                ++s19StatFinnyMisses;
+                const int features = s19RefreshFullInto(b, p, acc, &pos);
+                s19FinnyStore(e, b, pos, acc, features, generation, ~Bitboard(0));
+            } else {
+                ++s19StatFinnyHits;
+                Bitboard dirty = 0;
+                for (int pc = 0; pc < 12; ++pc) dirty |= e.pos.bb[pc] ^ pos.bb[pc];
+                if (!dirty) {
+                    ++s19StatFinnySame;
+                    memcpy(acc, e.acc, sizeof(e.acc));
+                    s19StatRows += (uint64_t)e.featureCount;  // logical baseline, no weight rows read
+                } else {
+                    const int features = s19FinnyDiff(b, p, ksq, block, pos, e, acc, dirty);
+                    if (features < 0) {
+                        ++s19StatFinnyFallbacks;
+                        const int full = s19RefreshFullInto(b, p, acc, &pos);
+                        s19FinnyStore(e, b, pos, acc, full, generation, dirty);
+                    } else s19FinnyStore(e, b, pos, nullptr, features, generation, dirty);
+                }
+            }
+        }
+        s19StatRefreshRows += s19StatRows - logicalBefore;
+        s19StatRefreshRowsRead += s19StatRowsRead - readBefore;
     }
     static void s19RefreshSide(const Board& b, int p) { ++s19StatRefresh; s19RefreshInto(b, p, b.nnAcc[p]); }
+    static void s19FinnyReport() {
+        const uint64_t saved = s19StatRows > s19StatRowsRead ? s19StatRows - s19StatRowsRead : 0;
+        const uint64_t refreshSaved = s19StatRefreshRows > s19StatRefreshRowsRead ? s19StatRefreshRows - s19StatRefreshRowsRead : 0;
+        cout << "sf19 finny: enabled " << (s19FinnyEnabled ? "yes" : "no") << ", hits " << s19StatFinnyHits
+             << ", misses " << s19StatFinnyMisses << ", fallbacks " << s19StatFinnyFallbacks
+             << ", identical " << s19StatFinnySame << '\n';
+        cout << "sf19 finny refresh rows: before " << s19StatRefreshRows << " after " << s19StatRefreshRowsRead
+             << " saved " << refreshSaved << " (" << fixed << setprecision(3)
+             << (s19StatRefreshRows ? 100.0 * refreshSaved / s19StatRefreshRows : 0.0) << "%)\n";
+        cout << "sf19 finny rows: before " << s19StatRows << " after " << s19StatRowsRead << " saved " << saved
+             << " (" << (s19StatRows ? 100.0 * saved / s19StatRows : 0.0) << "%)\n";
+    }
 
     // The psq index space of a perspective is fixed by its own king: the bucket (which slab of
     // 22,528 entries) and the orientation (which way the board is mirrored). A move that leaves both
@@ -2956,8 +3125,8 @@ namespace NNUE {
     }
     static int s19EvaluateInternal(const Board& b) {  // from scratch, in Stockfish's internal units
         int16_t a0[S19_L], a1[S19_L];
-        s19RefreshInto(b, WHITE, a0);
-        s19RefreshInto(b, BLACK, a1);
+        s19RefreshFullInto(b, WHITE, a0);
+        s19RefreshFullInto(b, BLACK, a1);
         return s19RawOutput(b, a0, a1);
     }
     static int s19Evaluate(const Board& b) {          // from scratch, in the engine's centipawns
@@ -3133,7 +3302,7 @@ namespace NNUE {
         if (isSf19) {
             int16_t tmp[S19_L];
             for (int p = 0; p < 2; ++p) {
-                s19RefreshInto(b, p, tmp);
+                s19RefreshFullInto(b, p, tmp);
                 for (int i = 0; i < S19_L; ++i)
                     if (tmp[i] != b.nnAcc[p][i]) return false;
             }
@@ -6766,9 +6935,151 @@ int benchMain(int depth, unsigned profileStride = 0) {
              << (NNUE::s19StatMoves ? (double)NNUE::s19StatRows / NNUE::s19StatMoves : 0.0) << " rows/update)\n";
         cout << "sf19 counters: evals " << NNUE::s19StatEval << " full evals " << NNUE::s19StatEvalFull
              << " refreshes " << NNUE::s19StatRefresh << " moves " << NNUE::s19StatMoves << endl;
+        if (NNUE::s19FinnyStatsEnabled) NNUE::s19FinnyReport();
     }
     if (profileStride) Sf19Profile::report(searchWallNs);
     return 0;
+}
+
+// "sf19finnystats" mode: ./engine sf19finnystats [depth] [netfile]
+// Runs the same search workload as bench and reports logical versus actually read Finny rows.
+int s19FinnyStatsMain(int argc, char* argv[]) {
+    string net, err; int depth = 10;
+    for (int i = 2; i < argc; ++i) {
+        const string arg = argv[i];
+        if (!arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); })) depth = atoi(arg.c_str());
+        else net = arg;
+    }
+    if (depth < 1) { cerr << "sf19finnystats: depth must be positive\n"; return 1; }
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET LOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (!NNUE::isSf19) { cerr << "sf19finnystats requires a Stockfish-19 network\n"; return 1; }
+    NNUE::s19FinnyStatsEnabled = true;
+    return benchMain(depth);
+}
+
+// "sf19finnycheck" mode: ./engine sf19finnycheck [netfile] [games] [plies] [seed]
+// Long random games; every position compares cached and incremental accumulators to a full rebuild.
+int s19FinnyCheckMain(int argc, char* argv[]) {
+    string net, err; int games = 64, plies = 256; uint64_t seed = 0xF17A1234ULL;
+    int numeric = 0;
+    for (int i = 2; i < argc; ++i) {
+        const string arg = argv[i];
+        if (!arg.empty() && all_of(arg.begin(), arg.end(), [](unsigned char c) { return isdigit(c); })) {
+            if (numeric == 0) games = atoi(arg.c_str());
+            else if (numeric == 1) plies = atoi(arg.c_str());
+            else seed = strtoull(arg.c_str(), nullptr, 10);
+            ++numeric;
+        } else net = arg;
+    }
+    if (games < 1 || plies < 1) { cerr << "sf19finnycheck: games and plies must be positive\n"; return 1; }
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET LOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (!NNUE::isSf19) { cerr << "sf19finnycheck requires a Stockfish-19 network\n"; return 1; }
+    NNUE::s19FinnyEnabled = true;
+    const char* fens[] = {
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1"
+    };
+    std::mt19937_64 rng(seed);
+    uint64_t positions = 0, moves = 0, bad = 0, evalChecks = 0, targeted = 0;
+    auto compare = [&](const Board& b, const char* label) {
+        ++targeted;
+        for (int p = 0; p < 2; ++p) {
+            int16_t cached[NNUE::S19_L], full[NNUE::S19_L];
+            NNUE::s19RefreshInto(b, p, cached);
+            const int features = NNUE::s19RefreshFullInto(b, p, full);
+            const int key = NNUE::s19FinnyIndex(p, kingSquare(b, p), NNUE::s19Block(b.pieceBB, p));
+            if (memcmp(cached, full, sizeof(cached)) || memcmp(b.nnAcc[p], full, sizeof(full)) ||
+                NNUE::s19FinnyCache[key].featureCount != features) {
+                ++bad;
+                if (bad <= 5) cout << "MISMATCH " << label << " perspective " << p << '\n';
+            }
+            const auto identicalBefore = NNUE::s19StatRowsRead;
+            NNUE::s19RefreshInto(b, p, cached);
+            if (NNUE::s19StatRowsRead != identicalBefore || memcmp(cached, full, sizeof(cached))) {
+                ++bad;
+                if (bad <= 5) cout << "MISMATCH identical " << label << " perspective " << p << '\n';
+            }
+        }
+    };
+    const char* pairs[][3] = {
+        {"slider blocker", "4k3/8/8/8/n7/P7/8/R3K3 w - - 0 1", "4k3/8/8/8/n7/8/8/R3K3 w - - 0 1"},
+        {"pawn colour", "4k3/8/8/8/8/1p6/P7/R3K3 w - - 0 1", "4k3/8/8/8/8/1P6/P7/R3K3 w - - 0 1"},
+        {"en passant", "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "4k3/8/3P4/8/8/8/8/4K3 b - - 0 1"},
+        {"castling", "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1", "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 0 1"},
+        {"material block", "4k3/8/8/8/8/8/P7/4K3 w - - 0 1", "4k3/8/8/8/8/8/8/4K2Q w - - 0 1"}
+    };
+    for (const auto& pair : pairs) {
+        Board a, b;
+        if (!parseFen(a, pair[1]) || !parseFen(b, pair[2])) return 1;
+        compare(a, pair[0]); compare(b, pair[0]); compare(a, pair[0]);
+    }
+    Board reloadBoard;
+    if (!parseFen(reloadBoard, fens[0])) return 1;
+    const auto oldGeneration = NNUE::s19FinnyGeneration.load(std::memory_order_relaxed);
+    if (net.empty() ? !NNUE::tryLoadDefault(err, argv[0]) : !NNUE::load(net, err)) {
+        cerr << "NET RELOAD FAILED: " << err << '\n'; return 1;
+    }
+    if (NNUE::s19FinnyGeneration.load(std::memory_order_relaxed) == oldGeneration) {
+        ++bad; cout << "MISMATCH network reload generation\n";
+    }
+    const auto misses = NNUE::s19StatFinnyMisses;
+    NNUE::s19RefreshInto(reloadBoard, WHITE, reloadBoard.nnAcc[WHITE]);
+    NNUE::s19RefreshInto(reloadBoard, BLACK, reloadBoard.nnAcc[BLACK]);
+    if (NNUE::s19StatFinnyMisses != misses + 2) { ++bad; cout << "MISMATCH network reload invalidation\n"; }
+    compare(reloadBoard, "network reload");
+    for (int game = 0; game < games; ++game) {
+        Board b; if (!parseFen(b, fens[game % (sizeof(fens) / sizeof(fens[0]))])) return 1;
+        b.nnLazy = (game & 1) != 0;
+        auto check = [&](int ply) {
+            ++positions;
+            for (int p = 0; p < 2; ++p) {
+                int16_t cached[NNUE::S19_L], full[NNUE::S19_L];
+                NNUE::s19RefreshInto(b, p, cached);
+                const int features = NNUE::s19RefreshFullInto(b, p, full);
+                const int key = NNUE::s19FinnyIndex(p, kingSquare(b, p), NNUE::s19Block(b.pieceBB, p));
+                if (memcmp(cached, full, sizeof(cached)) || memcmp(b.nnAcc[p], full, sizeof(full)) ||
+                    NNUE::s19FinnyCache[key].featureCount != features) {
+                    ++bad;
+                    if (bad <= 5) cout << "MISMATCH game " << game << " ply " << ply << " perspective " << p
+                                      << " cache features " << NNUE::s19FinnyCache[key].featureCount << " full " << features << '\n';
+                }
+                const auto identicalBefore = NNUE::s19StatRowsRead;
+                NNUE::s19RefreshInto(b, p, cached);  // identical-occupancy hit
+                if (NNUE::s19StatRowsRead != identicalBefore || memcmp(cached, full, sizeof(cached))) {
+                    ++bad;
+                    if (bad <= 5) cout << "MISMATCH identical cache game " << game << " ply " << ply << " perspective " << p << '\n';
+                }
+            }
+            if ((ply & 15) == 0) {
+                ++evalChecks;
+                if (NNUE::evaluateIncremental(b) != NNUE::evaluate(b)) { ++bad; if (bad <= 5) cout << "MISMATCH evaluation game " << game << " ply " << ply << '\n'; }
+            }
+        };
+        check(0);
+        for (int ply = 1; ply <= plies; ++ply) {
+            vector<Move> legal; generateLegalMoves(b, legal);
+            if (legal.empty()) break;
+            const Move m = legal[rng() % legal.size()]; Undo u;
+            makeMove(b, m, u); NNUE::flush(b); ++moves;
+            check(ply);
+            if (bad > 5) break;
+        }
+        if (bad > 5) break;
+    }
+    cout << "SF19 Finny random check: games " << games << ", positions " << positions << ", moves " << moves
+         << ", targeted " << targeted << ", evaluations " << evalChecks << ", mismatches " << bad << '\n';
+    cout << "SF19 Finny cache: hits " << NNUE::s19StatFinnyHits << ", misses " << NNUE::s19StatFinnyMisses
+         << ", fallbacks " << NNUE::s19StatFinnyFallbacks << ", identical " << NNUE::s19StatFinnySame << '\n';
+    cout << "RESULT: " << (bad ? "FAIL" : "PASS") << " (cached and incremental accumulators vs full recompute)\n";
+    return bad ? 1 : 0;
 }
 
 // "sf19fc0stats" mode: ./engine sf19fc0stats [depth] [netfile]
@@ -6829,6 +7140,7 @@ int main(int argc, char* argv[]) {
     initZobrist();
     NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES / MODE, read once
     NNUE::s19InitFc0Sparse();        // NN_FC0_SPARSE / MIN, read once
+    NNUE::s19InitFinny();            // NN_FINNY / STATS, read once
     execDir = executableDir(argc > 0 ? argv[0] : "");
     memset(history, 0, sizeof(history));
     memset(capHist, 0, sizeof(capHist));
@@ -6840,6 +7152,8 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "sf19finnystats") return s19FinnyStatsMain(argc, argv);
+    if (argc > 1 && string(argv[1]) == "sf19finnycheck") return s19FinnyCheckMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19fc0stats") return s19Fc0StatsMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19fc0bench") return s19Fc0BenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
