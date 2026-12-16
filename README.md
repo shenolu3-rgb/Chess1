@@ -89,3 +89,29 @@ Changes invalidate cached bounds and history; options persist across `ucinewgame
 Set options between searches, issue `ucinewgame` before each game and wait for
 `readyok` after `isready`. Command-line benchmarks start fresh with defaults.
 Use `make -B` without the tuning flag for a normal constant-coefficient build.
+
+### SPSA 1.0 (Termux/Linux)
+
+Keep `spsa_tune.py` beside `match_nnue.py` and run from the engine directory:
+
+```sh
+python spsa_tune.py --self-test
+python spsa_tune.py engine_tune --iterations 5 --seed 2001 --stop-after 2
+# Use the printed --resume command to finish the remaining three pairs.
+python spsa_tune.py engine_tune --group lmr --iterations 100 --nodes 5000 --threads 1 --hash 64 --seed 2002
+```
+
+One iteration is a reversed-color pair. Two persistent V2T processes use the match
+manager's opening and adjudication rules. If unique lines run out they are reshuffled.
+Centers start at 1024, bounded to 256–1792. Order: PV, cut, not-improving, killer.
+`--scale 1` multiplies initial radii 192/192/128/192 (decay exponent .101,
+minimum 48); `--step 12` sets approximate first sweep step per coordinate
+(decay exponent .602, stability offset 10% of iterations). Equal pairs give zero signal.
+
+Keep the printed directory intact: config.json freezes the schedule and environment,
+and atomic pair JSON files are the checkpoints. Resume from the same working directory
+with unchanged scripts, engine, network and book. Saved settings override CLI settings.
+An interrupted pair restarts both games; completed pairs rebuild trajectory.csv and
+summary.json without rerunning games. The summary reports minus/equal/plus pair counts,
+active game seconds, final center and rounded mean over the latter half of the scheduled
+run. Validate the latter separately against V2C.1 with fresh openings; this is not Elo.
