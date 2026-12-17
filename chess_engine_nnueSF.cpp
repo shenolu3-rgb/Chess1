@@ -339,10 +339,11 @@ constexpr LmrOption lmrOptions[] = {
     {"LmrKillerProtection", &LmrKillerProtection},
 };
 #else
-constexpr int LmrPvProtection = LMR_SCALE;
-constexpr int LmrCutNode = LMR_SCALE;
-constexpr int LmrNotImproving = LMR_SCALE;
-constexpr int LmrKillerProtection = LMR_SCALE;
+// Production: SPSA seed 2003, mean of iterations 1001–2000 (1024 units/ply).
+constexpr int LmrPvProtection = 1196;
+constexpr int LmrCutNode = 1005;
+constexpr int LmrNotImproving = 1141;
+constexpr int LmrKillerProtection = 976;
 #endif
 int LMR_TABLE[64][256];
 
