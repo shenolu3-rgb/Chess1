@@ -115,3 +115,23 @@ An interrupted pair restarts both games; completed pairs rebuild trajectory.csv 
 summary.json without rerunning games. The summary reports minus/equal/plus pair counts,
 active game seconds, final center and rounded mean over the latter half of the scheduled
 run. Validate the latter separately against V2C.1 with fresh openings; this is not Elo.
+
+### Patch 1.6: held-out starting positions
+
+Save a copy of the prior match_nnue.py before upgrading: SPSA 1.0 fingerprints
+that script and requires the original bytes at the original path for resume.
+
+```sh
+python match_nnue.py --opening-report --book-plies 12 --exclude-openings spsa_lmr_v6zv2zpj/config.json
+python match_nnue.py engine_v2c1 engine_v2c2 100 --nodes 5000 --threads 1 --hash 64 --seed 3001 --book-plies 12 --unique-positions --exclude-openings spsa_lmr_v6zv2zpj/config.json
+```
+
+Default matches still use weighted lines up to eight plies. Unique mode enumerates
+positive-weight book moves to exactly the requested depth, merging positions by
+piece placement, turn, castling and legal en passant. It keeps one move history
+per endpoint and samples uniformly without replacement within each match. It fails
+rather than substituting shorter lines or reducing pair counts. Repeat
+`--exclude-openings` for additional SPSA config.json or match.json files. This
+excludes endpoints, not shared opening families or positions visited later in games.
+Resume uses the saved move lists, not a newly sampled pool. Test with
+`python -m unittest test_openings`.

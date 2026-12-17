@@ -636,10 +636,86 @@ def match_policy(names):
                               DRAW_MIN_PLY, MAX_PLIES])
 
 
+def position_key(board):
+    # Legal en passant only; clocks are not part of opening identity.
+    return ' '.join(board.fen().split()[:4])
+
+
+def excluded_positions(paths):
+    excluded, sources = set(), []
+    for path in paths:
+        try:
+            data = path.read_bytes()
+            cfg = json.loads(data)
+            lines = cfg.get('lines', cfg.get('openings')) if isinstance(cfg, dict) else None
+            if not isinstance(lines, list) or not lines:
+                raise ValueError('expected nonempty SPSA lines or match openings')
+            keys = set()
+            for line in lines:
+                if not isinstance(line, list) or not line:
+                    raise ValueError('expected nonempty move list')
+                board = chess.Board()
+                for token in line:
+                    if not isinstance(token, str) or not board.push_uci(token):
+                        raise ValueError('invalid opening move')
+                keys.add(position_key(board))
+        except (OSError, ValueError) as exc:
+            sys.exit(f'Invalid exclusion file {path}: {exc}')
+        excluded.update(keys)
+        sources.append(dict(path=str(path), sha256=hashlib.sha256(data).hexdigest(),
+                            lines=len(lines), positions=len(keys)))
+    return excluded, sources
+
+
+def position_pool(plies, paths):
+    excluded, sources = excluded_positions(paths)
+    book = find_book()
+    if not book:
+        sys.exit('Exact-depth selection requires book.bin')
+    path = Path(book)
+    root = chess.Board()
+    layer = {position_key(root): root}
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with chess.polyglot.open_reader(str(path)) as reader:
+            for _ in range(plies):
+                following = {}
+                for board in layer.values():
+                    for entry in reader.find_all(board, minimum_weight=1):
+                        child = board.copy()
+                        child.push(entry.move)
+                        key = position_key(child)
+                        if key not in following and not child.is_game_over():
+                            following[key] = child
+                layer = following
+                if not layer:
+                    break
+    except (ValueError, OSError) as exc:
+        sys.exit(f'Cannot read {path}: {exc}')
+    keys = sorted(layer.keys() - excluded)
+    meta = dict(mode='uniform_unique', plies=plies, book=str(path.resolve()), sha256=digest,
+                exclusions=sources, excluded_positions=len(excluded), reachable=len(layer),
+                overlap=len(layer)-len(keys), available=len(keys))
+    print(f'Book: {path}, exact depth: {plies} plies\nUnique reachable positions: {len(layer)}\n'
+          f'Exclusion set: {len(excluded)} positions\nExcluded endpoints: {meta["overlap"]}\n'
+          f'Available positions: {len(keys)} ({2*len(keys)} paired games maximum)')
+    return [layer[key].move_stack for key in keys], meta
+
+
+def select_openings(pairs, opts):
+    if opts.unique_positions:
+        pool, meta = position_pool(opts.book_plies, opts.exclude_openings)
+        if len(pool) < pairs:
+            sys.exit(f'Need {pairs} distinct positions, only {len(pool)} available; match not started.')
+        print(f'Selected {pairs} unique endpoints without replacement, seed {opts.seed}')
+        return random.Random(opts.seed).sample(pool, pairs), meta
+    random.seed(opts.seed)
+    return get_openings(pairs, opts.book_plies), dict(mode='weighted', max_plies=opts.book_plies)
+
+
 def new_match(spec, opts):
     a, b, pairs, secs, size = spec
-    random.seed(opts.seed)
-    lines = get_openings(pairs, BOOK_PLIES)
+    lines, selection = select_openings(pairs, opts)
     if not lines:
         sys.exit('No opening lines available.')
     folder = Path(tempfile.mkdtemp(prefix=f'match_{a}_vs_{b}_', dir='.')).resolve()
@@ -647,7 +723,7 @@ def new_match(spec, opts):
     config = dict(names=[a, b], policy=match_policy([a,b]), binaries=identity([a, b]), seed=opts.seed,
                   threads=opts.threads, hash_mb=size, nodes=opts.nodes,
                   seconds=None if opts.nodes else secs,
-                  openings=[[m.uci() for m in line] for line in lines])
+                  selection=selection, openings=[[m.uci() for m in line] for line in lines])
     atomic_write(folder / 'match.json', json.dumps(config, indent=2))
     return folder
 
@@ -733,7 +809,21 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--hash', type=int, help='MB per engine; 0 keeps engine defaults')
     parser.add_argument('--resume', type=Path, help='restore a saved match, including limits and openings')
+    parser.add_argument('--book-plies', type=int, default=BOOK_PLIES, help='maximum depth (exact in unique mode)')
+    parser.add_argument('--unique-positions', action='store_true', help='uniform exact-depth Polyglot endpoints')
+    parser.add_argument('--exclude-openings', type=Path, action='append', default=[],
+                        help='exclude SPSA config.json or match.json endpoints (repeatable)')
+    parser.add_argument('--opening-report', action='store_true', help='report unique pool without engines')
     opts = parser.parse_intermixed_args()
+    if opts.book_plies < 2:
+        parser.error('book depth must be at least two plies')
+    if opts.exclude_openings and not (opts.unique_positions or opts.opening_report):
+        parser.error('--exclude-openings requires --unique-positions or --opening-report')
+    if opts.opening_report:
+        if opts.matches or opts.resume or opts.list:
+            parser.error('opening report runs without a match, resume or list')
+        position_pool(opts.book_plies, opts.exclude_openings)
+        return True
     if opts.list:
         list_engines()
         return True
