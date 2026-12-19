@@ -39,6 +39,7 @@
 #include <condition_variable>
 #include <functional>
 #include <iterator>
+#include <limits>
 #if defined(__linux__)
 #include <unistd.h>
 #include <sys/mman.h>      // madvise: huge pages for the weight tables
@@ -4505,6 +4506,11 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
 }
 
 #ifdef USE_SYZYGY
+// The clock state is defined with the search constants below.  Syzygy probes
+// appear earlier in this single-file source but must observe the same deadline.
+extern std::atomic<bool> stopFlag;
+inline void checkTime();
+
 // ---------------------------------------------------------------------------
 // Syzygy tablebase glue (compiled only with -DUSE_SYZYGY)
 // ---------------------------------------------------------------------------
@@ -4562,8 +4568,11 @@ static bool tbSearch(Board& b, int depth, int ply, bool inCheck, int& score) {
         score = -MATE_VALUE + ply;
         return true;
     }
+    checkTime();
+    if (stopFlag) return false;
     unsigned wdl = tbProbeWDL(b);
-    if (wdl == TB_RESULT_FAILED) return false;
+    checkTime();
+    if (stopFlag || wdl == TB_RESULT_FAILED) return false;
     tbHits.fetch_add(1, memory_order_relaxed);
     score = tbScore(wdl);
     // WDL is independent of root ply. Never invent a mate distance here.
@@ -4600,9 +4609,39 @@ long long hardLimitMs = 1000;           // hard limit: the search is stopped eve
 long long nextHardLimitMs = 0;          // set by 'go' for clock games; 0 = hard limit equals the soft limit
 bool nextSoftScaling = false;           // set by 'go' for clock games: scale the soft limit by best-move stability
 thread_local int curRootDepth = 0;                   // depth of the iteration being searched (bounds double extensions)
+
+inline long long steadyNowMs() {
+    return chrono::duration_cast<chrono::milliseconds>(
+        chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline long long addTimeMs(long long start, long long duration) {
+    const long long maximum = numeric_limits<long long>::max();
+    if (duration <= 0) return start;
+    return start > maximum - duration ? maximum : start + duration;
+}
+
+// The start is captured by the UCI parser, before argument parsing, hash allocation and book
+// probing.  The hard limit is fixed for a search, so this one atomic start defines the absolute
+// deadline for every phase instead of letting prepareSearch() restart the clock when the worker
+// is scheduled.  One atomic also avoids a half-updated start/deadline pair on weak-memory ARM.
 std::atomic<long long> searchStartTimeMs{0};
+// ponderhit is recorded by the parser and applied by a search thread.  In particular, this avoids
+// a fast ponderhit racing prepareSearch() and having its new start time overwritten.
+std::atomic<bool> ponderHitPending{false};
+std::atomic<long long> ponderHitTimeMs{0};
 thread_local vector<uint64_t> positionHistory;   // per search (pushed and popped at every node)
 vector<uint64_t> rootPositionHistory;            // the game line, for a helper thread to start from
+
+inline void applyPonderHit() {
+    if (!ponderHitPending.exchange(false)) return;
+    const long long recorded = ponderHitTimeMs.load();
+    const long long start = recorded > 0 ? recorded : steadyNowMs();
+    searchStartTimeMs.store(start);
+}
+inline long long searchElapsedMs() {
+    applyPonderHit();
+    return max(0LL, steadyNowMs() - searchStartTimeMs.load());
+}
 
 inline bool countNode() {
     if (nodeLimit && searchThreads > 1) {
@@ -4619,11 +4658,17 @@ inline bool countNode() {
 }
 
 inline void checkTime(){
+    applyPonderHit();
     if (stopFlag) return;
     if (ponderFlag) return;
-    auto now = chrono::steady_clock::now();
-    long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
-    if (elapsed >= hardLimitMs) stopFlag = true;
+    const long long start = searchStartTimeMs.load();
+    if (steadyNowMs() >= addTimeMs(start, hardLimitMs)) stopFlag = true;
+}
+inline void checkTimeIfDue() {
+    // Short searches need more frequent checks; 128 nodes bounds normal overshoot without
+    // putting a clock read in every node.
+    const uint64_t mask = hardLimitMs < 50 ? 31 : 127;
+    if ((nodeCount & mask) == 0) checkTime();
 }
 
 bool isRepetition(const Board& b){
@@ -4657,7 +4702,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
     if (ply > selDepth) selDepth = ply;
     if (!countNode()) return 0;
-    if ((nodeCount & (hardLimitMs < 50 ? 31 : 511)) == 0) checkTime();
+    checkTimeIfDue();
     if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
@@ -4678,7 +4723,9 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     
 #ifdef USE_SYZYGY
     int tbValue;
-    if (tbSearch(b, 0, ply, inCheck, tbValue)) return tbValue;
+    const bool tbHit = tbSearch(b, 0, ply, inCheck, tbValue);
+    if (stopFlag) return 0;
+    if (tbHit) return tbValue;
 #endif
     int origAlpha = alpha;
     int qEvalRaw = EVAL_NONE;
@@ -4734,7 +4781,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
 int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, bool cutNode = false){
     if (stopFlag) return 0;
     if (ply >= MAXPLY-1) return maxPlyScore(b, ply);
-    if ((nodeCount & (hardLimitMs < 50 ? 31 : 511)) == 0) checkTime();
+    checkTimeIfDue();
     if (stopFlag) return 0;
 
     bool inCheck = isInCheck(b, b.side);
@@ -4775,7 +4822,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
 #ifdef USE_SYZYGY
     int tbValue;
-    if (!hasExcluded && tbSearch(b, depth, ply, inCheck, tbValue)) return tbValue;
+    const bool tbHit = !hasExcluded && tbSearch(b, depth, ply, inCheck, tbValue);
+    if (stopFlag) return 0;
+    if (tbHit) return tbValue;
 #endif
 
     // Static evaluation is never used in check. Keep the PV refinement below, but do not
@@ -5009,16 +5058,19 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             }
         }
 
+        // Capture completion before unmake: a stop arriving during unmake must not erase a
+        // child that had already returned, but an aborted child must never become a root best.
+        const bool childCompleted = !stopFlag.load();
         positionHistory.pop_back();
         unmakeMove(b, m, u);
+        // At the root, remember a fully searched move that beats the current alpha before
+        // handling a stop, so an interrupted iteration can still contribute that move.
+        if (ply == 0 && childCompleted && score > alpha) { rootBestMove = m; rootBestValid = true; }
         if (stopFlag) return 0;
 
         if (score > bestScore) {
             bestScore = score; bestMove = m;
         }
-        // At the root, remember a move that has been fully searched and beats the current alpha,
-        // so an interrupted iteration can still contribute its result.
-        if (ply == 0 && score > alpha) { rootBestMove = m; rootBestValid = true; }
         if (score > alpha) alpha = score;
         if (alpha >= beta) {
             if (isQuiet) {
@@ -5160,25 +5212,34 @@ uint16_t getPolyglotMove(const Move& m) {
     return to | (from << 6) | (promo << 12);
 }
 
-Move probeBook(Board& b) {
+Move probeBook(Board& b, bool timed = false) {
+    auto interrupted = [&]() {
+        if (timed) checkTime();
+        return stopFlag.load();
+    };
+    if (interrupted()) return NO_MOVE;
+
     // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
     // then fall back to the current directory.
     FILE* f = nullptr;
     if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
     if (!f) f = fopen("book.bin", "rb");
     if (!f) return NO_MOVE;
+    if (interrupted()) { fclose(f); return NO_MOVE; }
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     long numEntries = size / sizeof(PolyglotEntry);
-    if (numEntries == 0) { fclose(f); return NO_MOVE; }
-    
+    if (interrupted() || numEntries == 0) { fclose(f); return NO_MOVE; }
+
     uint64_t target = computePolyglotHash(b);
-    
+    if (interrupted()) { fclose(f); return NO_MOVE; }
+
     long low = 0, high = numEntries - 1;
     long firstMatch = -1;
-    
+
     while (low <= high) {
+        if (interrupted()) { fclose(f); return NO_MOVE; }
         long mid = low + (high - low) / 2;
         fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET);
         PolyglotEntry entry;
@@ -5193,28 +5254,30 @@ Move probeBook(Board& b) {
             high = mid - 1;
         }
     }
-    
-    if (firstMatch == -1) {
+
+    if (firstMatch == -1 || interrupted()) {
         fclose(f);
         return NO_MOVE;
     }
-    
+
     std::vector<std::pair<Move, int>> candidates;
     int totalWeight = 0;
-    
+
     fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET);
     std::vector<Move> legal;
     generateLegalMoves(b, legal);
-    
+    if (interrupted()) { fclose(f); return NO_MOVE; }
+
     while (true) {
+        if (interrupted()) { fclose(f); return NO_MOVE; }
         PolyglotEntry entry;
         if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
         uint64_t key = BSWAP64(entry.key);
         if (key != target) break;
-        
+
         uint16_t pgMove = BSWAP16(entry.move);
         uint16_t weight = BSWAP16(entry.weight);
-        
+
         for (const Move& m : legal) {
             if (getPolyglotMove(m) == pgMove) {
                 candidates.push_back({m, weight});
@@ -5224,9 +5287,9 @@ Move probeBook(Board& b) {
         }
     }
     fclose(f);
-    
-    if (candidates.empty()) return NO_MOVE;
-    
+
+    if (interrupted() || candidates.empty()) return NO_MOVE;
+
     if (totalWeight > 0) {
         std::mt19937 rng(std::chrono::steady_clock::now().time_since_epoch().count());
         std::uniform_int_distribution<int> dist(0, totalWeight - 1);
@@ -5239,7 +5302,6 @@ Move probeBook(Board& b) {
     }
     return candidates[0].first;
 }
-
 
 string sqToStr(int sq);
 int strToSq(const string& s);
@@ -5279,12 +5341,15 @@ inline int hashfullPerMille() {
 
 // Reconstruct a principal variation by walking the TT from `root`. Every move is validated against
 // the legal move list, so a stale or colliding entry can never produce an illegal PV move.
-void extractPV(const Board& root, Move rootMove, vector<Move>& pv, int maxLen) {
+void extractPV(const Board& root, Move rootMove, vector<Move>& pv, int maxLen, bool timed = false) {
     pv.clear();
+    if (timed && stopFlag) return;
     Board b = root;
     b.nnLazy = false;             // this is a throw-away copy: make/unmake eagerly so no pending update is left
     b.nnPend.valid = false;
     for (int i = 0; i < maxLen; i++) {
+        if (timed) checkTime();
+        if (timed && stopFlag) break;
         uint64_t key = ttKey(b);
         // The root may be restricted by searchmoves, or replaced by a helper.
         Move candidate = rootMove;
@@ -5295,10 +5360,13 @@ void extractPV(const Board& root, Move rootMove, vector<Move>& pv, int maxLen) {
         }
         vector<Move> legal;
         generateLegalMoves(b, legal);
+        if (timed) checkTime();
+        if (timed && stopFlag) break;
         Move m = NO_MOVE;
         for (const Move& lm : legal) if (lm == candidate) { m = lm; break; }
         if (m.from == -1) break;
         pv.push_back(m);
+        if (timed && stopFlag) break;
         Undo u;
         makeMove(b, m, u);
     }
@@ -5361,15 +5429,19 @@ inline uint64_t totalSearchNodes() {
 }
 
 // Everything that has to be decided once, before any thread of a search starts.
-void prepareSearch(long long timeMs){
+// startMs is supplied by the UCI 'go' handler; direct callers get a fresh clock here.
+void prepareSearch(long long timeMs, long long startMs = -1){
+    const long long started = startMs >= 0 ? startMs : steadyNowMs();
+    timeLimitMs = max(0LL, timeMs);
+    hardLimitMs = max(timeLimitMs, nextHardLimitMs);
+    softScalingActive = nextSoftScaling;
+    nextHardLimitMs = 0; nextSoftScaling = false;
+    searchStartTimeMs.store(started);
+
+    // This allocation is part of the requested budget when the UCI parser supplied startMs.
     ttEnsure();
     searchAge++;
     ttResetFill();          // every entry of the previous generation is now stale
-    searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
-    timeLimitMs = timeMs;
-    hardLimitMs = (nextHardLimitMs > timeMs) ? nextHardLimitMs : timeMs;
-    softScalingActive = nextSoftScaling;
-    nextHardLimitMs = 0; nextSoftScaling = false;
     repetitionFloor = 0;
     rootHistorySize = positionHistory.size();
 #ifdef USE_SYZYGY
@@ -5378,6 +5450,7 @@ void prepareSearch(long long timeMs){
     budgetUsed.store(0, memory_order_relaxed);
     for (auto& worker : published) worker.count.store(0, memory_order_relaxed);
     rootPositionHistory = positionHistory;   // helpers need the game history to see repetitions
+    applyPonderHit();
 }
 
 struct LazyNN {
@@ -5416,37 +5489,64 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     for (int p=0;p<MAXPLY+4;p++) { moveStack[p]=NO_MOVE; excludedMove[p]=NO_MOVE; }
     for (int pc=0;pc<12;pc++) for (int sq=0;sq<64;sq++) counterMoves[pc][sq]=NO_MOVE;
 
-    // No legal moves: nothing to search (checkmate/stalemate).
-    {
-        vector<Move> rootMoves;
-        generateLegalMoves(board, rootMoves);
-        if (restrictRootMoves) {
-            rootMoves.erase(remove_if(rootMoves.begin(), rootMoves.end(), [](const Move& m) {
-                return find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end();
-            }), rootMoves.end());
-        }
-        if (rootMoves.empty()) {
-            stats = SearchStats();
-            stats.score = isInCheck(board, board.side) ? -MATE_VALUE : 0;
-            return NO_MOVE;
-        }
+    // Root legality checks are part of the search budget too. Keep this generation eager,
+    // as before, so enabling lazy NNUE updates cannot change make/unmake behavior here.
+    vector<Move> rootMoves;
+    checkTime();
+    generateLegalMoves(board, rootMoves);
+    checkTime();
+    if (restrictRootMoves) {
+        rootMoves.erase(remove_if(rootMoves.begin(), rootMoves.end(), [](const Move& m) {
+            return find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end();
+        }), rootMoves.end());
+    }
+    if (rootMoves.empty()) {
+        stats = SearchStats();
+        stats.score = isInCheck(board, board.side) ? -MATE_VALUE : 0;
+        stats.timeMs = searchElapsedMs();
+        return NO_MOVE;
+    }
+
+    // This is also the answer if the deadline expires before depth 1 produces a scored move.
+    Move globalBestMove = rootMoves.front();
+    if (stopFlag) {
+        stats = SearchStats();
+        stats.nodes = nodeCount;
+        stats.timeMs = searchElapsedMs();
+        stats.nps = stats.timeMs > 0 ? stats.nodes * 1000.0 / stats.timeMs : (double)stats.nodes;
+        stats.score = reported(0);
+        return globalBestMove;
     }
 
     LazyNN lazyNN(board);
-
     int depthReached = 0;
     int prevScore = 0;
-    Move globalBestMove = NO_MOVE;
     Move lastIterBest = NO_MOVE;
     int stableCount = 0;
 
     for (int depth=1; depth<=searchMaxDepth; depth++){
+        // Check the absolute hard deadline between iterations, but leave the soft-limit
+        // decision below unchanged so stability scaling can still extend a promising search.
+        checkTime();
+        if (stopFlag) break;
+
         int score;
+        Move partialBestMove = NO_MOVE;
+        bool partialBestValid = false;
         rootBestValid = false;
         selDepth = 0;
         curRootDepth = depth;
+        auto savePartialBest = [&]() {
+            // negamax records a root move only after that move's recursive search returns.
+            // Keep it across aspiration re-searches, but never treat an aborted child as a score.
+            if (rootBestValid && rootBestMove.from != -1) {
+                partialBestMove = rootBestMove;
+                partialBestValid = true;
+            }
+        };
         if (depth<=2 || !isMain) {
             score = negamax(board, depth, -INF_SCORE, INF_SCORE, 0, true);
+            savePartialBest();
         } else {
             int window = 30;
             int alpha = prevScore-window, beta = prevScore+window;
@@ -5454,33 +5554,39 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
                 // A completed iteration must actually search the advertised depth.
                 rootBestValid = false;
                 score = negamax(board, depth, alpha, beta, 0, true);
+                savePartialBest();
                 if (stopFlag) break;
                 if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2); }
                 else if (score >= beta) { beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2); }
                 else break;
             }
         }
-        
+
         if (stopFlag) {
-            // A partial aspiration search can have only bounds. Keep the last completed iteration.
+            // A partial iteration can still contain fully searched root moves. Prefer the best
+            // one recorded by this iteration; otherwise retain the last completed iteration.
+            if (partialBestValid) globalBestMove = partialBestMove;
             break;
         }
-        
+
         int lastScore = prevScore;
         prevScore = score;
         depthReached = depth;
-        
+
         // The TT may contain an older/deeper bound or a colliding entry; use the
         // move from this completed root search, not whatever happens to be in it.
-        if (rootBestValid) globalBestMove = rootBestMove;
+        if (rootBestValid && rootBestMove.from != -1) globalBestMove = rootBestMove;
 
         if (!isMain) continue;
         const uint64_t nodes = totalSearchNodes();
-        auto now = chrono::steady_clock::now();
-        long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
+        vector<Move> pv;
         if (uciMode) {
-            vector<Move> pv;
-            extractPV(board, globalBestMove, pv, 32);
+            extractPV(board, globalBestMove, pv, 32, true);
+            // PV construction is real work and must count against both soft and hard limits.
+            checkTime();
+        }
+        const long long elapsed = searchElapsedMs();
+        if (uciMode) {
             cout << "info depth " << depth << " seldepth " << selDepth
                  << " score " << formatUciScore(reported(score))
                  << " nodes " << nodes;
@@ -5498,6 +5604,9 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
                  << " nodes " << nodes << " time " << elapsed << "ms" << endl;
         }
 
+        // A stop can arrive while the PV is being constructed or printed. The completed
+        // iteration above is valid, so retain its move and leave before starting another one.
+        if (stopFlag) break;
         if (softScalingActive) {
             // Clock game: stop earlier when the best move has been stable, later when it just changed or the score dropped.
             if (lastIterBest.from != -1 && globalBestMove == lastIterBest) stableCount++; else stableCount = 0;
@@ -5517,25 +5626,12 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (!ponderFlag && abs(score) >= MATE_THRESHOLD) break;
     }
 
-    auto now = chrono::steady_clock::now();
-    long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
+    const long long elapsed = searchElapsedMs();
     stats.nodes = nodeCount;
     stats.depth = depthReached;
     stats.timeMs = elapsed;
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
     stats.score = reported(prevScore);
-
-    if (globalBestMove.from < 0) {
-        MoveList ml; generateMoves(board, ml, false);
-        for (int i=0;i<ml.count;i++){
-            if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), ml.moves[i]) == rootSearchMoves.end()) continue;
-            Undo u; makeMove(board, ml.moves[i], u);
-            int mover = 1-board.side;
-            bool ok = !isSquareAttacked(board, kingSquare(board,mover), board.side);
-            unmakeMove(board, ml.moves[i], u);
-            if (ok) { globalBestMove = ml.moves[i]; break; }
-        }
-    }
     return globalBestMove;
 }
 
@@ -5557,20 +5653,35 @@ struct TbCandidate {
 // Keep every move with the best outcome. DTZ orders the candidates, but a
 // capture (even of our own queen) is not the same thing as a checkmate.
 static vector<TbCandidate> tbCandidates(Board& b, bool root, bool& dtz, int& score) {
+    checkTime();
+    if (stopFlag) return {};
     vector<Move> legal;
     generateLegalMoves(b, legal);
-    if (legal.empty()) return {};
+    checkTime();
+    if (stopFlag || legal.empty()) return {};
     unsigned results[TB_MAX_MOVES];
     const unsigned result = tb_probe_root(b.colorBB[WHITE], b.colorBB[BLACK],
         b.pieceBB[WK]|b.pieceBB[BK], b.pieceBB[WQ]|b.pieceBB[BQ], b.pieceBB[WR]|b.pieceBB[BR],
         b.pieceBB[WB]|b.pieceBB[BB], b.pieceBB[WN]|b.pieceBB[BN], b.pieceBB[WP]|b.pieceBB[BP],
         tbRule50 ? b.halfmoveClock : 0, 0, tbEpSquare(b), b.side == WHITE, results);
+    // Fathom cannot be interrupted while inside a probe, so account for its full latency
+    // immediately afterwards and never use a partial candidate list after a stop.
+    checkTime();
+    if (stopFlag) return {};
     dtz = result != TB_RESULT_FAILED;
     // With a running clock WDL alone cannot tell us which moves beat the deadline.
-    if (!dtz && (!root || (tbRule50 && b.halfmoveClock != 0) || tbProbeWDL(b) == TB_RESULT_FAILED)) return {};
+    if (!dtz && (!root || (tbRule50 && b.halfmoveClock != 0))) return {};
+    if (!dtz) {
+        checkTime();
+        if (stopFlag || tbProbeWDL(b) == TB_RESULT_FAILED) return {};
+        checkTime();
+        if (stopFlag) return {};
+    }
     vector<TbCandidate> best;
     int bestRank = -1;
     for (const Move& m : legal) {
+        checkTime();
+        if (stopFlag) return {};
         if (root && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         int wdl = TB_DRAW, distance = 0;
         if (dtz) {
@@ -5584,11 +5695,14 @@ static vector<TbCandidate> tbCandidates(Board& b, bool root, bool& dtz, int& sco
         makeMove(b, m, u);
         const bool mate = isInCheck(b, b.side) && !hasLegalMove(b);
         const bool repetition = count(positionHistory.begin(), positionHistory.end(), b.hash) >= 2;
+        checkTime();
+        if (stopFlag) { unmakeMove(b, m, u); return {}; }
         if (mate) wdl = TB_WIN;
         else if (repetition) wdl = TB_DRAW;
         else if (!dtz) {
             unsigned child = tbProbeWDL(b);
-            if (child == TB_RESULT_FAILED) { unmakeMove(b, m, u); return {}; }
+            checkTime();
+            if (stopFlag || child == TB_RESULT_FAILED) { unmakeMove(b, m, u); return {}; }
             wdl = TB_WIN - child; // side to move has changed
         }
         unmakeMove(b, m, u);
@@ -5601,11 +5715,14 @@ static vector<TbCandidate> tbCandidates(Board& b, bool root, bool& dtz, int& sco
         if (rank == bestRank) best.push_back({m, distance});
     }
     if (best.empty()) return {};
+    checkTime();
+    if (stopFlag) return {};
     tbHits.fetch_add(1, memory_order_relaxed);
     stable_sort(best.begin(), best.end(), [bestRank](const TbCandidate& a, const TbCandidate& b) {
         return bestRank > TB_DRAW ? a.distance < b.distance : a.distance > b.distance;
     });
-    return best;
+    checkTime();
+    return stopFlag ? vector<TbCandidate>{} : best;
 }
 
 // Bounded AND/OR proof, independent of NNUE, TT bounds and WDL cutoffs.
@@ -5613,11 +5730,19 @@ static vector<TbCandidate> tbCandidates(Board& b, bool root, bool& dtz, int& sco
 // otherwise we retain the original DTZ fallback, even on stop or missing data.
 struct TbMateSearch {
     SearchStats& stats;
-    const chrono::steady_clock::time_point deadline;
+    const long long budgetMs;
     const uint64_t limit;
 
+    bool clockExpired() const {
+        // The proof has its own smaller cap, but it must also observe the one absolute
+        // hard deadline shared with setup, book probing and the ordinary search.  Using
+        // elapsed time here also moves this private cap when ponderhit resets the clock.
+        checkTime();
+        return stopFlag || searchElapsedMs() >= budgetMs;
+    }
+
     bool expired() const {
-        return stopFlag || stats.nodes >= limit || chrono::steady_clock::now() >= deadline;
+        return stats.nodes >= limit || clockExpired();
     }
 
     Move solution = NO_MOVE;
@@ -5625,7 +5750,7 @@ struct TbMateSearch {
     bool prove(Board& b, int left, bool attacking, const vector<TbCandidate>* root = nullptr) {
         if (expired()) return false;
         ++stats.nodes;
-        if (!attacking && isInCheck(b, b.side) && !hasLegalMove(b)) return true;
+        if (!attacking && isInCheck(b, b.side) && !hasLegalMove(b)) return !clockExpired();
         if (!left || (tbRule50 && b.halfmoveClock >= 100) || isRepetition(b)) return false;
 
         auto child = [&](const Move& move) {
@@ -5635,7 +5760,7 @@ struct TbMateSearch {
             bool forced = prove(b, left - 1, !attacking);
             positionHistory.pop_back();
             unmakeMove(b, move, undo);
-            return forced;
+            return forced && !clockExpired();
         };
         if (!attacking) {
             vector<Move> replies;
@@ -5658,7 +5783,7 @@ struct TbMateSearch {
                 makeMove(b, list.moves[i], undo);
                 bool mate = !isInCheck(b, 1-b.side) && isInCheck(b, b.side) && !hasLegalMove(b);
                 unmakeMove(b, list.moves[i], undo);
-                if (mate) return true;
+                if (mate) return !clockExpired();
             }
             return false;
         }
@@ -5673,6 +5798,7 @@ struct TbMateSearch {
             // A mate must reach a reset or mate within the remaining horizon.
             if (candidate.distance > left || expired()) break;
             if (child(candidate.move)) {
+                if (clockExpired()) return false;
                 if (root) solution = candidate.move;
                 return true;
             }
@@ -5682,10 +5808,11 @@ struct TbMateSearch {
 };
 
 static vector<Move> tbRoot(Board& b, SearchStats& stats) {
-    if (!tbUsable(b) || insufficientMaterial(b) || (tbRule50 && b.halfmoveClock >= 100)) return {};
+    if (stopFlag || !tbUsable(b) || insufficientMaterial(b) || (tbRule50 && b.halfmoveClock >= 100)) return {};
     LazyNN lazyNN(b);
     bool dtz = false;
     auto candidates = tbCandidates(b, true, dtz, stats.score);
+    checkTime();
     if (candidates.empty()) return {};
     if (uciMode) cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl;
     if (!dtz) {
@@ -5697,13 +5824,12 @@ static vector<Move> tbRoot(Board& b, SearchStats& stats) {
     if (stats.score == TB_WIN_SCORE) {
         // At most six moves to mate, an eighth of the planned time, and a small
         // node cap even for untimed searches. Never start parallel helpers here.
-        auto deadline = chrono::steady_clock::time_point(chrono::milliseconds(
-            searchStartTimeMs.load() + min(750LL, timeLimitMs / 8)));
+        const long long proofBudgetMs = min(750LL, timeLimitMs / 8);
         constexpr uint64_t maxNodes = 1536;
-        TbMateSearch search{stats, deadline, nodeLimit ? min(nodeLimit, maxNodes) : maxNodes};
+        TbMateSearch search{stats, proofBudgetMs, nodeLimit ? min(nodeLimit, maxNodes) : maxNodes};
         for (int depth = 3; depth <= min(11, searchMaxDepth) && !search.expired(); depth += 2) {
             if (candidates.front().distance > depth) continue;
-            if (search.prove(b, depth, true, &candidates)) {
+            if (search.prove(b, depth, true, &candidates) && !search.clockExpired()) {
                 stats.depth = depth;
                 stats.score = MATE_VALUE - depth;
                 return {search.solution};
@@ -5716,15 +5842,18 @@ static vector<Move> tbRoot(Board& b, SearchStats& stats) {
 
 // One search, with (Threads - 1) helpers filling the table on the way. The answer and its score are
 // the main thread's own; the helpers leave their bounds and best moves in the shared table.
-Move runSearch(Board& board, long long timeMs, SearchStats& stats){
-    prepareSearch(timeMs);
+Move runSearchPrepared(Board& board, SearchStats& stats){
+    applyPonderHit();
+    checkTime();
     int rootOutcome = EVAL_NONE;
 #ifdef USE_SYZYGY
     stats = SearchStats{};
-    auto candidates = tbRoot(board, stats);
+    vector<Move> candidates;
+    if (!stopFlag) candidates = tbRoot(board, stats);
+    checkTime();
     if (candidates.size() == 1) {
         stats.depth = max(1, stats.depth);
-        stats.timeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+        stats.timeMs = searchElapsedMs();
         stats.nps = stats.nodes * 1000.0 / max(1LL, stats.timeMs);
         if (uciMode) cout << "info depth " << stats.depth << " score " << formatUciScore(stats.score) << " time " << stats.timeMs
                           << " nodes " << stats.nodes << " tbhits " << tbHits.load() << " pv " << moveToStr(candidates.front()) << endl;
@@ -5738,7 +5867,7 @@ Move runSearch(Board& board, long long timeMs, SearchStats& stats){
         rootSearchMoves.swap(candidates);
     }
 #endif
-    const int nThreads = searchThreads < 1 ? 1 : (searchThreads > MAX_THREADS ? MAX_THREADS : searchThreads);
+    const int nThreads = stopFlag ? 1 : (searchThreads < 1 ? 1 : (searchThreads > MAX_THREADS ? MAX_THREADS : searchThreads));
     for (int i = 1; i < nThreads; ++i) {
         workers[i].start([board, i]() mutable {
             threadId = i;
@@ -5760,8 +5889,19 @@ Move runSearch(Board& board, long long timeMs, SearchStats& stats){
     }
 #endif
     stats.nodes = totalSearchNodes();
+    // Include helper shutdown and TB root restoration in the reported elapsed time.
+    stats.timeMs = searchElapsedMs();
     stats.nps = stats.timeMs > 0 ? ((double)stats.nodes * 1000.0 / stats.timeMs) : (double)stats.nodes;
     return best;
+}
+
+// Direct users (bench and other embedders) start a fresh clock here. UCI uses
+// runSearchPrepared() after prepareSearch() so book probing is inside the same budget.
+Move runSearch(Board& board, long long timeMs, SearchStats& stats){
+    ponderHitPending.store(false);
+    ponderHitTimeMs.store(0);
+    prepareSearch(timeMs);
+    return runSearchPrepared(board, stats);
 }
 
 // ============================================================================
@@ -5923,10 +6063,19 @@ bool parseFen(Board& b, const string& fen) {
     return true;
 }
 
-void searchThreadFunc(Board board, long long budgetMs) {
+void searchThreadFunc(Board board, long long budgetMs, long long startMs = -1) {
+    if (startMs < 0) {
+        ponderHitPending.store(false);
+        ponderHitTimeMs.store(0);
+    }
+    // Prepare before probing the book: hash setup and book I/O consume the same budget as search.
+    prepareSearch(budgetMs, startMs);
+    checkTime();
     SearchStats stats;
+    Move best = NO_MOVE;
     // Explicit search limits and searchmoves must not be bypassed by the book.
-    Move best = (bypassBook || tbUsable(board)) ? NO_MOVE : probeBook(board);
+    if (!stopFlag && !bypassBook && !tbUsable(board)) best = probeBook(board, true);
+    checkTime();
     if (best.from != -1) {
         // Wait if pondering
         while (ponderFlag) {
@@ -5941,7 +6090,7 @@ void searchThreadFunc(Board board, long long budgetMs) {
         return;
     }
     
-    best = runSearch(board, budgetMs, stats);
+    best = runSearchPrepared(board, stats);
     
     // If search finished extremely fast or hit depth limit while pondering
     while (ponderFlag) {
@@ -6183,9 +6332,16 @@ void uciLoop(string pending = "") {
             if (depth > 15) { cout << "info string perft depth limited to 15" << endl; depth = 15; }
             perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
-            searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
-            ponderFlag = false;
+            if (ponderFlag) {
+                // Record the arrival time now; a worker applies it after any setup already in progress.
+                ponderHitTimeMs.store(steadyNowMs());
+                ponderHitPending.store(true);
+                ponderFlag = false;
+            }
         } else if (token == "go") {
+            const long long goStartMs = steadyNowMs();
+            ponderHitPending.store(false);
+            ponderHitTimeMs.store(0);
             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
             int requestedDepth = MAX_SEARCH_DEPTH;
             int mateDepth = MAX_SEARCH_DEPTH;
@@ -6253,9 +6409,9 @@ void uciLoop(string pending = "") {
             ttEnsure();
             stopFlag = false;
             ponderFlag = isPonder || isInfinite;
-            workers[0].start([board, timeLimit, game = positionHistory] {
+            workers[0].start([board, timeLimit, goStartMs, game = positionHistory] {
                 positionHistory = game; // UCI parser and worker have distinct TLS
-                searchThreadFunc(board, timeLimit);
+                searchThreadFunc(board, timeLimit, goStartMs);
             });
         } else if (token == "stop") {
             stopFlag = true;
@@ -6363,14 +6519,23 @@ int interactiveMain() {
             positionHistory.push_back(board.hash);
         } else {
             stopFlag = false;
-            // Run search synchronously in interactive mode for simplicity
+            ponderFlag = false;
+            ponderHitPending.store(false);
+            ponderHitTimeMs.store(0);
+            nextHardLimitMs = 0;
+            nextSoftScaling = false;
+            // Run search synchronously in interactive mode for simplicity, with book/setup included.
+            const long long budgetMs = (long long)(timeSeconds*1000.0);
+            prepareSearch(budgetMs, steadyNowMs());
+            checkTime();
             SearchStats stats;
-            Move best = tbUsable(board) ? NO_MOVE : probeBook(board);
+            Move best = tbUsable(board) ? NO_MOVE : probeBook(board, true);
+            checkTime();
             if (best.from != -1) {
                 cout << "\nBook move played: " << moveToStr(best) << "\n";
             } else {
                 cout << "\nEngine is thinking (" << timeSeconds << "s)...\n";
-                best = runSearch(board, (long long)(timeSeconds*1000.0), stats);
+                best = runSearchPrepared(board, stats);
                 cout << "\nEngine plays: " << moveToStr(best) << "\n";
                 cout << "----------------------------------------\n";
                 cout << "Depth reached : " << stats.depth << "\n";
