@@ -4367,6 +4367,19 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
 inline int scoreToTT(int score,int ply){ if (score>=MATE_THRESHOLD) return score+ply; if (score<=-MATE_THRESHOLD) return score-ply; return score; }
 inline int scoreFromTT(int score,int ply){ if (score>=MATE_THRESHOLD) return score-ply; if (score<=-MATE_THRESHOLD) return score+ply; return score; }
 
+// Search scores shrink with the 50-move clock through scaleEval, but below clock 90 the TT key does
+// not include the clock. Store a clock-independent score and rescale it on load.
+const int TT_SCALE_LIMIT = 15001;   // above this are TB and mate scores; never scale those
+inline int ttStoreScore(int score, const Board& b){
+    if (abs(score) >= TT_SCALE_LIMIT) return score;
+    const int f = 200 - min(100, max(0, b.halfmoveClock));
+    return score * 200 / f;
+}
+inline int ttLoadScore(int score, const Board& b){
+    if (abs(score) >= TT_SCALE_LIMIT) return score;
+    return score * (200 - min(100, max(0, b.halfmoveClock))) / 200;
+}
+
 // Everything from here down to `undoStack` is mutable state of one search: it is thread_local so
 // that a helper thread (UCI 'Threads') can run its own search without a lock. The transposition
 // table is the only state the threads share.
@@ -4395,6 +4408,11 @@ inline int corrIndex(const Board& b){
 thread_local int16_t capHist[12][64][6];
 // Move excluded from the search at a given ply (singular-extension verification search).
 thread_local Move excludedMove[MAXPLY+4];
+// Per-ply SEE cache: index i holds the SEE value of list.moves[i] after orderMoves().
+// SEE_UNKNOWN means "not computed yet" and is filled on first use.
+thread_local int16_t seeStack[MAXPLY+4][MAX_MOVES];
+// Number of check extensions already applied on the current line (budget cap).
+thread_local uint8_t extStack[MAXPLY+4];
 // Scratch space for ProbCut (global per-ply, so it costs no stack in the recursion).
 thread_local MoveList pcLists[MAXPLY+4];
 thread_local Undo pcUndo[MAXPLY+4];
@@ -4451,15 +4469,18 @@ inline Bitboard attackersTo(const Board& b, int sq, Bitboard occ){
          | (getRookAttacks(sq,occ)   & (b.pieceBB[WR]|b.pieceBB[BR]|b.pieceBB[WQ]|b.pieceBB[BQ]));
 }
 
-bool seeGE(const Board& b, const Move& m, int threshold){
+// Exact static exchange value of a move in centipawns, from the mover's point of view.
+// Positive means the exchange wins material. Castling is 0; promotions are never pruned (large value).
+const int SEE_UNKNOWN = 30000;
+int seeValue(const Board& b, const Move& m){
     Sf19Profile::Scope<Sf19Profile::See> profile;
-    if (m.flag==CASTLE_K || m.flag==CASTLE_Q) return 0 >= threshold;
-    if (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) return true;   // never prune/demote promotions
-    int to = m.to, from = m.from;
-    int swap = (m.captured!=EMPTY ? baseValue[typeOf(m.captured)] : 0) - threshold;
-    if (swap < 0) return false;
-    swap = baseValue[typeOf(m.piece)] - swap;
-    if (swap <= 0) return true;
+    if (m.flag==CASTLE_K || m.flag==CASTLE_Q) return 0;
+    if (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) return 8000;   // never prune/demote promotions
+
+    const int to = m.to, from = m.from;
+    const int victim = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
+    int target[33];
+    target[1] = baseValue[typeOf(m.piece)];   // value the first recapture could win
 
     Bitboard occ = b.allBB ^ sqBB(from) ^ sqBB(to);
     if (m.flag==EP_CAPTURE) occ ^= sqBB(colorOf(m.piece)==WHITE ? to-8 : to+8);
@@ -4467,65 +4488,80 @@ bool seeGE(const Board& b, const Move& m, int threshold){
     Bitboard attackers = attackersTo(b, to, occ);
     Bitboard bishopsQueens = b.pieceBB[WB]|b.pieceBB[BB]|b.pieceBB[WQ]|b.pieceBB[BQ];
     Bitboard rooksQueens   = b.pieceBB[WR]|b.pieceBB[BR]|b.pieceBB[WQ]|b.pieceBB[BQ];
-    int res = 1;
+    int n = 0;
 
-    while (true) {
+    while (n < 30) {
         stm ^= 1;
         attackers &= occ;
         Bitboard stmAtt = attackers & b.colorBB[stm];
         if (!stmAtt) break;
-        res ^= 1;
 
         Bitboard bb;
-        if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_PAWN)])) {
-            if ((swap = baseValue[PT_PAWN] - swap) < res) break;
-            occ ^= bb & (~bb + 1);
+        int pt = PT_KING;
+        if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_PAWN)])) pt = PT_PAWN;
+        else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_KNIGHT)])) pt = PT_KNIGHT;
+        else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_BISHOP)])) pt = PT_BISHOP;
+        else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_ROOK)])) pt = PT_ROOK;
+        else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_QUEEN)])) pt = PT_QUEEN;
+        else bb = stmAtt & b.pieceBB[makePiece(stm,PT_KING)];
+        // A king cannot capture on a square that is still attacked.
+        if (pt == PT_KING && (attackers & b.colorBB[stm^1] & occ)) break;
+
+        occ ^= bb & (~bb + 1);
+        ++n;
+        target[n+1] = baseValue[pt];
+        if (pt == PT_PAWN || pt == PT_BISHOP || pt == PT_QUEEN)
             attackers |= getBishopAttacks(to, occ) & bishopsQueens;
-        } else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_KNIGHT)])) {
-            if ((swap = baseValue[PT_KNIGHT] - swap) < res) break;
-            occ ^= bb & (~bb + 1);
-        } else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_BISHOP)])) {
-            if ((swap = baseValue[PT_BISHOP] - swap) < res) break;
-            occ ^= bb & (~bb + 1);
-            attackers |= getBishopAttacks(to, occ) & bishopsQueens;
-        } else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_ROOK)])) {
-            if ((swap = baseValue[PT_ROOK] - swap) < res) break;
-            occ ^= bb & (~bb + 1);
+        if (pt == PT_ROOK || pt == PT_QUEEN)
             attackers |= getRookAttacks(to, occ) & rooksQueens;
-        } else if ((bb = stmAtt & b.pieceBB[makePiece(stm,PT_QUEEN)])) {
-            if ((swap = baseValue[PT_QUEEN] - swap) < res) break;
-            occ ^= bb & (~bb + 1);
-            attackers |= (getBishopAttacks(to, occ) & bishopsQueens) | (getRookAttacks(to, occ) & rooksQueens);
-        } else {
-            // King captures: only legal if the other side has no remaining attacker
-            return (attackers & b.colorBB[stm^1]) ? (res ^ 1) : res;
-        }
     }
-    return res != 0;
+
+    // Both sides may stop capturing: G is the best net gain for the side to capture next.
+    int g = 0;
+    for (int k = n; k >= 1; --k) {
+        const int t = target[k];
+        g = (t > g) ? (t - g) : 0;
+    }
+    return victim - g;
+}
+
+inline bool seeGE(const Board& b, const Move& m, int threshold){ return seeValue(b, m) >= threshold; }
+
+// SEE of list move idx at `ply`, computed once and cached in seeStack.
+inline int seeOf(const Board& b, int ply, int idx, const Move& m){
+    int16_t& s = seeStack[ply][idx];
+    if (s == SEE_UNKNOWN) s = (int16_t)seeValue(b, m);
+    return s;
 }
 
 void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
+    int p = ply < MAXPLY ? ply : MAXPLY - 1;
+    int16_t* sees = seeStack[p];
     int scores[MAX_MOVES];
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
+        sees[i] = SEE_UNKNOWN;
         if (m == ttMove) scores[i]=2000000;
         else if (m.captured!=EMPTY) {
             int mvvlva = baseValue[typeOf(m.captured)]*16 - baseValue[typeOf(m.piece)];
-            // Winning/equal captures first; losing captures are tried after quiet moves.
+            // Compute SEE once; winning/equal captures first, ordered by SEE value.
+            // Losing captures are tried after quiet moves.
             int chScore = capHist[(int)m.piece][(int)m.to][typeOf(m.captured)] / 16;
-            scores[i] = seeGE(b, m, 0) ? 1000000 + mvvlva + chScore : -200000 + mvvlva + chScore;
+            int sv = seeValue(b, m);
+            sees[i] = (int16_t)sv;
+            scores[i] = (sv >= 0 ? 1000000 : -200000) + sv*16 + mvvlva + chScore;
         }
         else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
-        else if (m == killers[ply][0]) scores[i]=800000;
-        else if (m == killers[ply][1]) scores[i]=790000;
+        else if (m == killers[p][0]) scores[i]=800000;
+        else if (m == killers[p][1]) scores[i]=790000;
         else if (counter.from != -1 && m == counter) scores[i]=780000;
         else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
     }
     for (int i=1;i<list.count;i++){
-        int sc=scores[i]; Move mv=list.moves[i];
+        int sc=scores[i]; Move mv=list.moves[i]; int16_t sv=sees[i];
         int j=i-1;
-        while (j>=0 && scores[j]<sc) { scores[j+1]=scores[j]; list.moves[j+1]=list.moves[j]; j--; }
-        scores[j+1]=sc; list.moves[j+1]=mv;
+        while (j>=0 && scores[j]<sc) { scores[j+1]=scores[j]; list.moves[j+1]=list.moves[j]; sees[j+1]=sees[j]; j--; }
+        scores[j+1]=sc; list.moves[j+1]=mv; sees[j+1]=sv;
     }
 }
 
@@ -4695,7 +4731,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     uint64_t key = ttKey(b);
     const TTEntry tte = probeTT(key);
     if (tte.key == key && tte.depth >= 0) {
-        int ttScore = scoreFromTT(tte.score, ply);
+        int ttScore = ttLoadScore(scoreFromTT(tte.score, ply), b);
         if (tte.flag == TT_EXACT) return ttScore;
         if (tte.flag == TT_ALPHA && ttScore <= alpha) return alpha;
         if (tte.flag == TT_BETA && ttScore >= beta) return beta;
@@ -4722,13 +4758,14 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
 
     int legalCount = 0;
+    Move bestMove = NO_MOVE;
     for (int i=0;i<list.count;i++){
         Move m = list.moves[i];
         if (!inCheck && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) {
             int captValue = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
             if (standPat + captValue + 200 < alpha) continue;
             // SEE pruning: don't search captures that lose material
-            if (m.captured!=EMPTY && !seeGE(b, m, 0)) continue;
+            if (m.captured!=EMPTY && seeOf(b, ply, i, m) < 0) continue;
         }
         Undo& u = undoStack[ply]; makeMove(b,m,u);
         prefetchTT(ttKey(b));
@@ -4743,16 +4780,16 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (stopFlag) return 0;
         
         if (score >= beta) {
-            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, NO_MOVE, qEvalRaw);
+            storeTT(key, 0, ttStoreScore(scoreToTT(beta, ply), b), TT_BETA, m, qEvalRaw);
             return beta;
         }
-        if (score > alpha) alpha = score;
+        if (score > alpha) { alpha = score; bestMove = m; }
     }
     
     if (inCheck && legalCount == 0) return -MATE_VALUE + ply;
 
     int flag = (alpha <= origAlpha) ? TT_ALPHA : TT_EXACT;
-    storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw);
+    storeTT(key, 0, ttStoreScore(scoreToTT(alpha, ply), b), flag, bestMove, qEvalRaw);
     return alpha;
 }
 
@@ -4768,7 +4805,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (inCheck && !hasLegalMove(b)) return -MATE_VALUE + ply;
         return 0;
     }
-    if (inCheck) depth++;
+    int checkExts = (ply > 0) ? (int)extStack[ply-1] : 0;
+    if (inCheck && checkExts < 8) { depth++; checkExts++; }
+    extStack[ply] = (uint8_t)checkExts;
     if (depth<=0) return quiescence(b, alpha, beta, ply);
 
     const Move excluded = excludedMove[ply];   // set only inside a singular-extension verification search
@@ -4787,11 +4826,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     bool ttPv = pvNode || (ttHit && tte.pv != 0);
     int ttDepthV = ttHit ? (int)tte.depth : -1;
     int ttFlagV = ttHit ? (int)tte.flag : 0;
-    int ttScoreV = ttHit ? scoreFromTT(tte.score, ply) : 0;
+    int ttScoreV = ttHit ? ttLoadScore(scoreFromTT(tte.score, ply), b) : 0;
     if (tte.key==key) {
         ttMove = tte.best;
         if (tte.depth >= depth && ply>0 && !pvNode && !hasExcluded) {
-            int ttScore = scoreFromTT(tte.score, ply);
+            int ttScore = ttLoadScore(scoreFromTT(tte.score, ply), b);
             if (tte.flag==TT_EXACT) return ttScore;
             if (tte.flag==TT_ALPHA && ttScore<=alpha) return alpha;
             if (tte.flag==TT_BETA && ttScore>=beta) return beta;
@@ -4826,7 +4865,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     // depth -1, and reading that as a bound would drag every uncached PV node's eval to zero.
     int eval = staticEval;
     if (!inCheck && !hasExcluded && ttHit && ttDepthV >= 0) {
-        int ttS = scoreFromTT(tte.score, ply);
+        int ttS = ttLoadScore(scoreFromTT(tte.score, ply), b);
         if (abs(ttS) < MATE_THRESHOLD &&
             (tte.flag==TT_EXACT || (tte.flag==TT_BETA && ttS > eval) || (tte.flag==TT_ALPHA && ttS < eval)))
             eval = ttS;
@@ -4853,7 +4892,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     // Null Move Pruning
     // Skip the null move when the TT already says this node is (probably) below beta.
     bool ttSaysFailLow = (ttHit && ttDepthV >= 0 && tte.flag==TT_ALPHA && tte.depth >= depth-3 &&
-                          scoreFromTT(tte.score, ply) < beta);
+                          ttLoadScore(scoreFromTT(tte.score, ply), b) < beta);
     if (allowNull && !inCheck && !pvNode && !hasExcluded && depth>=3 && ply>0 && hasNonPawnMaterial(b,b.side) &&
         eval>=beta && !ttSaysFailLow) {
         NullUndo u; makeNullMove(b,u);
@@ -4882,7 +4921,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             for (int i=0;i<pl.count;i++){
                 Move m = pl.moves[i];
                 if (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) continue;
-                if (!seeGE(b, m, probCutBeta - staticEval)) continue;
+                if (seeOf(b, ply, i, m) < probCutBeta - staticEval) continue;
                 Undo& pu = pcUndo[ply];
                 makeMove(b, m, pu);
                 prefetchTT(ttKey(b));
@@ -4897,15 +4936,22 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 unmakeMove(b, m, pu);
                 if (stopFlag) return 0;
                 if (pcScore >= probCutBeta && abs(pcScore) < MATE_THRESHOLD) {
-                    storeTT(key, depth-3, scoreToTT(pcScore, ply), TT_BETA, m, evalRaw);
+                    storeTT(key, depth-3, ttStoreScore(scoreToTT(pcScore, ply), b), TT_BETA, m, evalRaw);
                     return pcScore;
                 }
             }
         }
     }
 
-    // Internal Iterative Reduction: no hash move means poor ordering, so search a bit shallower.
-    if (depth >= 4 && ply > 0 && ttMove.from == -1) depth--;
+    // Internal iterative deepening: with no TT move, search shallow first to get a move to order with.
+    if (depth >= 4 && ply > 0 && ttMove.from == -1 && !hasExcluded) {
+        int iidDepth = depth / 2 - 1;
+        if (iidDepth < 1) iidDepth = 1;
+        negamax(b, iidDepth, alpha, beta, ply, false, cutNode);
+        if (stopFlag) return 0;
+        const TTEntry itte = probeTT(key);
+        if (itte.key == key && itte.best.from != -1) ttMove = itte.best;
+    }
 
     Move counter = NO_MOVE;
     if (ply > 0 && moveStack[ply-1].from != -1)
@@ -4945,14 +4991,18 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -90*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && seeOf(b, ply, idx, m) < -90*depth) continue;
 
         // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
         if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -24*depth*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && seeOf(b, ply, idx, m) < -24*depth*depth) continue;
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
+        // Recapture extension: recapturing on the square of the previous capture extends by one.
         int extension = 0;
+        const bool recapture = ply > 0 && m.captured != EMPTY && moveStack[ply-1].captured != EMPTY &&
+                               m.to == moveStack[ply-1].to;
+        if (recapture) extension = 1;
         if (ply > 0 && !hasExcluded && depth >= (ttPv ? 6 : 8) && ttHit && m == ttMove && ttFlagV != TT_ALPHA &&
             ttDepthV >= depth-3 && abs(ttScoreV) < MATE_THRESHOLD && ply < MAXPLY-2) {
             int sBeta = ttScoreV - 2*depth;
@@ -4967,6 +5017,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             else if (sBeta >= beta) return sBeta;      // multi-cut: even without the TT move we beat beta
             else if (ttScoreV >= beta) extension = -1;
         }
+        if (recapture && extension < 1) extension = 1;
+        if (extension > 2) extension = 2;
 
         // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history record.
         if (!pvNode && !inCheck && isQuiet && depth<=4 && legalCount>0 && bestScore > -MATE_THRESHOLD) {
@@ -4975,7 +5027,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
-        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && !seeGE(b, m, 0));
+        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && seeOf(b, ply, idx, m) < 0);
 
         Undo& u = undoStack[ply]; makeMove(b, m, u);
         prefetchTT(ttKey(b));
@@ -5095,7 +5147,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
     // A search over only selected root moves is not a valid bound for the full position.
     if (!(ply == 0 && restrictRootMoves))
-        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
+        storeTT(key, depth, ttStoreScore(scoreToTT(bestScore,ply), b), flag, bestMove, inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
 
     return bestScore;
 }
