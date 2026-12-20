@@ -971,18 +971,36 @@ namespace NNUE {
     }
 
     bool load(const string& path, string& err) {
-        FILE* f = fopen(path.c_str(), "rb");
         using File = unique_ptr<FILE, decltype(&fclose)>;
         File second(nullptr, fclose);
-        if (!f && path.size() >= 5 && path.compare(path.size()-5, 5, ".nnue") == 0) {
-            const string base = path.substr(0, path.size()-5);
-            f = fopen((base + ".part_aa").c_str(), "rb");
-            if (f) {
-                second.reset(fopen((base + ".part_ab").c_str(), "rb"));
-                if (!second) { fclose(f); err = "missing " + base + ".part_ab"; return false; }
-            }
+        FILE* f = nullptr;
+        string resolved = path;
+        string openErr;
+        vector<string> candidates{path};
+        const bool absolute = !path.empty() && (path[0] == '/' || path[0] == '\\' ||
+            (path.size() > 1 && path[1] == ':'));
+        if (!execDir.empty() && !path.empty() && !absolute) {
+            const string alt = execDir + path;
+            if (alt != path) candidates.push_back(alt);
         }
-        if (!f) { err = "cannot open file: " + path; return false; }
+        for (const string& cand : candidates) {
+            f = fopen(cand.c_str(), "rb");
+            string localErr;
+            if (!f && cand.size() >= 5 && cand.compare(cand.size()-5, 5, ".nnue") == 0) {
+                const string base = cand.substr(0, cand.size()-5);
+                f = fopen((base + ".part_aa").c_str(), "rb");
+                if (f) {
+                    second.reset(fopen((base + ".part_ab").c_str(), "rb"));
+                    if (!second) {
+                        fclose(f); f = nullptr;
+                        localErr = "missing " + base + ".part_ab";
+                    }
+                }
+            }
+            if (f) { resolved = cand; break; }
+            if (openErr.empty()) openErr = localErr.empty() ? "cannot open file: " + path : localErr;
+        }
+        if (!f) { err = openErr; return false; }
         fseek(f, 0, SEEK_END); long size = ftell(f); fseek(f, 0, SEEK_SET);
         uint32_t version = 0;
         const bool sf = second || (fread(&version, 4, 1, f) == 1 && version == S19_VERSION);
@@ -993,9 +1011,11 @@ namespace NNUE {
             if (!loadSf19(f, second.get(), n, err)) return false;
             s19 = std::move(n);
             s19FinnyGeneration.fetch_add(1, std::memory_order_relaxed);
+            if (net) { delete net; net = nullptr; }
             delete renegade; renegade = nullptr;
+            rSimdSafe = false;
             isSf19 = true; isRenegade = false; loaded = true;
-            loadedPath = path + (second ? " (split parts)" : "");
+            loadedPath = resolved + (second ? " (split parts)" : "");
             accWidth = S19_L;
             updateEnabled();
             return true;
@@ -1013,7 +1033,8 @@ namespace NNUE {
                 if (n->outW[i] < -128 || n->outW[i] > 128) { simdSafe = false; break; }
             delete renegade; renegade = n; rSimdSafe = simdSafe;
             s19.reset();
-            isSf19 = false; isRenegade = true; loaded = true; loadedPath = path; accWidth = RH; updateEnabled();
+            if (net) { delete net; net = nullptr; }
+            isSf19 = false; isRenegade = true; loaded = true; loadedPath = resolved; accWidth = RH; updateEnabled();
             return true;
         }
         uint32_t h[8];
@@ -1049,7 +1070,8 @@ namespace NNUE {
         memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
         net = n; buckets = nb; s19.reset(); isSf19 = false;
-        isRenegade = false; loaded = true; loadedPath = path; accWidth = HIDDEN;
+        delete renegade; renegade = nullptr; rSimdSafe = false;
+        isRenegade = false; loaded = true; loadedPath = resolved; accWidth = HIDDEN;
         updateEnabled();
         return true;
     }
@@ -3345,11 +3367,14 @@ namespace NNUE {
         string err;
         string dir = slash == string::npos ? "" : executable.substr(0, slash+1);
         // Prefer the default network, joined or split, then legacy formats.
+        string firstErr;
         for (const string& candidate : {dir + "nn-6abd563d6cfa.nnue", string("nn-6abd563d6cfa.nnue"),
                                         dir + "renegade-net-36.bin", dir + "nnue_512.bin",
-                                        string("renegade-net-36.bin"), string("nnue_512.bin")})
+                                        string("renegade-net-36.bin"), string("nnue_512.bin")}) {
             if (load(candidate, err)) { msg = "NNUE loaded from " + loadedPath; return true; }
-        msg = "NNUE not loaded (" + err + "); using classical evaluation";
+            if (firstErr.empty()) firstErr = err;
+        }
+        msg = "NNUE not loaded (" + (firstErr.empty() ? err : firstErr) + "); using classical evaluation";
         return false;
     }
 }
@@ -6018,7 +6043,7 @@ void uciLoop(string pending = "") {
         ss >> token;
         // Search uses the TT, histories, network and positionHistory globally.
         // Stop it before any command that mutates these shared objects.
-        if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go") {
+        if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go" || token == "perft") {
             stopFlag = true;
             ponderFlag = false;
             workers[0].wait();
@@ -6226,7 +6251,7 @@ void uciLoop(string pending = "") {
                 }
             }
             searchMaxDepth = min(requestedDepth, mateDepth);
-            bypassBook = hasDepth || nodeLimit || restrictRootMoves;
+            bypassBook = hasDepth || nodeLimit || hasMoveTime || isInfinite || restrictRootMoves;
             nextHardLimitMs = 0; nextSoftScaling = false;
             long long timeLimit = 1000;
             if (hasMoveTime) {
@@ -6664,11 +6689,16 @@ int s19EvalMain(int argc, char* argv[]) {
 // "sf19speed" mode:  ./engine sf19speed <netfile> [iterations]
 // Splits the cost of one search node into its two halves: the evaluation of a position and one
 // make/unmake pair (which is what maintains the accumulators).
-int s19SpeedMain(char* argv[]) {
+int s19SpeedMain(int argc, char* argv[]) {
+    if (argc < 3) {
+        cerr << "usage: " << (argc > 0 && argv[0] ? argv[0] : "engine") << " sf19speed <netfile> [iterations]\n";
+        return 1;
+    }
     string err;
     if (!NNUE::load(argv[2], err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
     if (!NNUE::isSf19) { cout << "not a Stockfish 19 container" << endl; return 1; }
-    const int iters = atoi(argv[3] ? argv[3] : "200000");
+    const int iters = argc > 3 ? atoi(argv[3]) : 200000;
+    if (iters < 1) { cerr << "sf19speed: iterations must be positive\n"; return 1; }
     Board b{};
     parseFen(b, "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9");
     vector<Move> legal; generateLegalMoves(b, legal);
@@ -7150,7 +7180,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "nnuelazy") return nnueLazyMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
-    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
+    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnystats") return s19FinnyStatsMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnycheck") return s19FinnyCheckMain(argc, argv);
@@ -7159,7 +7189,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "sf19kernels") return s19KernelsMain(argv);
 
     {   // try to load the default network (quietly); boards created afterwards pick it up
-        string msg; bool ok = NNUE::tryLoadDefault(msg, argv[0]);
+        string msg; bool ok = NNUE::tryLoadDefault(msg, argc > 0 && argv[0] ? argv[0] : "");
         cerr << msg << endl; (void)ok;
     }
 

@@ -3,7 +3,7 @@
 # ASSERTS=1 to keep -O3 with assertions. PROFILE=1 enables sf19profile; run make clean
 # when switching configurations.
 BUILD_MAKEFILE := $(firstword $(MAKEFILE_LIST))
-FATHOM := third_party/fathom
+FATHOM ?= $(if $(wildcard fathom/tbprobe.c),fathom,third_party/fathom)
 ARCH ?= -march=native
 DEBUG ?= 0
 ASSERTS ?= $(DEBUG)
