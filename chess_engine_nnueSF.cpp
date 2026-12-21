@@ -4758,6 +4758,17 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     bool pvNode = (beta-alpha) > 1;
     if (ply > selDepth) selDepth = ply;
 
+    // Mate distance pruning: the fastest mate against the side to move is on this ply
+    // (-MATE_VALUE + ply) and the fastest mate it can deliver is one ply later
+    // (MATE_VALUE - ply - 1), so clamp the window to what is reachable from here and
+    // fail at once if the window demands a mate faster than that. Root (ply 0) is
+    // excluded, and quiescence (depth <= 0, returned above) is untouched.
+    if (ply > 0) {
+        alpha = max(alpha, -MATE_VALUE + ply);
+        beta = min(beta, MATE_VALUE - ply - 1);
+        if (alpha >= beta) return alpha;
+    }
+
     uint64_t key = ttKey(b);
     const TTEntry tte = probeTT(key);
     Move ttMove = NO_MOVE;
