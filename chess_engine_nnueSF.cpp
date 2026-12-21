@@ -4632,9 +4632,9 @@ bool isRepetition(const Board& b){
     int gameMatches = 0;
     for (int i=sz-2; i >= (int)repetitionFloor && i>=sz-1-limit; i--) {
         if (positionHistory[i] != b.hash) continue;
-        // A cycle wholly in the search tree can be cut at its first repeat.
-        // Positions from the actual game require two earlier occurrences.
-        if (rootHistorySize == 0 || i >= (int)rootHistorySize - 1) return true;
+        // A cycle wholly after the root in the search tree can be cut at its first repeat.
+        // Positions from the actual game, including the root, require two earlier occurrences.
+        if (rootHistorySize == 0 || i >= (int)rootHistorySize) return true;
         if (++gameMatches >= 2) return true;
     }
     return false;
@@ -6504,9 +6504,9 @@ static uint64_t chkWalk(Board& b, int depth) {
 // Random make / unmake / null-move / evaluate sequences in LAZY mode (like the search uses), with checks at
 // random moments, so moves that are made and undone without ever being evaluated are covered too.
 int nnueLazyMain(int argc, char* argv[]) {
-    string netPath = (argc > 2) ? argv[2] : "nnue_512.bin";
+    string netPath = (argc > 2) ? argv[2] : "";
     string err;
-    if (!NNUE::load(netPath, err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
+    if (!(netPath.empty() ? NNUE::tryLoadDefault(err, argv[0]) : NNUE::load(netPath, err))) { cout << "LOAD FAILED: " << err << endl; return 1; }
     const char* fens[] = {
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -6560,10 +6560,10 @@ int nnueLazyMain(int argc, char* argv[]) {
 }
 
 int nnueCheckMain(int argc, char* argv[]) {
-    string netPath = (argc > 2) ? argv[2] : "nnue_512.bin";
+    string netPath = (argc > 2) ? argv[2] : "";
     int depth = (argc > 3) ? atoi(argv[3]) : 3;
     string err;
-    if (!NNUE::load(netPath, err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
+    if (!(netPath.empty() ? NNUE::tryLoadDefault(err, argv[0]) : NNUE::load(netPath, err))) { cout << "LOAD FAILED: " << err << endl; return 1; }
     struct T { const char* name; const char* fen; uint64_t expect; };   // expect = known perft(3) (0 = unknown)
     const T tests[] = {
         {"startpos",            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 8902},
