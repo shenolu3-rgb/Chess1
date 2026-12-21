@@ -5072,6 +5072,18 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     if (hasExcluded) return bestScore;     // a verification search must not pollute the TT
 
+    // Fail-low malus: no quiet tried here beat alpha, so penalise them all (the cutoff path
+    // above already bonuses the cutoff move and penalises the quiets tried before it).
+    // Mate scores are skipped -- in a forced mate every move loses, which says nothing
+    // about the quiets' merits.
+    if (bestScore <= origAlpha && abs(bestScore) < MATE_THRESHOLD && !stopFlag) {
+        for (int q=0; q<quietCount; q++) {
+            updateHistory(quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
+            updateContHist(ch, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
+            updateContHist(ch2, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
+        }
+    }
+
     int flag = (bestScore<=origAlpha) ? TT_ALPHA : (bestScore>=beta ? TT_BETA : TT_EXACT);
 
     // Update correction history when the result is a trustworthy bound on the static eval.
