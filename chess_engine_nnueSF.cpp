@@ -4503,13 +4503,13 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
         if (m == ttMove) scores[i]=2000000;
+        else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
         else if (m.captured!=EMPTY) {
             int mvvlva = baseValue[typeOf(m.captured)]*16 - baseValue[typeOf(m.piece)];
             // Winning/equal captures first; losing captures are tried after quiet moves.
             int chScore = capHist[(int)m.piece][(int)m.to][typeOf(m.captured)] / 16;
             scores[i] = seeGE(b, m, 0) ? 1000000 + mvvlva + chScore : -200000 + mvvlva + chScore;
         }
-        else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
         else if (m == killers[ply][0]) scores[i]=800000;
         else if (m == killers[ply][1]) scores[i]=790000;
         else if (counter.from != -1 && m == counter) scores[i]=780000;
