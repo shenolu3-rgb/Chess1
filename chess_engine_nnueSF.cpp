@@ -4111,6 +4111,7 @@ static int mateDrive(const Board& b) {
     for (int strong = 0; strong < 2; ++strong) {
         const int weak = strong ^ 1;
         if (b.colorBB[weak] ^ b.pieceBB[6*weak + PT_KING]) continue;          // defender is not a bare king
+        if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own (checked first: it is the common case)
         const int q  = popcount(b.pieceBB[6*strong + PT_QUEEN]);
         const int r  = popcount(b.pieceBB[6*strong + PT_ROOK]);
         const Bitboard bishopsBB = b.pieceBB[6*strong + PT_BISHOP];
@@ -4122,7 +4123,6 @@ static int mateDrive(const Board& b) {
                             (bishopsBB != 0 && b.pieceBB[6*strong + PT_KNIGHT] != 0) ||
                             (popcount(bishopsBB) >= 2 && oppositeBishops);
         if (!enough) continue;                                               // K+N, K+B, K+N+N: not a forced win
-        if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own
         const int sk = __builtin_ctzll(b.pieceBB[6*strong + PT_KING]);
         const int lk = __builtin_ctzll(b.pieceBB[6*weak   + PT_KING]);
         const int fileD = abs(fileOf(sk) - fileOf(lk)), rankD = abs(rankOf(sk) - rankOf(lk));
