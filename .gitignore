@@ -1,0 +1,6 @@
+# PGO experiment artifacts (see Makefile: `make pgo`)
+/build/
+engine_pgo
+engine_pgo.exe
+engine_pgo_gen
+engine_pgo_gen.exe

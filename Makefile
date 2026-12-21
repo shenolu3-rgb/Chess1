@@ -34,6 +34,70 @@ engine$(EXE): chess_engine_nnueSF.cpp tbprobe.o $(BUILD_MAKEFILE)
 tbprobe.o: $(FATHOM)/tbprobe.c $(FATHOM)/tbchess.c $(FATHOM)/tbprobe.h $(FATHOM)/tbconfig.h $(FATHOM)/stdendian.h $(BUILD_MAKEFILE)
 	$(CC) $(CFLAGS) $(ARCH) -std=gnu11 -pthread $(TBFLAGS) $(ASSERT_FLAGS) -c $< -o $@
 
+# --- Profile-guided optimization (PGO) experiment ---------------------------
+# `make pgo` builds an instrumented binary, trains it on the bench workload,
+# then rebuilds with the collected profile as `engine_pgo`. PGO only changes
+# code layout/inlining decisions: bench node counts must stay EXACTLY the
+# same as the non-PGO build (bench 6 = 23352, bench 10 = 386904 here).
+# GCC and Clang (including Termux's clang drivers) use different profile
+# flows, detected from the compiler's --version banner:
+#   GCC:   -fprofile-generate / -fprofile-use
+#   Clang: -fprofile-instr-generate, LLVM_PROFILE_FILE at run time, merged
+#          with llvm-profdata into a .profdata for -fprofile-instr-use.
+PGO_DIR ?= build/pgo
+PGO_ABS := $(abspath $(PGO_DIR))
+CXX_IS_CLANG := $(shell $(CXX) --version 2>/dev/null | head -n 1 | grep -ci clang)
+ifeq ($(CXX_IS_CLANG),1)
+PGO_GENFLAGS := -fprofile-instr-generate
+PGO_USEFLAGS := -fprofile-instr-use=$(PGO_ABS)/merged.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled
+PGO_RUN_ENV := LLVM_PROFILE_FILE=$(PGO_ABS)/%p.profraw
+PGO_MERGE := llvm-profdata merge -o $(PGO_ABS)/merged.profdata $(PGO_ABS)/*.profraw
+else
+PGO_GENFLAGS := -fprofile-generate=$(PGO_ABS)/gen
+PGO_USEFLAGS := -fprofile-use=$(PGO_ABS)/gen -fprofile-correction
+PGO_RUN_ENV :=
+PGO_MERGE := @true
+endif
+
+# Compile and link are separate steps with a SHARED object path in both
+# phases: with a one-step compile+link, GCC derives the .gcda name from the
+# output binary name (engine_pgo_gen-*.gcda vs engine_pgo-*.gcda) and the
+# use-phase build silently finds no profile. Same .o path => same .gcda.
+PGO_OBJ := $(PGO_DIR)/chess_engine_nnueSF.o
+
+# Phase 1: build the instrumented binary.
+.PHONY: pgo-gen
+pgo-gen: tbprobe.o $(BUILD_MAKEFILE)
+	@mkdir -p $(PGO_DIR)
+	$(CXX) $(CXXFLAGS) $(ARCH) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_GENFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
+	$(CXX) -pthread $(PGO_GENFLAGS) $(PGO_OBJ) tbprobe.o -o engine_pgo_gen$(EXE)
+
+# Phase 2: train. Stale profile data is cleared first so it cannot
+# contaminate the build. Workload: bench 10 + bench 6 (the 8-position suite
+# at full search depth). UCI searches over a pipe are deliberately not used:
+# this engine reads stdin while searching, so a piped `quit` would truncate
+# the search almost immediately. `engine_pgo` depends on this phony target,
+# so every `make pgo` retrains and rebuilds from scratch (takes seconds).
+.PHONY: pgo-train
+pgo-train: pgo-gen
+	@rm -rf $(PGO_DIR)/gen
+	@rm -f $(PGO_DIR)/*.profraw
+	@mkdir -p $(PGO_DIR)/gen
+	$(PGO_RUN_ENV) ./engine_pgo_gen$(EXE) bench 10
+	$(PGO_RUN_ENV) ./engine_pgo_gen$(EXE) bench 6
+
+# Phase 3: rebuild with the profile (object path identical to phase 1).
+engine_pgo$(EXE): tbprobe.o $(BUILD_MAKEFILE) pgo-train
+	$(PGO_MERGE)
+	@mkdir -p $(PGO_DIR)
+	$(CXX) $(CXXFLAGS) $(ARCH) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_USEFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
+	$(CXX) -pthread $(PGO_USEFLAGS) $(PGO_OBJ) tbprobe.o -o $@
+
+.PHONY: pgo
+pgo: engine_pgo$(EXE)
+	@echo "Built $@ -- REQUIRED CHECK: bench 6 / bench 10 node counts must match the non-PGO build exactly."
+
 .PHONY: clean
 clean:
-	$(RM) engine engine.exe tbprobe.o
+	$(RM) engine engine.exe engine_pgo engine_pgo.exe engine_pgo_gen engine_pgo_gen.exe tbprobe.o
+	$(RM) -r $(PGO_DIR)
