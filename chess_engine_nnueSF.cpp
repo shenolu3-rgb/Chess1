@@ -994,6 +994,7 @@ namespace NNUE {
             s19 = std::move(n);
             s19FinnyGeneration.fetch_add(1, std::memory_order_relaxed);
             delete renegade; renegade = nullptr;
+            delete net; net = nullptr;   // free the previous format's network too (no cross-format leak)
             isSf19 = true; isRenegade = false; loaded = true;
             loadedPath = path + (second ? " (split parts)" : "");
             accWidth = S19_L;
@@ -1012,6 +1013,7 @@ namespace NNUE {
             for (int i=0; i<8*2*RH; ++i)
                 if (n->outW[i] < -128 || n->outW[i] > 128) { simdSafe = false; break; }
             delete renegade; renegade = n; rSimdSafe = simdSafe;
+            delete net; net = nullptr;   // free the previous format's network too (no cross-format leak)
             s19.reset();
             isSf19 = false; isRenegade = true; loaded = true; loadedPath = path; accWidth = RH; updateEnabled();
             return true;
@@ -1048,7 +1050,9 @@ namespace NNUE {
         if (!ok) { delete n; err = "read error"; return false; }
         memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
-        net = n; buckets = nb; s19.reset(); isSf19 = false;
+        net = n; buckets = nb; s19.reset();
+        delete renegade; renegade = nullptr;   // free the previous format's network too (no cross-format leak)
+        isSf19 = false;
         isRenegade = false; loaded = true; loadedPath = path; accWidth = HIDDEN;
         updateEnabled();
         return true;
@@ -3501,6 +3505,9 @@ void makeNullMove(Board& b, NullUndo& u){
     if (hasLegalEnPassant(b)) h ^= zEP[fileOf(b.epSquare)];
     b.epSquare = -1;
     b.side = 1-b.side;
+    b.halfmoveClock++;   // a null move is a waiting halfmove: the 50-move clock, the rule50 TT key
+                         // and the repetition window inside the subtree must all see it counted
+                         // (the repetition floor still bars matches against pre-null positions)
     h ^= zSide;
     b.hash = h;
 }
@@ -3508,6 +3515,7 @@ void unmakeNullMove(Board& b, const NullUndo& u){
     Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     b.side = 1-b.side;
     b.epSquare = u.epSquare;
+    b.halfmoveClock--;
     b.hash = u.hash;
 }
 
@@ -4105,8 +4113,14 @@ static int mateDrive(const Board& b) {
         if (b.colorBB[weak] ^ b.pieceBB[6*weak + PT_KING]) continue;          // defender is not a bare king
         const int q  = popcount(b.pieceBB[6*strong + PT_QUEEN]);
         const int r  = popcount(b.pieceBB[6*strong + PT_ROOK]);
-        const int nb = popcount(b.pieceBB[6*strong + PT_BISHOP]) + popcount(b.pieceBB[6*strong + PT_KNIGHT]);
-        const bool enough = q > 0 || r > 0 || (nb >= 2 && b.pieceBB[6*strong + PT_BISHOP]);
+        const Bitboard bishopsBB = b.pieceBB[6*strong + PT_BISHOP];
+        // K+B+N mates and K+B+B mates only with bishops on opposite colours; two same-colour
+        // bishops against a bare king are a dead draw (insufficientMaterial), not a win to steer for.
+        constexpr Bitboard darkSquares = 0xAA55AA55AA55AA55ULL;
+        const bool oppositeBishops = (bishopsBB & darkSquares) != 0 && (bishopsBB & ~darkSquares) != 0;
+        const bool enough = q > 0 || r > 0 ||
+                            (bishopsBB != 0 && b.pieceBB[6*strong + PT_KNIGHT] != 0) ||
+                            (popcount(bishopsBB) >= 2 && oppositeBishops);
         if (!enough) continue;                                               // K+N, K+B, K+N+N: not a forced win
         if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own
         const int sk = __builtin_ctzll(b.pieceBB[6*strong + PT_KING]);
@@ -4567,12 +4581,21 @@ static bool tbSearch(Board& b, int depth, int ply, bool inCheck, int& score) {
         score = -MATE_VALUE + ply;
         return true;
     }
+    // Cache under a rule-50-isolated key. ttKey() only differentiates the halfmove clock from
+    // 90 plies on, so storing under ttKey() would reuse a clock-0 TB verdict at any later clock
+    // < 90, where the 50-move deadline may already have made the win unattainable. With tbRule50
+    // on, tbSearch only runs at clock 0, so a dedicated key isolates the cache to that case.
+    const uint64_t tbKey = tbRule50 ? (b.hash ^ zRule50[0]) : ttKey(b);
+    if (tbRule50) {
+        const TTEntry cached = probeTT(tbKey);
+        if (cached.key == tbKey && cached.flag == TT_EXACT) { score = scoreFromTT(cached.score, ply); return true; }
+    }
     unsigned wdl = tbProbeWDL(b);
     if (wdl == TB_RESULT_FAILED) return false;
     tbHits.fetch_add(1, memory_order_relaxed);
     score = tbScore(wdl);
     // WDL is independent of root ply. Never invent a mate distance here.
-    storeTT(ttKey(b), MAX_SEARCH_DEPTH, score, TT_EXACT, NO_MOVE);
+    storeTT(tbKey, MAX_SEARCH_DEPTH, scoreToTT(score, ply), TT_EXACT, NO_MOVE);
     return true;
 }
 #else
@@ -5259,7 +5282,9 @@ Move probeBook(Board& b) {
             if (r < sum) return c.first;
         }
     }
-    return candidates[0].first;
+    // Only zero-weight entries matched: a weight-0 book move is not playable, so fall through
+    // to search instead of forcing candidates[0].
+    return NO_MOVE;
 }
 
 
@@ -5546,6 +5571,42 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     stats.timeMs = elapsed;
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
     stats.score = reported(prevScore);
+
+    // Stopped before the first iteration completed: fall back to the best fully searched root move
+    // of the partial iteration instead of the first pseudo-legal move in generation order.
+    if (globalBestMove.from < 0 && rootBestValid) globalBestMove = rootBestMove;
+
+    // No root move completed either (stop raced the very start of the search): use the table's
+    // best move for this position from an earlier search, if it is legal here.
+    if (globalBestMove.from < 0) {
+        const uint64_t key = ttKey(board);
+        const TTEntry e = probeTT(key);
+        if (e.key == key && e.best.from != -1) {
+            vector<Move> legal;
+            generateLegalMoves(board, legal);
+            for (const Move& lm : legal) if (lm == e.best) { globalBestMove = lm; break; }
+        }
+    }
+
+    // Still nothing (cold table and the stop landed before even one root move finished):
+    // choose the legal move with the best static evaluation after the move, rather than the
+    // first move in generation order. A handful of evaluations, so this stays prompt.
+    if (globalBestMove.from < 0) {
+        vector<Move> legal;
+        generateLegalMoves(board, legal);
+        int bestScore = -INF_SCORE;
+        for (const Move& lm : legal) {
+            if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), lm) == rootSearchMoves.end()) continue;
+            Undo u; makeMove(board, lm, u);
+            int s;
+            vector<Move> replies;
+            generateLegalMoves(board, replies);
+            if (replies.empty()) s = isInCheck(board, board.side) ? MATE_VALUE : 0;  // mate, or stalemate
+            else s = -evaluate(board);   // side to move has flipped after makeMove
+            unmakeMove(board, lm, u);
+            if (s > bestScore) { bestScore = s; globalBestMove = lm; }
+        }
+    }
 
     if (globalBestMove.from < 0) {
         MoveList ml; generateMoves(board, ml, false);
@@ -6042,11 +6103,15 @@ void uciLoop(string pending = "") {
         string token;
         ss >> token;
         // Search uses the TT, histories, network and positionHistory globally.
-        // Stop it before any command that mutates these shared objects.
+        // Stop it before any command that mutates these shared objects. Wait for the helper
+        // threads too, not just the main worker: they poll stopFlag and exit promptly, and
+        // until they are idle a command such as setoption EvalFile / SyzygyPath / Hash or
+        // ucinewgame could free or clear state they are still reading or writing.
         if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go") {
             stopFlag = true;
             ponderFlag = false;
             workers[0].wait();
+            for (int i = 1; i < MAX_THREADS; ++i) workers[i].wait();
         }
         if (token == "uci") {
             cout << "id name Single-File C++ Chess Engine" << endl;
