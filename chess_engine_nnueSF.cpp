@@ -4150,7 +4150,9 @@ struct TTEntry {
 };
 const int EVAL_NONE = 32767;
 
-const size_t TT_DEFAULT_MB = 96;    // default size; the UCI 'Hash' option can change it
+const size_t TT_DEFAULT_MB = 128;   // default size; the UCI 'Hash' option can change it. Sized for
+                                    // interactive play on one engine (ttEnsure() still caps it to a
+                                    // quarter of MemAvailable); match scripts set Hash explicitly.
 vector<TTEntry> TT;
 uint16_t searchAge = 0;
 // How many slots hold an entry of the current generation, i.e. what UCI calls 'hashfull'. It is
@@ -4201,8 +4203,8 @@ static inline size_t ttBucketBase(uint64_t key) {
 // A quarter of MemAvailable: that number already counts reclaimable page cache, so it is an
 // optimistic figure, and the table is touched in a search pattern that keeps little of it hot. A
 // quarter leaves three quarters for the kernel, the other apps on the device, the network file and
-// the search stacks, while still permitting 300-450 MB on a 3 GB tablet -- three to four times the
-// 96 MB default, and far more than a Threads 1-2 search can use. CHESS_MEMINFO points the reader at
+// the search stacks, while still permitting 300-450 MB on a 3 GB tablet -- over twice the
+// 128 MB default, and far more than a Threads 1-2 search can use. CHESS_MEMINFO points the reader at
 // another path, which is how the clamp is tested without a tablet.
 const int HASH_CAP_DIVISOR = 4;
 static const char* meminfoPath() {
@@ -4281,7 +4283,10 @@ inline uint64_t ttKey(const Board& b) {
 // The stripe is derived from the slot (not the tag), so collisions share a lock.
 // Options and table allocation only change while all search workers are idle.
 const int MAX_THREADS = 8;
-int searchThreads = 1;
+const int DEFAULT_THREADS = 2;      // interactive-play default (one engine at a time); match scripts
+                                    // set Threads explicitly, and benchMain() pins its own searches
+                                    // to one thread so its node count stays a deterministic fingerprint
+int searchThreads = DEFAULT_THREADS;
 struct alignas(64) TTStripe { mutex lock; };
 static TTStripe ttStripes[4096];
 inline unique_lock<mutex> lockTT(size_t slot) {
@@ -5999,9 +6004,12 @@ void perftCommand(Board& b, int depth) {
 
 void uciLoop(string pending = "") {
     uciMode = true;
-    // Pay the thread/TLS startup cost before a clocked go command.
-    workers[0].start([]{});
-    workers[0].wait();
+    // Pay the thread/TLS startup cost before a clocked go command (main worker plus any helpers
+    // the default Threads setting will use).
+    for (int i = 0; i < searchThreads && i < MAX_THREADS; ++i) {
+        workers[i].start([]{});
+        workers[i].wait();
+    }
 
     Board board;
     setupStartPosition(board);
@@ -6035,7 +6043,7 @@ void uciLoop(string pending = "") {
             cout << "option name Syzygy50MoveRule type check default true" << endl;
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
-            cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
+            cout << "option name Threads type spin default " << DEFAULT_THREADS << " min 1 max " << MAX_THREADS << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6105,7 +6113,7 @@ void uciLoop(string pending = "") {
                 try { ttResize((size_t)mb); cout << "info string Hash set to " << ttSizeMB() << " MB" << endl; }
                 catch (const std::exception&) { cout << "info string Hash allocation failed, keeping " << ttSizeMB() << " MB" << endl; }
             } else if (name == "Threads") {
-                int n = 1;
+                int n = DEFAULT_THREADS;
                 try { n = (int)max(1LL, min((long long)MAX_THREADS, stoll(value))); } catch (...) {}
                 for (int i = searchThreads; i < n; ++i) {
                     workers[i].start([]{});
@@ -6907,6 +6915,11 @@ int benchMain(int depth, unsigned profileStride = 0) {
     if (profileStride) Sf19Profile::init(profileStride);
     auto t0 = chrono::steady_clock::now();
     searchMaxDepth = depth;
+    // Bench (and the finny/fc0/profile diagnostics built on it) is a single-threaded fingerprint:
+    // helper threads would change node counts run-to-run and pollute the counters. The UCI/interactive
+    // default stays DEFAULT_THREADS; only this workload is pinned to one thread.
+    const int savedThreads = searchThreads;
+    searchThreads = 1;
     for (const char* f : fens) {
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
@@ -6945,6 +6958,7 @@ int benchMain(int depth, unsigned profileStride = 0) {
         if (NNUE::s19FinnyStatsEnabled) NNUE::s19FinnyReport();
     }
     if (profileStride) Sf19Profile::report(searchWallNs);
+    searchThreads = savedThreads;
     return 0;
 }
 
