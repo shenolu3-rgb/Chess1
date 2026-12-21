@@ -4150,7 +4150,9 @@ struct TTEntry {
 };
 const int EVAL_NONE = 32767;
 
-const size_t TT_DEFAULT_MB = 96;    // default size; the UCI 'Hash' option can change it
+const size_t TT_DEFAULT_MB = 128;   // default size; the UCI 'Hash' option can change it. Sized for
+                                    // interactive play on one engine (ttEnsure() still caps it to a
+                                    // quarter of MemAvailable); match scripts set Hash explicitly.
 vector<TTEntry> TT;
 uint16_t searchAge = 0;
 // How many slots hold an entry of the current generation, i.e. what UCI calls 'hashfull'. It is
@@ -4201,8 +4203,8 @@ static inline size_t ttBucketBase(uint64_t key) {
 // A quarter of MemAvailable: that number already counts reclaimable page cache, so it is an
 // optimistic figure, and the table is touched in a search pattern that keeps little of it hot. A
 // quarter leaves three quarters for the kernel, the other apps on the device, the network file and
-// the search stacks, while still permitting 300-450 MB on a 3 GB tablet -- three to four times the
-// 96 MB default, and far more than a Threads 1-2 search can use. CHESS_MEMINFO points the reader at
+// the search stacks, while still permitting 300-450 MB on a 3 GB tablet -- over twice the
+// 128 MB default, and far more than a Threads 1-2 search can use. CHESS_MEMINFO points the reader at
 // another path, which is how the clamp is tested without a tablet.
 const int HASH_CAP_DIVISOR = 4;
 static const char* meminfoPath() {
@@ -4281,7 +4283,10 @@ inline uint64_t ttKey(const Board& b) {
 // The stripe is derived from the slot (not the tag), so collisions share a lock.
 // Options and table allocation only change while all search workers are idle.
 const int MAX_THREADS = 8;
-int searchThreads = 1;
+const int DEFAULT_THREADS = 2;      // interactive-play default (one engine at a time); match scripts
+                                    // set Threads explicitly, and benchMain() pins its own searches
+                                    // to one thread so its node count stays a deterministic fingerprint
+int searchThreads = DEFAULT_THREADS;
 struct alignas(64) TTStripe { mutex lock; };
 static TTStripe ttStripes[4096];
 inline unique_lock<mutex> lockTT(size_t slot) {
@@ -4329,11 +4334,11 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
         const bool samePos = (e.key == key);
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || !samePos) e.best = best;
-        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
+        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)(eval > 32767 ? 32767 : eval < -32768 ? -32768 : eval);   // keep an older cached eval of the same position
         if (pv || !samePos) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
         e.key = key; 
         e.depth = (int8_t)(depth > 127 ? 127 : depth); 
-        e.score = score; 
+        e.score = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);   // callers may pass +-INF_SCORE, which must not wrap int16 
         e.flag = flag; 
         e.age = searchAge;
     }
@@ -4632,9 +4637,9 @@ bool isRepetition(const Board& b){
     int gameMatches = 0;
     for (int i=sz-2; i >= (int)repetitionFloor && i>=sz-1-limit; i--) {
         if (positionHistory[i] != b.hash) continue;
-        // A cycle wholly in the search tree can be cut at its first repeat.
-        // Positions from the actual game require two earlier occurrences.
-        if (rootHistorySize == 0 || i >= (int)rootHistorySize - 1) return true;
+        // A cycle wholly after the root in the search tree can be cut at its first repeat.
+        // Positions from the actual game, including the root, require two earlier occurrences.
+        if (rootHistorySize == 0 || i >= (int)rootHistorySize) return true;
         if (++gameMatches >= 2) return true;
     }
     return false;
@@ -4752,6 +4757,17 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     if (!countNode()) return 0;
     bool pvNode = (beta-alpha) > 1;
     if (ply > selDepth) selDepth = ply;
+
+    // Mate distance pruning: the fastest mate against the side to move is on this ply
+    // (-MATE_VALUE + ply) and the fastest mate it can deliver is one ply later
+    // (MATE_VALUE - ply - 1), so clamp the window to what is reachable from here and
+    // fail at once if the window demands a mate faster than that. Root (ply 0) is
+    // excluded, and quiescence (depth <= 0, returned above) is untouched.
+    if (ply > 0) {
+        alpha = max(alpha, -MATE_VALUE + ply);
+        beta = min(beta, MATE_VALUE - ply - 1);
+        if (alpha >= beta) return alpha;
+    }
 
     uint64_t key = ttKey(b);
     const TTEntry tte = probeTT(key);
@@ -5157,7 +5173,9 @@ uint16_t getPolyglotMove(const Move& m) {
         if (m.piece == WK) { from = 4; to = 0; }
         else { from = 60; to = 56; }
     }
-    return to | (from << 6) | (promo << 12);
+    // Polyglot numbers squares a8=0..h1=63; this engine uses a1=0..h8=63, so flip the rank (^56).
+    // Without this, no move from a standard Polyglot book ever matches a legal move.
+    return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
 }
 
 Move probeBook(Board& b) {
@@ -5997,9 +6015,12 @@ void perftCommand(Board& b, int depth) {
 
 void uciLoop(string pending = "") {
     uciMode = true;
-    // Pay the thread/TLS startup cost before a clocked go command.
-    workers[0].start([]{});
-    workers[0].wait();
+    // Pay the thread/TLS startup cost before a clocked go command (main worker plus any helpers
+    // the default Threads setting will use).
+    for (int i = 0; i < searchThreads && i < MAX_THREADS; ++i) {
+        workers[i].start([]{});
+        workers[i].wait();
+    }
 
     Board board;
     setupStartPosition(board);
@@ -6033,7 +6054,7 @@ void uciLoop(string pending = "") {
             cout << "option name Syzygy50MoveRule type check default true" << endl;
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
-            cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << endl;
+            cout << "option name Threads type spin default " << DEFAULT_THREADS << " min 1 max " << MAX_THREADS << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6103,7 +6124,7 @@ void uciLoop(string pending = "") {
                 try { ttResize((size_t)mb); cout << "info string Hash set to " << ttSizeMB() << " MB" << endl; }
                 catch (const std::exception&) { cout << "info string Hash allocation failed, keeping " << ttSizeMB() << " MB" << endl; }
             } else if (name == "Threads") {
-                int n = 1;
+                int n = DEFAULT_THREADS;
                 try { n = (int)max(1LL, min((long long)MAX_THREADS, stoll(value))); } catch (...) {}
                 for (int i = searchThreads; i < n; ++i) {
                     workers[i].start([]{});
@@ -6502,9 +6523,9 @@ static uint64_t chkWalk(Board& b, int depth) {
 // Random make / unmake / null-move / evaluate sequences in LAZY mode (like the search uses), with checks at
 // random moments, so moves that are made and undone without ever being evaluated are covered too.
 int nnueLazyMain(int argc, char* argv[]) {
-    string netPath = (argc > 2) ? argv[2] : "nnue_512.bin";
+    string netPath = (argc > 2) ? argv[2] : "";
     string err;
-    if (!NNUE::load(netPath, err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
+    if (!(netPath.empty() ? NNUE::tryLoadDefault(err, argv[0]) : NNUE::load(netPath, err))) { cout << "LOAD FAILED: " << err << endl; return 1; }
     const char* fens[] = {
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -6558,10 +6579,10 @@ int nnueLazyMain(int argc, char* argv[]) {
 }
 
 int nnueCheckMain(int argc, char* argv[]) {
-    string netPath = (argc > 2) ? argv[2] : "nnue_512.bin";
+    string netPath = (argc > 2) ? argv[2] : "";
     int depth = (argc > 3) ? atoi(argv[3]) : 3;
     string err;
-    if (!NNUE::load(netPath, err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
+    if (!(netPath.empty() ? NNUE::tryLoadDefault(err, argv[0]) : NNUE::load(netPath, err))) { cout << "LOAD FAILED: " << err << endl; return 1; }
     struct T { const char* name; const char* fen; uint64_t expect; };   // expect = known perft(3) (0 = unknown)
     const T tests[] = {
         {"startpos",            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 8902},
@@ -6667,15 +6688,17 @@ int s19EvalMain(int argc, char* argv[]) {
 // "sf19speed" mode:  ./engine sf19speed <netfile> [iterations]
 // Splits the cost of one search node into its two halves: the evaluation of a position and one
 // make/unmake pair (which is what maintains the accumulators).
-int s19SpeedMain(char* argv[]) {
+int s19SpeedMain(int argc, char* argv[]) {
+    if (argc < 3) { cout << "usage: sf19speed <netfile> [iterations]" << endl; return 1; }
     string err;
     if (!NNUE::load(argv[2], err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
     if (!NNUE::isSf19) { cout << "not a Stockfish 19 container" << endl; return 1; }
-    const int iters = atoi(argv[3] ? argv[3] : "200000");
+    int iters = atoi(argv[3] ? argv[3] : "200000");
+    if (iters < 1) iters = 1;   // the timings below divide by iters
     Board b{};
     parseFen(b, "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9");
     vector<Move> legal; generateLegalMoves(b, legal);
-    volatile int sink = 0;
+    volatile unsigned long long sink = 0;   // plain int overflowed (UB) at the default iteration count
     auto t0 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) sink += NNUE::evaluateIncremental(b);
     auto t1 = chrono::steady_clock::now();
@@ -6903,6 +6926,11 @@ int benchMain(int depth, unsigned profileStride = 0) {
     if (profileStride) Sf19Profile::init(profileStride);
     auto t0 = chrono::steady_clock::now();
     searchMaxDepth = depth;
+    // Bench (and the finny/fc0/profile diagnostics built on it) is a single-threaded fingerprint:
+    // helper threads would change node counts run-to-run and pollute the counters. The UCI/interactive
+    // default stays DEFAULT_THREADS; only this workload is pinned to one thread.
+    const int savedThreads = searchThreads;
+    searchThreads = 1;
     for (const char* f : fens) {
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
@@ -6941,6 +6969,7 @@ int benchMain(int depth, unsigned profileStride = 0) {
         if (NNUE::s19FinnyStatsEnabled) NNUE::s19FinnyReport();
     }
     if (profileStride) Sf19Profile::report(searchWallNs);
+    searchThreads = savedThreads;
     return 0;
 }
 
@@ -7153,7 +7182,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "nnuelazy") return nnueLazyMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
-    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
+    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnystats") return s19FinnyStatsMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnycheck") return s19FinnyCheckMain(argc, argv);
