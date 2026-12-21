@@ -4329,11 +4329,11 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
         const bool samePos = (e.key == key);
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || !samePos) e.best = best;
-        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)eval;   // keep an older cached eval of the same position
+        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)(eval > 32767 ? 32767 : eval < -32768 ? -32768 : eval);   // keep an older cached eval of the same position
         if (pv || !samePos) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
         e.key = key; 
         e.depth = (int8_t)(depth > 127 ? 127 : depth); 
-        e.score = score; 
+        e.score = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);   // callers may pass +-INF_SCORE, which must not wrap int16 
         e.flag = flag; 
         e.age = searchAge;
     }
@@ -5157,7 +5157,9 @@ uint16_t getPolyglotMove(const Move& m) {
         if (m.piece == WK) { from = 4; to = 0; }
         else { from = 60; to = 56; }
     }
-    return to | (from << 6) | (promo << 12);
+    // Polyglot numbers squares a8=0..h1=63; this engine uses a1=0..h8=63, so flip the rank (^56).
+    // Without this, no move from a standard Polyglot book ever matches a legal move.
+    return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
 }
 
 Move probeBook(Board& b) {
@@ -6667,15 +6669,17 @@ int s19EvalMain(int argc, char* argv[]) {
 // "sf19speed" mode:  ./engine sf19speed <netfile> [iterations]
 // Splits the cost of one search node into its two halves: the evaluation of a position and one
 // make/unmake pair (which is what maintains the accumulators).
-int s19SpeedMain(char* argv[]) {
+int s19SpeedMain(int argc, char* argv[]) {
+    if (argc < 3) { cout << "usage: sf19speed <netfile> [iterations]" << endl; return 1; }
     string err;
     if (!NNUE::load(argv[2], err)) { cout << "LOAD FAILED: " << err << endl; return 1; }
     if (!NNUE::isSf19) { cout << "not a Stockfish 19 container" << endl; return 1; }
-    const int iters = atoi(argv[3] ? argv[3] : "200000");
+    int iters = atoi(argv[3] ? argv[3] : "200000");
+    if (iters < 1) iters = 1;   // the timings below divide by iters
     Board b{};
     parseFen(b, "r1bq1rk1/pp2ppbp/2np1np1/8/3NP3/2N1BP2/PPPQ2PP/R2QKB1R w KQ - 0 9");
     vector<Move> legal; generateLegalMoves(b, legal);
-    volatile int sink = 0;
+    volatile unsigned long long sink = 0;   // plain int overflowed (UB) at the default iteration count
     auto t0 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) sink += NNUE::evaluateIncremental(b);
     auto t1 = chrono::steady_clock::now();
@@ -7153,7 +7157,7 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && string(argv[1]) == "nnuelazy") return nnueLazyMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "randfen") return randFenMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19eval") return s19EvalMain(argc, argv);
-    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argv);
+    if (argc > 1 && string(argv[1]) == "sf19speed") return s19SpeedMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19rowbench") return s19RowBenchMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnystats") return s19FinnyStatsMain(argc, argv);
     if (argc > 1 && string(argv[1]) == "sf19finnycheck") return s19FinnyCheckMain(argc, argv);
