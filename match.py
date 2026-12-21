@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+"""SPRT match runner for the Single-File C++ Chess Engine.
+
+Usage (in the directory containing the engine binaries and book.bin):
+    python3 match.py
+
+Prompts for: two engines (selected by number from executables found in
+this script's directory), Threads and Hash applied to both, the game
+format (time per move / clock / nodes per move), the number of book
+openings (each played twice with colours swapped), and the SPRT Elo
+bound. Openings are generated from book.bin (weighted random, 12
+plies, no repeats within the match). Games are played sequentially
+with a fresh engine process per game. Results, a text log and a PGN
+are saved next to this script. Standard library only.
+"""
+
+import math
+import os
+import queue
+import random
+import struct
+import subprocess
+import sys
+import threading
+import time
+from collections import Counter
+from datetime import datetime
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+# Polyglot (standard) random numbers, in python-chess a1=0 square order.
+POLYGLOT_RANDOM = [
+    0x9D39247E33776D41, 0x2AF7398005AAA5C7, 0x44DB015024623547, 0x9C15F73E62A76AE2, 0x75834465489C0C89, 0x3290AC3A203001BF, 0x0FBBAD1F61042279, 0xE83A908FF2FB60CA,
+    0x0D7E765D58755C10, 0x1A083822CEAFE02D, 0x9605D5F0E25EC3B0, 0xD021FF5CD13A2ED5, 0x40BDF15D4A672E32, 0x011355146FD56395, 0x5DB4832046F3D9E5, 0x239F8B2D7FF719CC,
+    0x05D1A1AE85B49AA1, 0x679F848F6E8FC971, 0x7449BBFF801FED0B, 0x7D11CDB1C3B7ADF0, 0x82C7709E781EB7CC, 0xF3218F1C9510786C, 0x331478F3AF51BBE6, 0x4BB38DE5E7219443,
+    0xAA649C6EBCFD50FC, 0x8DBD98A352AFD40B, 0x87D2074B81D79217, 0x19F3C751D3E92AE1, 0xB4AB30F062B19ABF, 0x7B0500AC42047AC4, 0xC9452CA81A09D85D, 0x24AA6C514DA27500,
+    0x4C9F34427501B447, 0x14A68FD73C910841, 0xA71B9B83461CBD93, 0x03488B95B0F1850F, 0x637B2B34FF93C040, 0x09D1BC9A3DD90A94, 0x3575668334A1DD3B, 0x735E2B97A4C45A23,
+    0x18727070F1BD400B, 0x1FCBACD259BF02E7, 0xD310A7C2CE9B6555, 0xBF983FE0FE5D8244, 0x9F74D14F7454A824, 0x51EBDC4AB9BA3035, 0x5C82C505DB9AB0FA, 0xFCF7FE8A3430B241,
+    0x3253A729B9BA3DDE, 0x8C74C368081B3075, 0xB9BC6C87167C33E7, 0x7EF48F2B83024E20, 0x11D505D4C351BD7F, 0x6568FCA92C76A243, 0x4DE0B0F40F32A7B8, 0x96D693460CC37E5D,
+    0x42E240CB63689F2F, 0x6D2BDCDAE2919661, 0x42880B0236E4D951, 0x5F0F4A5898171BB6, 0x39F890F579F92F88, 0x93C5B5F47356388B, 0x63DC359D8D231B78, 0xEC16CA8AEA98AD76,
+    0x5355F900C2A82DC7, 0x07FB9F855A997142, 0x5093417AA8A7ED5E, 0x7BCBC38DA25A7F3C, 0x19FC8A768CF4B6D4, 0x637A7780DECFC0D9, 0x8249A47AEE0E41F7, 0x79AD695501E7D1E8,
+    0x14ACBAF4777D5776, 0xF145B6BECCDEA195, 0xDABF2AC8201752FC, 0x24C3C94DF9C8D3F6, 0xBB6E2924F03912EA, 0x0CE26C0B95C980D9, 0xA49CD132BFBF7CC4, 0xE99D662AF4243939,
+    0x27E6AD7891165C3F, 0x8535F040B9744FF1, 0x54B3F4FA5F40D873, 0x72B12C32127FED2B, 0xEE954D3C7B411F47, 0x9A85AC909A24EAA1, 0x70AC4CD9F04F21F5, 0xF9B89D3E99A075C2,
+    0x87B3E2B2B5C907B1, 0xA366E5B8C54F48B8, 0xAE4A9346CC3F7CF2, 0x1920C04D47267BBD, 0x87BF02C6B49E2AE9, 0x092237AC237F3859, 0xFF07F64EF8ED14D0, 0x8DE8DCA9F03CC54E,
+    0x9C1633264DB49C89, 0xB3F22C3D0B0B38ED, 0x390E5FB44D01144B, 0x5BFEA5B4712768E9, 0x1E1032911FA78984, 0x9A74ACB964E78CB3, 0x4F80F7A035DAFB04, 0x6304D09A0B3738C4,
+    0x2171E64683023A08, 0x5B9B63EB9CEFF80C, 0x506AACF489889342, 0x1881AFC9A3A701D6, 0x6503080440750644, 0xDFD395339CDBF4A7, 0xEF927DBCF00C20F2, 0x7B32F7D1E03680EC,
+    0xB9FD7620E7316243, 0x05A7E8A57DB91B77, 0xB5889C6E15630A75, 0x4A750A09CE9573F7, 0xCF464CEC899A2F8A, 0xF538639CE705B824, 0x3C79A0FF5580EF7F, 0xEDE6C87F8477609D,
+    0x799E81F05BC93F31, 0x86536B8CF3428A8C, 0x97D7374C60087B73, 0xA246637CFF328532, 0x043FCAE60CC0EBA0, 0x920E449535DD359E, 0x70EB093B15B290CC, 0x73A1921916591CBD,
+    0x56436C9FE1A1AA8D, 0xEFAC4B70633B8F81, 0xBB215798D45DF7AF, 0x45F20042F24F1768, 0x930F80F4E8EB7462, 0xFF6712FFCFD75EA1, 0xAE623FD67468AA70, 0xDD2C5BC84BC8D8FC,
+    0x7EED120D54CF2DD9, 0x22FE545401165F1C, 0xC91800E98FB99929, 0x808BD68E6AC10365, 0xDEC468145B7605F6, 0x1BEDE3A3AEF53302, 0x43539603D6C55602, 0xAA969B5C691CCB7A,
+    0xA87832D392EFEE56, 0x65942C7B3C7E11AE, 0xDED2D633CAD004F6, 0x21F08570F420E565, 0xB415938D7DA94E3C, 0x91B859E59ECB6350, 0x10CFF333E0ED804A, 0x28AED140BE0BB7DD,
+    0xC5CC1D89724FA456, 0x5648F680F11A2741, 0x2D255069F0B7DAB3, 0x9BC5A38EF729ABD4, 0xEF2F054308F6A2BC, 0xAF2042F5CC5C2858, 0x480412BAB7F5BE2A, 0xAEF3AF4A563DFE43,
+    0x19AFE59AE451497F, 0x52593803DFF1E840, 0xF4F076E65F2CE6F0, 0x11379625747D5AF3, 0xBCE5D2248682C115, 0x9DA4243DE836994F, 0x066F70B33FE09017, 0x4DC4DE189B671A1C,
+    0x51039AB7712457C3, 0xC07A3F80C31FB4B4, 0xB46EE9C5E64A6E7C, 0xB3819A42ABE61C87, 0x21A007933A522A20, 0x2DF16F761598AA4F, 0x763C4A1371B368FD, 0xF793C46702E086A0,
+    0xD7288E012AEB8D31, 0xDE336A2A4BC1C44B, 0x0BF692B38D079F23, 0x2C604A7A177326B3, 0x4850E73E03EB6064, 0xCFC447F1E53C8E1B, 0xB05CA3F564268D99, 0x9AE182C8BC9474E8,
+    0xA4FC4BD4FC5558CA, 0xE755178D58FC4E76, 0x69B97DB1A4C03DFE, 0xF9B5B7C4ACC67C96, 0xFC6A82D64B8655FB, 0x9C684CB6C4D24417, 0x8EC97D2917456ED0, 0x6703DF9D2924E97E,
+    0xC547F57E42A7444E, 0x78E37644E7CAD29E, 0xFE9A44E9362F05FA, 0x08BD35CC38336615, 0x9315E5EB3A129ACE, 0x94061B871E04DF75, 0xDF1D9F9D784BA010, 0x3BBA57B68871B59D,
+    0xD2B7ADEEDED1F73F, 0xF7A255D83BC373F8, 0xD7F4F2448C0CEB81, 0xD95BE88CD210FFA7, 0x336F52F8FF4728E7, 0xA74049DAC312AC71, 0xA2F61BB6E437FDB5, 0x4F2A5CB07F6A35B3,
+    0x87D380BDA5BF7859, 0x16B9F7E06C453A21, 0x7BA2484C8A0FD54E, 0xF3A678CAD9A2E38C, 0x39B0BF7DDE437BA2, 0xFCAF55C1BF8A4424, 0x18FCF680573FA594, 0x4C0563B89F495AC3,
+    0x40E087931A00930D, 0x8CFFA9412EB642C1, 0x68CA39053261169F, 0x7A1EE967D27579E2, 0x9D1D60E5076F5B6F, 0x3810E399B6F65BA2, 0x32095B6D4AB5F9B1, 0x35CAB62109DD038A,
+    0xA90B24499FCFAFB1, 0x77A225A07CC2C6BD, 0x513E5E634C70E331, 0x4361C0CA3F692F12, 0xD941ACA44B20A45B, 0x528F7C8602C5807B, 0x52AB92BEB9613989, 0x9D1DFA2EFC557F73,
+    0x722FF175F572C348, 0x1D1260A51107FE97, 0x7A249A57EC0C9BA2, 0x04208FE9E8F7F2D6, 0x5A110C6058B920A0, 0x0CD9A497658A5698, 0x56FD23C8F9715A4C, 0x284C847B9D887AAE,
+    0x04FEABFBBDB619CB, 0x742E1E651C60BA83, 0x9A9632E65904AD3C, 0x881B82A13B51B9E2, 0x506E6744CD974924, 0xB0183DB56FFC6A79, 0x0ED9B915C66ED37E, 0x5E11E86D5873D484,
+    0xF678647E3519AC6E, 0x1B85D488D0F20CC5, 0xDAB9FE6525D89021, 0x0D151D86ADB73615, 0xA865A54EDCC0F019, 0x93C42566AEF98FFB, 0x99E7AFEABE000731, 0x48CBFF086DDF285A,
+    0x7F9B6AF1EBF78BAF, 0x58627E1A149BBA21, 0x2CD16E2ABD791E33, 0xD363EFF5F0977996, 0x0CE2A38C344A6EED, 0x1A804AADB9CFA741, 0x907F30421D78C5DE, 0x501F65EDB3034D07,
+    0x37624AE5A48FA6E9, 0x957BAF61700CFF4E, 0x3A6C27934E31188A, 0xD49503536ABCA345, 0x088E049589C432E0, 0xF943AEE7FEBF21B8, 0x6C3B8E3E336139D3, 0x364F6FFA464EE52E,
+    0xD60F6DCEDC314222, 0x56963B0DCA418FC0, 0x16F50EDF91E513AF, 0xEF1955914B609F93, 0x565601C0364E3228, 0xECB53939887E8175, 0xBAC7A9A18531294B, 0xB344C470397BBA52,
+    0x65D34954DAF3CEBD, 0xB4B81B3FA97511E2, 0xB422061193D6F6A7, 0x071582401C38434D, 0x7A13F18BBEDC4FF5, 0xBC4097B116C524D2, 0x59B97885E2F2EA28, 0x99170A5DC3115544,
+    0x6F423357E7C6A9F9, 0x325928EE6E6F8794, 0xD0E4366228B03343, 0x565C31F7DE89EA27, 0x30F5611484119414, 0xD873DB391292ED4F, 0x7BD94E1D8E17DEBC, 0xC7D9F16864A76E94,
+    0x947AE053EE56E63C, 0xC8C93882F9475F5F, 0x3A9BF55BA91F81CA, 0xD9A11FBB3D9808E4, 0x0FD22063EDC29FCA, 0xB3F256D8ACA0B0B9, 0xB03031A8B4516E84, 0x35DD37D5871448AF,
+    0xE9F6082B05542E4E, 0xEBFAFA33D7254B59, 0x9255ABB50D532280, 0xB9AB4CE57F2D34F3, 0x693501D628297551, 0xC62C58F97DD949BF, 0xCD454F8F19C5126A, 0xBBE83F4ECC2BDECB,
+    0xDC842B7E2819E230, 0xBA89142E007503B8, 0xA3BC941D0A5061CB, 0xE9F6760E32CD8021, 0x09C7E552BC76492F, 0x852F54934DA55CC9, 0x8107FCCF064FCF56, 0x098954D51FFF6580,
+    0x23B70EDB1955C4BF, 0xC330DE426430F69D, 0x4715ED43E8A45C0A, 0xA8D7E4DAB780A08D, 0x0572B974F03CE0BB, 0xB57D2E985E1419C7, 0xE8D9ECBE2CF3D73F, 0x2FE4B17170E59750,
+    0x11317BA87905E790, 0x7FBF21EC8A1F45EC, 0x1725CABFCB045B00, 0x964E915CD5E2B207, 0x3E2B8BCBF016D66D, 0xBE7444E39328A0AC, 0xF85B2B4FBCDE44B7, 0x49353FEA39BA63B1,
+    0x1DD01AAFCD53486A, 0x1FCA8A92FD719F85, 0xFC7C95D827357AFA, 0x18A6A990C8B35EBD, 0xCCCB7005C6B9C28D, 0x3BDBB92C43B17F26, 0xAA70B5B4F89695A2, 0xE94C39A54A98307F,
+    0xB7A0B174CFF6F36E, 0xD4DBA84729AF48AD, 0x2E18BC1AD9704A68, 0x2DE0966DAF2F8B1C, 0xB9C11D5B1E43A07E, 0x64972D68DEE33360, 0x94628D38D0C20584, 0xDBC0D2B6AB90A559,
+    0xD2733C4335C6A72F, 0x7E75D99D94A70F4D, 0x6CED1983376FA72B, 0x97FCAACBF030BC24, 0x7B77497B32503B12, 0x8547EDDFB81CCB94, 0x79999CDFF70902CB, 0xCFFE1939438E9B24,
+    0x829626E3892D95D7, 0x92FAE24291F2B3F1, 0x63E22C147B9C3403, 0xC678B6D860284A1C, 0x5873888850659AE7, 0x0981DCD296A8736D, 0x9F65789A6509A440, 0x9FF38FED72E9052F,
+    0xE479EE5B9930578C, 0xE7F28ECD2D49EECD, 0x56C074A581EA17FE, 0x5544F7D774B14AEF, 0x7B3F0195FC6F290F, 0x12153635B2C0CF57, 0x7F5126DBBA5E0CA7, 0x7A76956C3EAFB413,
+    0x3D5774A11D31AB39, 0x8A1B083821F40CB4, 0x7B4A38E32537DF62, 0x950113646D1D6E03, 0x4DA8979A0041E8A9, 0x3BC36E078F7515D7, 0x5D0A12F27AD310D1, 0x7F9D1A2E1EBE1327,
+    0xDA3A361B1C5157B1, 0xDCDD7D20903D0C25, 0x36833336D068F707, 0xCE68341F79893389, 0xAB9090168DD05F34, 0x43954B3252DC25E5, 0xB438C2B67F98E5E9, 0x10DCD78E3851A492,
+    0xDBC27AB5447822BF, 0x9B3CDB65F82CA382, 0xB67B7896167B4C84, 0xBFCED1B0048EAC50, 0xA9119B60369FFEBD, 0x1FFF7AC80904BF45, 0xAC12FB171817EEE7, 0xAF08DA9177DDA93D,
+    0x1B0CAB936E65C744, 0xB559EB1D04E5E932, 0xC37B45B3F8D6F2BA, 0xC3A9DC228CAAC9E9, 0xF3B8B6675A6507FF, 0x9FC477DE4ED681DA, 0x67378D8ECCEF96CB, 0x6DD856D94D259236,
+    0xA319CE15B0B4DB31, 0x073973751F12DD5E, 0x8A8E849EB32781A5, 0xE1925C71285279F5, 0x74C04BF1790C0EFE, 0x4DDA48153C94938A, 0x9D266D6A1CC0542C, 0x7440FB816508C4FE,
+    0x13328503DF48229F, 0xD6BF7BAEE43CAC40, 0x4838D65F6EF6748F, 0x1E152328F3318DEA, 0x8F8419A348F296BF, 0x72C8834A5957B511, 0xD7A023A73260B45C, 0x94EBC8ABCFB56DAE,
+    0x9FC10D0F989993E0, 0xDE68A2355B93CAE6, 0xA44CFE79AE538BBE, 0x9D1D84FCCE371425, 0x51D2B1AB2DDFB636, 0x2FD7E4B9E72CD38C, 0x65CA5B96B7552210, 0xDD69A0D8AB3B546D,
+    0x604D51B25FBF70E2, 0x73AA8A564FB7AC9E, 0x1A8C1E992B941148, 0xAAC40A2703D9BEA0, 0x764DBEAE7FA4F3A6, 0x1E99B96E70A9BE8B, 0x2C5E9DEB57EF4743, 0x3A938FEE32D29981,
+    0x26E6DB8FFDF5ADFE, 0x469356C504EC9F9D, 0xC8763C5B08D1908C, 0x3F6C6AF859D80055, 0x7F7CC39420A3A545, 0x9BFB227EBDF4C5CE, 0x89039D79D6FC5C5C, 0x8FE88B57305E2AB6,
+    0xA09E8C8C35AB96DE, 0xFA7E393983325753, 0xD6B6D0ECC617C699, 0xDFEA21EA9E7557E3, 0xB67C1FA481680AF8, 0xCA1E3785A9E724E5, 0x1CFC8BED0D681639, 0xD18D8549D140CAEA,
+    0x4ED0FE7E9DC91335, 0xE4DBF0634473F5D2, 0x1761F93A44D5AEFE, 0x53898E4C3910DA55, 0x734DE8181F6EC39A, 0x2680B122BAA28D97, 0x298AF231C85BAFAB, 0x7983EED3740847D5,
+    0x66C1A2A1A60CD889, 0x9E17E49642A3E4C1, 0xEDB454E7BADC0805, 0x50B704CAB602C329, 0x4CC317FB9CDDD023, 0x66B4835D9EAFEA22, 0x219B97E26FFC81BD, 0x261E4E4C0A333A9D,
+    0x1FE2CCA76517DB90, 0xD7504DFA8816EDBB, 0xB9571FA04DC089C8, 0x1DDC0325259B27DE, 0xCF3F4688801EB9AA, 0xF4F5D05C10CAB243, 0x38B6525C21A42B0E, 0x36F60E2BA4FA6800,
+    0xEB3593803173E0CE, 0x9C4CD6257C5A3603, 0xAF0C317D32ADAA8A, 0x258E5A80C7204C4B, 0x8B889D624D44885D, 0xF4D14597E660F855, 0xD4347F66EC8941C3, 0xE699ED85B0DFB40D,
+    0x2472F6207C2D0484, 0xC2A1E7B5B459AEB5, 0xAB4F6451CC1D45EC, 0x63767572AE3D6174, 0xA59E0BD101731A28, 0x116D0016CB948F09, 0x2CF9C8CA052F6E9F, 0x0B090A7560A968E3,
+    0xABEEDDB2DDE06FF1, 0x58EFC10B06A2068D, 0xC6E57A78FBD986E0, 0x2EAB8CA63CE802D7, 0x14A195640116F336, 0x7C0828DD624EC390, 0xD74BBE77E6116AC7, 0x804456AF10F5FB53,
+    0xEBE9EA2ADF4321C7, 0x03219A39EE587A30, 0x49787FEF17AF9924, 0xA1E9300CD8520548, 0x5B45E522E4B1B4EF, 0xB49C3B3995091A36, 0xD4490AD526F14431, 0x12A8F216AF9418C2,
+    0x001F837CC7350524, 0x1877B51E57A764D5, 0xA2853B80F17F58EE, 0x993E1DE72D36D310, 0xB3598080CE64A656, 0x252F59CF0D9F04BB, 0xD23C8E176D113600, 0x1BDA0492E7E4586E,
+    0x21E0BD5026C619BF, 0x3B097ADAF088F94E, 0x8D14DEDB30BE846E, 0xF95CFFA23AF5F6F4, 0x3871700761B3F743, 0xCA672B91E9E4FA16, 0x64C8E531BFF53B55, 0x241260ED4AD1E87D,
+    0x106C09B972D2E822, 0x7FBA195410E5CA30, 0x7884D9BC6CB569D8, 0x0647DFEDCD894A29, 0x63573FF03E224774, 0x4FC8E9560F91B123, 0x1DB956E450275779, 0xB8D91274B9E9D4FB,
+    0xA2EBEE47E2FBFCE1, 0xD9F1F30CCD97FB09, 0xEFED53D75FD64E6B, 0x2E6D02C36017F67F, 0xA9AA4D20DB084E9B, 0xB64BE8D8B25396C1, 0x70CB6AF7C2D5BCF0, 0x98F076A4F7A2322E,
+    0xBF84470805E69B5F, 0x94C3251F06F90CF3, 0x3E003E616A6591E9, 0xB925A6CD0421AFF3, 0x61BDD1307C66E300, 0xBF8D5108E27E0D48, 0x240AB57A8B888B20, 0xFC87614BAF287E07,
+    0xEF02CDD06FFDB432, 0xA1082C0466DF6C0A, 0x8215E577001332C8, 0xD39BB9C3A48DB6CF, 0x2738259634305C14, 0x61CF4F94C97DF93D, 0x1B6BACA2AE4E125B, 0x758F450C88572E0B,
+    0x959F587D507A8359, 0xB063E962E045F54D, 0x60E8ED72C0DFF5D1, 0x7B64978555326F9F, 0xFD080D236DA814BA, 0x8C90FD9B083F4558, 0x106F72FE81E2C590, 0x7976033A39F7D952,
+    0xA4EC0132764CA04B, 0x733EA705FAE4FA77, 0xB4D8F77BC3E56167, 0x9E21F4F903B33FD9, 0x9D765E419FB69F6D, 0xD30C088BA61EA5EF, 0x5D94337FBFAF7F5B, 0x1A4E4822EB4D7A59,
+    0x6FFE73E81B637FB3, 0xDDF957BC36D8B9CA, 0x64D0E29EEA8838B3, 0x08DD9BDFD96B9F63, 0x087E79E5A57D1D13, 0xE328E230E3E2B3FB, 0x1C2559E30F0946BE, 0x720BF5F26F4D2EAA,
+    0xB0774D261CC609DB, 0x443F64EC5A371195, 0x4112CF68649A260E, 0xD813F2FAB7F5C5CA, 0x660D3257380841EE, 0x59AC2C7873F910A3, 0xE846963877671A17, 0x93B633ABFA3469F8,
+    0xC0C0F5A60EF4CDCF, 0xCAF21ECD4377B28C, 0x57277707199B8175, 0x506C11B9D90E8B1D, 0xD83CC2687A19255F, 0x4A29C6465A314CD1, 0xED2DF21216235097, 0xB5635C95FF7296E2,
+    0x22AF003AB672E811, 0x52E762596BF68235, 0x9AEBA33AC6ECC6B0, 0x944F6DE09134DFB6, 0x6C47BEC883A7DE39, 0x6AD047C430A12104, 0xA5B1CFDBA0AB4067, 0x7C45D833AFF07862,
+    0x5092EF950A16DA0B, 0x9338E69C052B8E7B, 0x455A4B4CFE30E3F5, 0x6B02E63195AD0CF8, 0x6B17B224BAD6BF27, 0xD1E0CCD25BB9C169, 0xDE0C89A556B9AE70, 0x50065E535A213CF6,
+    0x9C1169FA2777B874, 0x78EDEFD694AF1EED, 0x6DC93D9526A50E68, 0xEE97F453F06791ED, 0x32AB0EDB696703D3, 0x3A6853C7E70757A7, 0x31865CED6120F37D, 0x67FEF95D92607890,
+    0x1F2B1D1F15F6DC9C, 0xB69E38A8965C6B65, 0xAA9119FF184CCCF4, 0xF43C732873F24C13, 0xFB4A3D794A9A80D2, 0x3550C2321FD6109C, 0x371F77E76BB8417E, 0x6BFA9AAE5EC05779,
+    0xCD04F3FF001A4778, 0xE3273522064480CA, 0x9F91508BFFCFC14A, 0x049A7F41061A9E60, 0xFCB6BE43A9F2FE9B, 0x08DE8A1C7797DA9B, 0x8F9887E6078735A1, 0xB5B4071DBFC73A66,
+    0x230E343DFBA08D33, 0x43ED7F5A0FAE657D, 0x3A88A0FBBCB05C63, 0x21874B8B4D2DBC4F, 0x1BDEA12E35F6A8C9, 0x53C065C6C8E63528, 0xE34A1D250E7A8D6B, 0xD6B04D3B7651DD7E,
+    0x5E90277E7CB39E2D, 0x2C046F22062DC67D, 0xB10BB459132D0A26, 0x3FA9DDFB67E2F199, 0x0E09B88E1914F7AF, 0x10E8B35AF3EEAB37, 0x9EEDECA8E272B933, 0xD4C718BC4AE8AE5F,
+    0x81536D601170FC20, 0x91B534F885818A06, 0xEC8177F83F900978, 0x190E714FADA5156E, 0xB592BF39B0364963, 0x89C350C893AE7DC1, 0xAC042E70F8B383F2, 0xB49B52E587A1EE60,
+    0xFB152FE3FF26DA89, 0x3E666E6F69AE2C15, 0x3B544EBE544C19F9, 0xE805A1E290CF2456, 0x24B33C9D7ED25117, 0xE74733427B72F0C1, 0x0A804D18B7097475, 0x57E3306D881EDB4F,
+    0x4AE7D6A36EB5DBCB, 0x2D8D5432157064C8, 0xD1E649DE1E7F268B, 0x8A328A1CEDFE552C, 0x07A3AEC79624C7DA, 0x84547DDC3E203C94, 0x990A98FD5071D263, 0x1A4FF12616EEFC89,
+    0xF6F7FD1431714200, 0x30C05B1BA332F41C, 0x8D2636B81555A786, 0x46C9FEB55D120902, 0xCCEC0A73B49C9921, 0x4E9D2827355FC492, 0x19EBB029435DCB0F, 0x4659D2B743848A2C,
+    0x963EF2C96B33BE31, 0x74F85198B05A2E7D, 0x5A0F544DD2B1FB18, 0x03727073C2E134B1, 0xC7F6AA2DE59AEA61, 0x352787BAA0D7C22F, 0x9853EAB63B5E0B35, 0xABBDCDD7ED5C0860,
+    0xCF05DAF5AC8D77B0, 0x49CAD48CEBF4A71E, 0x7A4C10EC2158C4A6, 0xD9E92AA246BF719E, 0x13AE978D09FE5557, 0x730499AF921549FF, 0x4E4B705B92903BA4, 0xFF577222C14F0A3A,
+    0x55B6344CF97AAFAE, 0xB862225B055B6960, 0xCAC09AFBDDD2CDB4, 0xDAF8E9829FE96B5F, 0xB5FDFC5D3132C498, 0x310CB380DB6F7503, 0xE87FBB46217A360E, 0x2102AE466EBB1148,
+    0xF8549E1A3AA5E00D, 0x07A69AFDCC42261A, 0xC4C118BFE78FEAAE, 0xF9F4892ED96BD438, 0x1AF3DBE25D8F45DA, 0xF5B4B0B0D2DEEEB4, 0x962ACEEFA82E1C84, 0x046E3ECAAF453CE9,
+    0xF05D129681949A4C, 0x964781CE734B3C84, 0x9C2ED44081CE5FBD, 0x522E23F3925E319E, 0x177E00F9FC32F791, 0x2BC60A63A6F3B3F2, 0x222BBFAE61725606, 0x486289DDCC3D6780,
+    0x7DC7785B8EFDFC80, 0x8AF38731C02BA980, 0x1FAB64EA29A2DDF7, 0xE4D9429322CD065A, 0x9DA058C67844F20C, 0x24C0E332B70019B0, 0x233003B5A6CFE6AD, 0xD586BD01C5C217F6,
+    0x5E5637885F29BC2B, 0x7EBA726D8C94094B, 0x0A56A5F0BFE39272, 0xD79476A84EE20D06, 0x9E4C1269BAA4BF37, 0x17EFEE45B0DEE640, 0x1D95B0A5FCF90BC6, 0x93CBE0B699C2585D,
+    0x65FA4F227A2B6D79, 0xD5F9E858292504D5, 0xC2B5A03F71471A6F, 0x59300222B4561E00, 0xCE2F8642CA0712DC, 0x7CA9723FBB2E8988, 0x2785338347F2BA08, 0xC61BB3A141E50E8C,
+    0x150F361DAB9DEC26, 0x9F6A419D382595F4, 0x64A53DC924FE7AC9, 0x142DE49FFF7A7C3D, 0x0C335248857FA9E7, 0x0A9C32D5EAE45305, 0xE6C42178C4BBB92E, 0x71F1CE2490D20B07,
+    0xF1BCC3D275AFE51A, 0xE728E8C83C334074, 0x96FBF83A12884624, 0x81A1549FD6573DA5, 0x5FA7867CAF35E149, 0x56986E2EF3ED091B, 0x917F1DD5F8886C61, 0xD20D8C88C8FFE65F,
+    0x31D71DCE64B2C310, 0xF165B587DF898190, 0xA57E6339DD2CF3A0, 0x1EF6E6DBB1961EC9, 0x70CC73D90BC26E24, 0xE21A6B35DF0C3AD7, 0x003A93D8B2806962, 0x1C99DED33CB890A1,
+    0xCF3145DE0ADD4289, 0xD0E4427A5514FB72, 0x77C621CC9FB3A483, 0x67A34DAC4356550B, 0xF8D626AAAF278509,
+]
+STARTPOS_KEY = 0x463B96181691FC9C
+PIECE_INDEX = {'p': 0, 'P': 1, 'n': 2, 'N': 3, 'b': 4, 'B': 5,
+               'r': 6, 'R': 7, 'q': 8, 'Q': 9, 'k': 10, 'K': 11}
+FILES = "abcdefgh"
+OPENING_PLIES = 12
+MAX_GAME_PLIES = 600
+
+
+def sq_name(sq):
+    return FILES[sq & 7] + str((sq >> 3) + 1)
+
+
+def sq_from_name(name):
+    return FILES.index(name[0]) + 8 * (int(name[1]) - 1)
+
+
+class Board:
+    """Minimal chess board. Squares: a1=0 .. h8=63. Pieces: 'PNBRQK'
+    (white, uppercase), 'pnbrqk' (black), '' for empty."""
+
+    __slots__ = ("sq", "turn", "castling", "ep", "half", "full")
+
+    def __init__(self, sq, turn, castling, ep, half, full):
+        self.sq = sq
+        self.turn = turn            # 'w' or 'b'
+        self.castling = castling    # subset of "KQkq" in that order, '' if none
+        self.ep = ep                # en-passant square index or None
+        self.half = half
+        self.full = full
+
+    def copy(self):
+        return Board(list(self.sq), self.turn, self.castling, self.ep, self.half, self.full)
+
+    @staticmethod
+    def startpos():
+        return Board.from_fen(STARTPOS_FEN)
+
+    @staticmethod
+    def from_fen(fen):
+        parts = fen.split()
+        sq = [''] * 64
+        rows = parts[0].split('/')
+        for i, row in enumerate(rows):
+            rank = 7 - i
+            file_ = 0
+            for ch in row:
+                if ch.isdigit():
+                    file_ += int(ch)
+                else:
+                    sq[file_ + 8 * rank] = ch
+                    file_ += 1
+        turn = parts[1] if len(parts) > 1 else 'w'
+        cast = parts[2] if len(parts) > 2 else '-'
+        castling = ''.join(c for c in "KQkq" if cast != '-' and c in cast)
+        ep = None
+        if len(parts) > 3 and parts[3] != '-':
+            ep = sq_from_name(parts[3])
+        half = int(parts[4]) if len(parts) > 4 else 0
+        full = int(parts[5]) if len(parts) > 5 else 1
+        return Board(sq, turn, castling, ep, half, full)
+
+    def to_fen(self):
+        rows = []
+        for rank in range(7, -1, -1):
+            row = ''
+            empty = 0
+            for file_ in range(8):
+                pc = self.sq[file_ + 8 * rank]
+                if pc == '':
+                    empty += 1
+                else:
+                    if empty:
+                        row += str(empty)
+                        empty = 0
+                    row += pc
+            if empty:
+                row += str(empty)
+            rows.append(row)
+        ep = sq_name(self.ep) if self.ep is not None else '-'
+        return f"{'/'.join(rows)} {self.turn} {self.castling or '-'} {ep} {self.half} {self.full}"
+
+
+def is_attacked(b, sq, by_white):
+    f, r = sq & 7, sq >> 3
+    # Pawns: a white pawn attacks from one rank below the target, black from above.
+    pr = r - 1 if by_white else r + 1
+    if 0 <= pr < 8:
+        pawn = 'P' if by_white else 'p'
+        for pf in (f - 1, f + 1):
+            if 0 <= pf < 8 and b.sq[pf + 8 * pr] == pawn:
+                return True
+    knight = 'N' if by_white else 'n'
+    for df, dr in ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)):
+        nf, nr = f + df, r + dr
+        if 0 <= nf < 8 and 0 <= nr < 8 and b.sq[nf + 8 * nr] == knight:
+            return True
+    king = 'K' if by_white else 'k'
+    for df in (-1, 0, 1):
+        for dr in (-1, 0, 1):
+            if df == 0 and dr == 0:
+                continue
+            nf, nr = f + df, r + dr
+            if 0 <= nf < 8 and 0 <= nr < 8 and b.sq[nf + 8 * nr] == king:
+                return True
+    rook_like = ('R', 'Q') if by_white else ('r', 'q')
+    bishop_like = ('B', 'Q') if by_white else ('b', 'q')
+    for df, dr in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nf, nr = f + df, r + dr
+        while 0 <= nf < 8 and 0 <= nr < 8:
+            pc = b.sq[nf + 8 * nr]
+            if pc:
+                if pc in rook_like:
+                    return True
+                break
+            nf += df
+            nr += dr
+    for df, dr in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+        nf, nr = f + df, r + dr
+        while 0 <= nf < 8 and 0 <= nr < 8:
+            pc = b.sq[nf + 8 * nr]
+            if pc:
+                if pc in bishop_like:
+                    return True
+                break
+            nf += df
+            nr += dr
+    return False
+
+
+def in_check(b, white):
+    ksq = b.sq.index('K' if white else 'k')
+    return is_attacked(b, ksq, not white)
+
+
+KNIGHT_DELTAS = ((1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2))
+KING_DELTAS = tuple((df, dr) for df in (-1, 0, 1) for dr in (-1, 0, 1) if (df, dr) != (0, 0))
+ORTHO = ((1, 0), (-1, 0), (0, 1), (0, -1))
+DIAG = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+PROMOS = ('q', 'r', 'b', 'n')
+
+
+def pseudo_moves(b):
+    moves = []
+    white = (b.turn == 'w')
+    for frm, pc in enumerate(b.sq):
+        if not pc or pc.isupper() != white:
+            continue
+        f, r = frm & 7, frm >> 3
+        pt = pc.upper()
+        if pt == 'P':
+            step = 8 if white else -8
+            promo_rank = 6 if white else 1
+            start_rank = 1 if white else 6
+            one = frm + step
+            if not b.sq[one]:
+                if r == promo_rank:
+                    for pr in PROMOS:
+                        moves.append((frm, one, pr))
+                else:
+                    moves.append((frm, one, ''))
+                    two = frm + 2 * step
+                    if r == start_rank and not b.sq[two]:
+                        moves.append((frm, two, ''))
+            for df in (-1, 1):
+                nf = f + df
+                if not (0 <= nf < 8):
+                    continue
+                to = one + df
+                tgt = b.sq[to]
+                if (tgt and tgt.isupper() != white) or to == b.ep:
+                    if r == promo_rank:
+                        for pr in PROMOS:
+                            moves.append((frm, to, pr))
+                    else:
+                        moves.append((frm, to, ''))
+        elif pt == 'N' or pt == 'K':
+            deltas = KNIGHT_DELTAS if pt == 'N' else KING_DELTAS
+            for df, dr in deltas:
+                nf, nr = f + df, r + dr
+                if 0 <= nf < 8 and 0 <= nr < 8:
+                    to = nf + 8 * nr
+                    tgt = b.sq[to]
+                    if not tgt or tgt.isupper() != white:
+                        moves.append((frm, to, ''))
+        else:
+            dirs = ORTHO if pt == 'R' else DIAG if pt == 'B' else ORTHO + DIAG
+            for df, dr in dirs:
+                nf, nr = f + df, r + dr
+                while 0 <= nf < 8 and 0 <= nr < 8:
+                    to = nf + 8 * nr
+                    tgt = b.sq[to]
+                    if not tgt:
+                        moves.append((frm, to, ''))
+                    else:
+                        if tgt.isupper() != white:
+                            moves.append((frm, to, ''))
+                        break
+                    nf += df
+                    nr += dr
+    return moves
+
+
+def apply_move(b, m):
+    frm, to, promo = m
+    nb = b.copy()
+    pc = nb.sq[frm]
+    white = pc.isupper()
+    captured = nb.sq[to]
+    nb.sq[frm] = ''
+    if pc.upper() == 'P' and to == b.ep and not captured and (frm & 7) != (to & 7):
+        cap_sq = (to & 7) + 8 * (frm >> 3)
+        captured = nb.sq[cap_sq]
+        nb.sq[cap_sq] = ''
+    nb.sq[to] = (promo.upper() if white else promo) if promo else pc
+    if pc.upper() == 'K' and abs(to - frm) == 2:  # castling: move the rook too
+        rook_from, rook_to = {(4, 6): (7, 5), (4, 2): (0, 3),
+                              (60, 62): (63, 61), (60, 58): (56, 59)}[(frm, to)]
+        nb.sq[rook_to] = nb.sq[rook_from]
+        nb.sq[rook_from] = ''
+    rights = nb.castling
+    if pc == 'K':
+        rights = rights.replace('K', '').replace('Q', '')
+    elif pc == 'k':
+        rights = rights.replace('k', '').replace('q', '')
+    for home, right in ((0, 'Q'), (7, 'K'), (56, 'q'), (63, 'k')):
+        if frm == home or to == home:
+            rights = rights.replace(right, '')
+    nb.castling = rights
+    nb.ep = (frm + to) // 2 if pc.upper() == 'P' and abs(to - frm) == 16 else None
+    nb.half = 0 if pc.upper() == 'P' or captured else b.half + 1
+    if not white:
+        nb.full = b.full + 1
+    nb.turn = 'b' if white else 'w'
+    return nb
+
+
+def legal_moves(b):
+    white = (b.turn == 'w')
+    res = []
+    for m in pseudo_moves(b):
+        nb = apply_move(b, m)
+        ksq = nb.sq.index('K' if white else 'k')
+        if not is_attacked(nb, ksq, not white):
+            res.append(m)
+    # Castling (king not in/through check, squares empty).
+    if white:
+        if 'K' in b.castling and b.sq[4] == 'K' and not b.sq[5] and not b.sq[6] \
+                and not is_attacked(b, 4, False) and not is_attacked(b, 5, False) \
+                and not is_attacked(b, 6, False):
+            res.append((4, 6, ''))
+        if 'Q' in b.castling and b.sq[4] == 'K' and not b.sq[3] and not b.sq[2] and not b.sq[1] \
+                and not is_attacked(b, 4, False) and not is_attacked(b, 3, False) \
+                and not is_attacked(b, 2, False):
+            res.append((4, 2, ''))
+    else:
+        if 'k' in b.castling and b.sq[60] == 'k' and not b.sq[61] and not b.sq[62] \
+                and not is_attacked(b, 60, True) and not is_attacked(b, 61, True) \
+                and not is_attacked(b, 62, True):
+            res.append((60, 62, ''))
+        if 'q' in b.castling and b.sq[60] == 'k' and not b.sq[59] and not b.sq[58] and not b.sq[57] \
+                and not is_attacked(b, 60, True) and not is_attacked(b, 59, True) \
+                and not is_attacked(b, 58, True):
+            res.append((60, 58, ''))
+    return res
+
+
+def uci_of(m):
+    return sq_name(m[0]) + sq_name(m[1]) + m[2]
+
+
+def make_san(b, m, legal):
+    frm, to, promo = m
+    pc = b.sq[frm]
+    pt = pc.upper()
+    if pt == 'K' and abs(to - frm) == 2:
+        san = 'O-O' if to > frm else 'O-O-O'
+    elif pt == 'P':
+        capture = bool(b.sq[to]) or to == b.ep
+        san = (FILES[frm & 7] + 'x' if capture else '') + sq_name(to)
+        if promo:
+            san += '=' + promo.upper()
+    else:
+        others = [x for x in legal if x[1] == to and x[0] != frm and b.sq[x[0]].upper() == pt]
+        disamb = ''
+        if others:
+            same_file = any((x[0] & 7) == (frm & 7) for x in others)
+            same_rank = any((x[0] >> 3) == (frm >> 3) for x in others)
+            if not same_file:
+                disamb = FILES[frm & 7]
+            elif not same_rank:
+                disamb = str((frm >> 3) + 1)
+            else:
+                disamb = sq_name(frm)
+        san = pt + disamb + ('x' if b.sq[to] else '') + sq_name(to)
+    nb = apply_move(b, m)
+    opp_white = (nb.turn == 'w')
+    if in_check(nb, opp_white):
+        san += '#' if not legal_moves(nb) else '+'
+    return san
+
+
+def polyglot_key(b):
+    h = 0
+    for sq, pc in enumerate(b.sq):
+        if pc:
+            h ^= POLYGLOT_RANDOM[64 * PIECE_INDEX[pc] + sq]
+    if 'K' in b.castling:
+        h ^= POLYGLOT_RANDOM[768]
+    if 'Q' in b.castling:
+        h ^= POLYGLOT_RANDOM[769]
+    if 'k' in b.castling:
+        h ^= POLYGLOT_RANDOM[770]
+    if 'q' in b.castling:
+        h ^= POLYGLOT_RANDOM[771]
+    if b.ep is not None:
+        ep_file = b.ep & 7
+        ep_rank = b.ep >> 3
+        has_pawn = False
+        if b.turn == 'w':
+            r = ep_rank - 1
+            if r >= 0:
+                for pf in (ep_file - 1, ep_file + 1):
+                    if 0 <= pf < 8 and b.sq[pf + 8 * r] == 'P':
+                        has_pawn = True
+        else:
+            r = ep_rank + 1
+            if r < 8:
+                for pf in (ep_file - 1, ep_file + 1):
+                    if 0 <= pf < 8 and b.sq[pf + 8 * r] == 'p':
+                        has_pawn = True
+        if has_pawn:
+            h ^= POLYGLOT_RANDOM[772 + ep_file]
+    if b.turn == 'w':
+        h ^= POLYGLOT_RANDOM[780]
+    return h
+
+
+def insufficient_material(b):
+    pieces = [(sq, pc) for sq, pc in enumerate(b.sq) if pc and pc.upper() != 'K']
+    if not pieces:
+        return True
+    if len(pieces) == 1:
+        return pieces[0][1].upper() in ('B', 'N')
+    if len(pieces) == 2:
+        (s1, p1), (s2, p2) = pieces
+        if p1.upper() == 'B' and p2.upper() == 'B' and p1.isupper() != p2.isupper():
+            return ((s1 & 7) + (s1 >> 3)) % 2 == ((s2 & 7) + (s2 >> 3)) % 2
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Opening book
+# ---------------------------------------------------------------------------
+
+def load_book(path):
+    """Return dict: polyglot key -> list of (encoded_move, weight), weight > 0 only."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    if len(data) == 0 or len(data) % 16 != 0:
+        raise ValueError(f"{path}: file size {len(data)} is not a multiple of 16 bytes; "
+                         "is this a Polyglot book?")
+    book = {}
+    for off in range(0, len(data), 16):
+        key, mv, weight = struct.unpack_from('>QHH', data, off)
+        if weight > 0:
+            book.setdefault(key, []).append((mv, weight))
+    return book
+
+
+def book_move_to_legal(b, legal_by_uci, pg_move):
+    """Decode a Polyglot move (a8=0 squares) and return the matching legal
+    move tuple of this board, or None if it is not legal here."""
+    promo_code = pg_move >> 12
+    promo = {0: '', 1: 'n', 2: 'b', 3: 'r', 4: 'q'}.get(promo_code, '')
+    frm = ((pg_move >> 6) & 63) ^ 56
+    to = (pg_move & 63) ^ 56
+    return legal_by_uci.get(sq_name(frm) + sq_name(to) + promo)
+
+
+def generate_openings(book, count, plies=OPENING_PLIES, min_plies=4):
+    """Generate `count` unique book lines of up to `plies` plies.
+
+    Weighted-random legal book moves from the start position; moves that
+    repeat a position already in the line are refused. Lines that die
+    before `min_plies` or end in a terminal position are discarded.
+    """
+    rng = random.SystemRandom()
+    openings = []
+    seen = set()
+    attempts = 0
+    max_attempts = count * 200 + 1000
+    while len(openings) < count and attempts < max_attempts:
+        attempts += 1
+        board = Board.startpos()
+        moves = []
+        keys_seen = {polyglot_key(board)}
+        terminal = False
+        while len(moves) < plies:
+            entries = book.get(polyglot_key(board))
+            if not entries:
+                break
+            legal = legal_moves(board)
+            if not legal:
+                terminal = True
+                break
+            by_uci = {uci_of(m): m for m in legal}
+            cand = []
+            weights = []
+            used_keys = set()
+            for pg_move, weight in entries:
+                mv = book_move_to_legal(board, by_uci, pg_move)
+                if mv is None:
+                    continue
+                nb = apply_move(board, mv)
+                k = polyglot_key(nb)
+                if k in keys_seen or k in used_keys:
+                    continue
+                used_keys.add(k)
+                cand.append((mv, nb, k))
+                weights.append(weight)
+            if not cand:
+                break
+            mv, board, k = rng.choices(cand, weights=weights)[0]
+            moves.append(uci_of(mv))
+            keys_seen.add(k)
+            if not legal_moves(board):
+                terminal = True
+        if terminal or len(moves) < min_plies:
+            continue
+        sig = tuple(moves)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        openings.append(moves)
+    if len(openings) < count:
+        raise RuntimeError(f"could only generate {len(openings)} unique book openings "
+                           f"(wanted {count}) after {attempts} attempts; book.bin may be too small")
+    return openings
+
+
+# ---------------------------------------------------------------------------
+# Engine subprocess handling
+# ---------------------------------------------------------------------------
+
+class EngineError(Exception):
+    pass
+
+
+class Engine:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.proc = None
+        self.queue = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=SCRIPT_DIR)
+        self.queue = _LineQueue(self.proc.stdout)
+
+    def _send(self, line):
+        try:
+            self.proc.stdin.write(line + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError) as e:
+            raise EngineError(f"{self.name}: stdin closed ({e})")
+
+    def _wait_for(self, pred, timeout):
+        lines = []
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{self.name}: timeout waiting for engine output")
+            item = self.queue.get(remaining)
+            if item is None:
+                raise EngineError(f"{self.name}: engine exited unexpectedly")
+            lines.append(item)
+            if pred(item):
+                return lines
+
+    def setup(self, threads, hash_mb, handshake_only=False):
+        self.start()
+        self._send("uci")
+        self._wait_for(lambda l: l == "uciok", 15)
+        if not handshake_only:
+            self._send(f"setoption name Threads value {threads}")
+            try:
+                self._wait_for(lambda l: "Threads set to" in l, 5)
+            except (TimeoutError, EngineError):
+                pass
+            self._send(f"setoption name Hash value {hash_mb}")
+            try:
+                self._wait_for(lambda l: "Hash set to" in l, 5)
+            except (TimeoutError, EngineError):
+                pass
+            self._send("isready")
+            self._wait_for(lambda l: l == "readyok", 30)
+
+    def set_position(self, move_list):
+        self._send("position startpos moves " + " ".join(move_list))
+
+    def go(self, go_line, timeout):
+        self._send(go_line)
+        lines = self._wait_for(lambda l: l.startswith("bestmove"), timeout)
+        parts = lines[-1].split()
+        return parts[1] if len(parts) > 1 else "(none)"
+
+    def close(self):
+        if self.proc is None:
+            return
+        try:
+            if self.proc.poll() is None:
+                try:
+                    self._send("quit")
+                except EngineError:
+                    pass
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+                    try:
+                        self.proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        self.proc.wait(timeout=2)
+        finally:
+            self.proc = None
+
+
+class _LineQueue:
+    """Feeds stdout lines into a queue from a daemon thread; None marks EOF."""
+
+    def __init__(self, stream):
+        self._q = queue.Queue()
+        self._thread = threading.Thread(target=self._pump, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _pump(self, stream):
+        try:
+            for line in stream:
+                self._q.put(line.rstrip())
+        except Exception:
+            pass
+        self._q.put(None)
+
+    def get(self, timeout):
+        try:
+            return self._q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("queue timeout")
+
+
+# ---------------------------------------------------------------------------
+# SPRT
+# ---------------------------------------------------------------------------
+
+class SPRT:
+    """Wald SPRT on game outcomes for player 1 (the first selected engine).
+
+    H1: player 1 is at least +bound Elo; H0: at most -bound Elo.
+    Trinomial W/D/L model with an auto-estimated draw rate.
+    """
+
+    def __init__(self, elo_bound, alpha=0.05, beta=0.05, initial_draw_rate=0.30):
+        self.bound = float(elo_bound)
+        self.upper = math.log((1.0 - beta) / alpha)
+        self.lower = -math.log((1.0 - alpha) / beta)
+        self.llr = 0.0
+        self.wins = 0
+        self.draws = 0
+        self.losses = 0
+        self.draw_rate = initial_draw_rate
+
+    @staticmethod
+    def _expected(elo_diff):
+        return 1.0 / (1.0 + 10.0 ** (-elo_diff / 400.0))
+
+    def _probs(self, expected_score):
+        d = min(max(self.draw_rate, 0.0), 0.9)
+        pw = expected_score - d / 2.0
+        pl = (1.0 - expected_score) - d / 2.0
+        pw = max(pw, 1e-6)
+        pl = max(pl, 1e-6)
+        pd = max(1.0 - pw - pl, 1e-6)
+        total = pw + pd + pl
+        return pw / total, pd / total, pl / total
+
+    def update(self, score_for_player1):
+        """score: 1.0 win, 0.5 draw, 0.0 loss. Returns 'H1', 'H0' or None."""
+        p1 = self._probs(self._expected(+self.bound))
+        p0 = self._probs(self._expected(-self.bound))
+        idx = 0 if score_for_player1 >= 1.0 else 2 if score_for_player1 <= 0.0 else 1
+        self.llr += math.log(p1[idx] / p0[idx])
+        if idx == 0:
+            self.wins += 1
+        elif idx == 1:
+            self.draws += 1
+        else:
+            self.losses += 1
+        total = self.wins + self.draws + self.losses
+        if total >= 4:
+            self.draw_rate = min(0.80, max(0.05, self.draws / total))
+        if self.llr >= self.upper:
+            return 'H1'
+        if self.llr <= self.lower:
+            return 'H0'
+        return None
+
+    @property
+    def games(self):
+        return self.wins + self.draws + self.losses
+
+    def score_pct(self):
+        if self.games == 0:
+            return 50.0
+        return 100.0 * (self.wins + 0.5 * self.draws) / self.games
+
+    def elo_estimate(self):
+        if self.games == 0:
+            return 0.0
+        s = min(0.999, max(0.001, (self.wins + 0.5 * self.draws) / self.games))
+        return 400.0 * math.log10(s / (1.0 - s))
+
+
+# ---------------------------------------------------------------------------
+# Playing games
+# ---------------------------------------------------------------------------
+
+def go_line_and_timeout(config, clocks):
+    kind = config['kind']
+    if kind == 'movetime':
+        ms = config['movetime_ms']
+        return f"go movetime {ms}", ms / 1000.0 + 15.0
+    if kind == 'nodes':
+        n = config['nodes']
+        return f"go nodes {n}", max(60.0, n / 1000.0 + 30.0)
+    # clock
+    w_ms = max(1, int(round(clocks['w'])))
+    b_ms = max(1, int(round(clocks['b'])))
+    inc = int(round(config['inc_ms']))
+    side_ms = w_ms if config['_turn'] == 'w' else b_ms
+    return (f"go wtime {w_ms} btime {b_ms} winc {inc} binc {inc}",
+            side_ms / 1000.0 + 15.0)
+
+
+def play_game(white_engine, black_engine, opening_moves, config):
+    """Play one game. Returns (result, reason, san_moves) where result is
+    '1-0', '0-1' or '1/2-1/2' from White's perspective."""
+    engines = {'w': white_engine, 'b': black_engine}
+    board = Board.startpos()
+    san_moves = []
+    key_counts = Counter({polyglot_key(board): 1})
+    # Apply the opening, recording SAN and repetition keys.
+    for uci in opening_moves:
+        legal = legal_moves(board)
+        by_uci = {uci_of(m): m for m in legal}
+        mv = by_uci.get(uci)
+        if mv is None:
+            raise RuntimeError(f"internal error: opening move {uci} not legal in {board.to_fen()}")
+        san_moves.append(make_san(board, mv, legal))
+        board = apply_move(board, mv)
+        key_counts[polyglot_key(board)] += 1
+
+    clocks = None
+    if config['kind'] == 'clock':
+        clocks = {'w': float(config['base_ms']), 'b': float(config['base_ms'])}
+
+    move_list = list(opening_moves)
+    for _ply in range(MAX_GAME_PLIES):
+        legal = legal_moves(board)
+        side = board.turn
+        opp = 'b' if side == 'w' else 'w'
+        eng = engines[side]
+        if not legal:
+            if in_check(board, side == 'w'):
+                return ('1-0' if side == 'b' else '0-1'), "checkmate", san_moves
+            return '1/2-1/2', "stalemate", san_moves
+        if clocks is not None:
+            config['_turn'] = side
+        eng.set_position(move_list)
+        go_line, timeout = go_line_and_timeout(config, clocks if clocks else {'w': 0, 'b': 0})
+        t0 = time.monotonic()
+        try:
+            best = eng.go(go_line, timeout)
+        except TimeoutError:
+            return ('1-0' if side == 'b' else '0-1'), f"{eng.name} timeout", san_moves
+        except EngineError as e:
+            return ('1-0' if side == 'b' else '0-1'), f"{eng.name} crash: {e}", san_moves
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        if clocks is not None:
+            if elapsed_ms > clocks[side]:
+                return ('1-0' if side == 'b' else '0-1'), f"{eng.name} flag fall", san_moves
+            clocks[side] = clocks[side] - elapsed_ms + config['inc_ms']
+        by_uci = {uci_of(m): m for m in legal}
+        mv = by_uci.get(best)
+        if mv is None:
+            return ('1-0' if side == 'b' else '0-1'), f"{eng.name} illegal move {best}", san_moves
+        san_moves.append(make_san(board, mv, legal))
+        board = apply_move(board, mv)
+        move_list.append(uci_of(mv))
+        key = polyglot_key(board)
+        key_counts[key] += 1
+        # Terminal checks after the move (mate takes precedence over 50-move).
+        opp_legal = legal_moves(board)
+        if not opp_legal:
+            if in_check(board, board.turn == 'w'):
+                return ('1-0' if mover_won(board) else '0-1'), "checkmate", san_moves
+            return '1/2-1/2', "stalemate", san_moves
+        if board.half >= 100:
+            return '1/2-1/2', "fifty-move rule", san_moves
+        if insufficient_material(board):
+            return '1/2-1/2', "insufficient material", san_moves
+        if key_counts[key] >= 3:
+            return '1/2-1/2', "threefold repetition", san_moves
+    return '1/2-1/2', "max length reached", san_moves
+
+
+def mover_won(board_after_move):
+    return board_after_move.turn == 'b'  # White just moved and delivered mate
+
+
+def pgn_text(white_name, black_name, result, san_moves, round_no, date_str):
+    lines = [
+        '[Event "match.py SPRT match"]',
+        '[Site "Termux"]',
+        f'[Date "{date_str}"]',
+        f'[Round "{round_no}"]',
+        f'[White "{white_name}"]',
+        f'[Black "{black_name}"]',
+        f'[Result "{result}"]',
+        '',
+    ]
+    movetext = []
+    for i, san in enumerate(san_moves):
+        if i % 2 == 0:
+            movetext.append(f"{i // 2 + 1}. {san}")
+        else:
+            movetext.append(san)
+    lines.append(' '.join(movetext) + f" {result}")
+    return '\n'.join(lines) + '\n\n'
+
+
+# ---------------------------------------------------------------------------
+# Prompts and main
+# ---------------------------------------------------------------------------
+
+def ask_int(prompt, default=None, lo=None, hi=None):
+    suffix = f" [{default}]" if default is not None else ""
+    while True:
+        raw = input(f"{prompt}{suffix}: ").strip()
+        if raw == '' and default is not None:
+            value = default
+        else:
+            try:
+                value = int(raw)
+            except ValueError:
+                print("Please enter a whole number.")
+                continue
+        if lo is not None and value < lo:
+            print(f"Minimum is {lo}.")
+            continue
+        if hi is not None and value > hi:
+            print(f"Maximum is {hi}.")
+            continue
+        return value
+
+
+def ask_clock(prompt, default="3+2"):
+    while True:
+        raw = input(f"{prompt} [{default}]: ").strip() or default
+        try:
+            base_min, inc_sec = raw.split('+')
+            base_ms = int(round(float(base_min) * 60 * 1000))
+            inc_ms = int(round(float(inc_sec) * 1000))
+            if base_ms <= 0 or inc_ms < 0:
+                raise ValueError
+            return base_ms, inc_ms
+        except (ValueError, IndexError):
+            print("Format: minutes+increment_seconds, e.g. 3+2 or 0+1.")
+
+
+def find_engines():
+    excluded_suffixes = ('.py', '.txt', '.md', '.bin', '.nnue', '.pgn', '.log',
+                         '.cpp', '.h', '.o', '.a', '.so', '.json', '.csv')
+    found = []
+    for name in sorted(os.listdir(SCRIPT_DIR)):
+        if name.startswith('.'):
+            continue
+        path = os.path.join(SCRIPT_DIR, name)
+        if not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        if name.lower().endswith(excluded_suffixes):
+            continue
+        try:
+            if os.path.getsize(path) < 20000:
+                continue
+        except OSError:
+            continue
+        found.append(path)
+    return found
+
+
+def pick_engine(found, prompt):
+    while True:
+        raw = input(prompt).strip()
+        try:
+            idx = int(raw) - 1
+            if 0 <= idx < len(found):
+                return found[idx]
+        except ValueError:
+            pass
+        print(f"Enter a number 1..{len(found)}.")
+
+
+def main():
+    print("match.py — SPRT match runner")
+    book_path = os.path.join(SCRIPT_DIR, "book.bin")
+    if not os.path.isfile(book_path):
+        print(f"ERROR: book.bin not found in {SCRIPT_DIR}")
+        print("Place book.bin (converted Polyglot) next to match.py and the engine binaries.")
+        return 1
+    if polyglot_key(Board.startpos()) != STARTPOS_KEY:
+        print("ERROR: internal Polyglot table self-test failed (startpos key mismatch).")
+        return 1
+    try:
+        book = load_book(book_path)
+    except (ValueError, OSError) as e:
+        print(f"ERROR: cannot read book: {e}")
+        return 1
+    if polyglot_key(Board.startpos()) not in book:
+        print("ERROR: start position key not found in book.bin — wrong file or encoding?")
+        return 1
+    print(f"book.bin OK: {len(book)} positions")
+
+    found = find_engines()
+    if len(found) < 1:
+        print(f"ERROR: no executable engine binaries found in {SCRIPT_DIR}")
+        return 1
+    print("\nEngines found in this directory:")
+    for i, path in enumerate(found, 1):
+        print(f"  {i}) {os.path.basename(path)}")
+    if len(found) == 1:
+        print("Only one engine found; it will play against itself.")
+        path1 = path2 = found[0]
+    else:
+        path1 = pick_engine(found, "Select engine 1 (number): ")
+        path2 = pick_engine(found, "Select engine 2 (number): ")
+    name1 = os.path.basename(path1)
+    name2 = os.path.basename(path2)
+    print(f"Match: {name1} (engine 1) vs {name2} (engine 2)")
+
+    threads = ask_int("Threads for both engines", default=1, lo=1, hi=8)
+    hash_mb = ask_int("Hash MB for both engines", default=64, lo=1, hi=4096)
+
+    print("\nGame format:")
+    print("  1) time per move")
+    print("  2) clock (base+increment)")
+    print("  3) nodes per move")
+    while True:
+        choice = input("Format (1/2/3): ").strip()
+        if choice in ('1', '2', '3'):
+            break
+        print("Enter 1, 2 or 3.")
+    if choice == '1':
+        ms = ask_int("Milliseconds per move", default=1000, lo=10, hi=3600000)
+        config = {'kind': 'movetime', 'movetime_ms': ms}
+        fmt_desc = f"movetime {ms} ms/move"
+    elif choice == '2':
+        base_ms, inc_ms = ask_clock("Clock base+increment (minutes+seconds)")
+        config = {'kind': 'clock', 'base_ms': base_ms, 'inc_ms': inc_ms}
+        fmt_desc = f"clock {base_ms / 60000:g}+{inc_ms / 1000:g} min"
+    else:
+        nodes = ask_int("Nodes per move", default=20000, lo=100, hi=10000000)
+        config = {'kind': 'nodes', 'nodes': nodes}
+        fmt_desc = f"nodes {nodes}/move"
+
+    n_openings = ask_int("Number of openings (each = 2 games)", default=100, lo=1, hi=100000)
+    elo_bound = ask_int("SPRT Elo bound (symmetric, e.g. 5 means -5/+5)", default=5, lo=1, hi=100)
+
+    # Handshake-test both selected engines before generating openings.
+    for path in {path1, path2}:
+        eng = Engine(path)
+        try:
+            eng.setup(threads, hash_mb, handshake_only=True)
+            print(f"handshake OK: {eng.name}")
+        except Exception as e:
+            print(f"ERROR: handshake failed for {eng.name}: {e}")
+            eng.close()
+            return 1
+        eng.close()
+
+    print(f"Generating {n_openings} unique {OPENING_PLIES}-ply book openings...")
+    try:
+        openings = generate_openings(book, n_openings)
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        return 1
+    print(f"Generated {len(openings)} openings.")
+
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    log_path = os.path.join(SCRIPT_DIR, f"match_log_{ts}.txt")
+    pgn_path = os.path.join(SCRIPT_DIR, f"match_{ts}.pgn")
+    log = open(log_path, 'w', buffering=1)
+    pgn = open(pgn_path, 'w', buffering=1)
+    date_str = datetime.now().strftime("%Y.%m.%d")
+    log.write(f"match.py SPRT match {ts}\n")
+    log.write(f"Engine 1 (White in odd games): {name1}\nEngine 2: {name2}\n")
+    log.write(f"Threads {threads}, Hash {hash_mb} MB, format: {fmt_desc}, "
+              f"openings {n_openings} (2 games each, {OPENING_PLIES} plies), SPRT bound ±{elo_bound} Elo\n\n")
+
+    sprt = SPRT(elo_bound)
+    total_games = n_openings * 2
+    game_no = 0
+    verdict = None
+    engines_by_path = {path1: name1, path2: name2}
+    try:
+        for oi, opening in enumerate(openings, 1):
+            for e1_is_white in (True, False):
+                game_no += 1
+                white_path, black_path = (path1, path2) if e1_is_white else (path2, path1)
+                white_name, black_name = engines_by_path[white_path], engines_by_path[black_path]
+                ew = Engine(white_path)
+                eb = Engine(black_path)
+                try:
+                    ew.setup(threads, hash_mb)
+                    eb.setup(threads, hash_mb)
+                    result, reason, san_moves = play_game(ew, eb, opening, config)
+                finally:
+                    ew.close()
+                    eb.close()
+                # Score from engine 1's perspective.
+                if result == '1/2-1/2':
+                    score1 = 0.5
+                elif (result == '1-0') == e1_is_white:
+                    score1 = 1.0
+                else:
+                    score1 = 0.0
+                verdict = sprt.update(score1)
+                pgn.write(pgn_text(white_name, black_name, result, san_moves, game_no, date_str))
+                log.write(f"Game {game_no}: opening {oi} {' '.join(opening)} | "
+                          f"White {white_name} vs Black {black_name} | {result} ({reason}) | "
+                          f"E1 {sprt.wins}W {sprt.draws}D {sprt.losses}L {sprt.score_pct():.1f}% "
+                          f"LLR {sprt.llr:.3f}\n")
+                print(f"Game {game_no}/{total_games} opening {oi} "
+                      f"E1={'White' if e1_is_white else 'Black'}: {result} ({reason}) | "
+                      f"E1 {sprt.wins}W {sprt.draws}D {sprt.losses}L {sprt.score_pct():.1f}% "
+                      f"Elo~{sprt.elo_estimate():+.0f} LLR {sprt.llr:.3f} [{sprt.lower:.2f},{sprt.upper:.2f}]")
+                if verdict == 'H1':
+                    print(f"SPRT ACCEPTED: engine 1 is at least +{elo_bound} Elo (LLR {sprt.llr:.3f} >= {sprt.upper:.3f})")
+                    log.write(f"VERDICT: H1 accepted after {game_no} games (LLR {sprt.llr:.3f})\n")
+                    break
+                if verdict == 'H0':
+                    print(f"SPRT REJECTED: engine 1 is at most -{elo_bound} Elo (LLR {sprt.llr:.3f} <= {sprt.lower:.3f})")
+                    log.write(f"VERDICT: H0 accepted after {game_no} games (LLR {sprt.llr:.3f})\n")
+                    break
+            if verdict:
+                break
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+        log.write("Interrupted by user.\n")
+    finally:
+        if verdict is None:
+            print(f"Match finished/inconclusive after {sprt.games} games: "
+                  f"E1 {sprt.wins}W {sprt.draws}D {sprt.losses}L, "
+                  f"score {sprt.score_pct():.1f}%, Elo~{sprt.elo_estimate():+.0f}, LLR {sprt.llr:.3f} "
+                  f"(bounds {sprt.lower:.3f}..{sprt.upper:.3f})")
+            log.write(f"INCONCLUSIVE after {sprt.games} games: E1 {sprt.wins}W {sprt.draws}D "
+                      f"{sprt.losses}L score {sprt.score_pct():.1f}% LLR {sprt.llr:.3f}\n")
+        log.close()
+        pgn.close()
+    print(f"Log: {log_path}")
+    print(f"PGN: {pgn_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
