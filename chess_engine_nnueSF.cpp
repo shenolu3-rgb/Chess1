@@ -4635,7 +4635,11 @@ bool isRepetition(const Board& b){
     int limit = b.halfmoveClock;
     int sz = (int)positionHistory.size();
     int gameMatches = 0;
-    for (int i=sz-2; i >= (int)repetitionFloor && i>=sz-1-limit; i--) {
+    // A repetition must have the same side to move as this position, and the side to move
+    // alternates every ply, so only entries stepping by 2 from sz-3 (the newest entry with
+    // this side to move) can match. Skipping the rest halves the scan; the matches found
+    // are exactly the same (verified exhaustively over history/floor/root/limit combos).
+    for (int i=sz-3; i >= (int)repetitionFloor && i>=sz-1-limit; i-=2) {
         if (positionHistory[i] != b.hash) continue;
         // A cycle wholly after the root in the search tree can be cut at its first repeat.
         // Positions from the actual game, including the root, require two earlier occurrences.
