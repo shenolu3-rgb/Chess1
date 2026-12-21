@@ -4708,6 +4708,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     int legalCount = 0;
     for (int i=0;i<list.count;i++){
         Move m = list.moves[i];
+        if (!inCheck && (m.flag==PROMOTION || m.flag==PROMO_CAPTURE) && typeOf(m.promo)!=PT_QUEEN && typeOf(m.promo)!=PT_KNIGHT) continue;
         if (!inCheck && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) {
             int captValue = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
             if (standPat + captValue + 200 < alpha) continue;
@@ -5001,7 +5002,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
                 reduction = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
                 if (pvNode) reduction--;
-                if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
+                int hs = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0);
+                if (hs > 0) reduction--;
+                if (hs < -2000) reduction++;   // poor-history quiets are less likely to matter: reduce more
                 if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
                 if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
                 if (!improving) reduction++;
