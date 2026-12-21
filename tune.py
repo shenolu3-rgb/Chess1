@@ -69,10 +69,16 @@ def to_uci_int(name, x):
 
 
 def resolve_against_script_dir(path):
-    if os.path.isabs(path) or os.path.exists(path):
+    # Always return an absolute path: match.Engine launches the process with
+    # cwd=SCRIPT_DIR, and a bare name like "engine_tune" would then be looked
+    # up in PATH (and fail) instead of in that directory.
+    if os.path.isabs(path):
         return path
-    candidate = os.path.join(match.SCRIPT_DIR, path)
-    return candidate if os.path.exists(candidate) else path
+    for base in (os.getcwd(), match.SCRIPT_DIR):
+        candidate = os.path.join(base, path)
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(match.SCRIPT_DIR, path)
 
 
 def set_engine_params(engine, values):
