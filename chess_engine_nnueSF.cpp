@@ -326,6 +326,30 @@ Bitboard BLACK_PASSED_MASK[64];
 
 int LMR_TABLE[64][256];
 
+// Tunable search constants, exposed as UCI spin options for SPSA tuning
+// (see tune.py). Defaults are the long-standing hand-set values; keep the
+// "option name ..." defaults in the UCI handshake in sync with these.
+int optLMRDiv100 = 225;        // LMR table divisor x100 (2.25)
+int optFutilityMargin = 120;   // futility pruning margin per depth
+int optRFPMargin = 120;        // reverse futility (static null-move) margin per depth
+int optNullMoveBase = 3;       // null-move reduction base R
+int optAspirationWindow = 30;  // initial aspiration window (cp)
+int optSeePruneCoeff = 90;     // SEE pruning threshold coeff (x depth)
+int optQuietSeeCoeff = 24;     // quiet SEE pruning coeff (x depth^2)
+int optHistPruneCoeff = 3500;  // history pruning threshold coeff (x depth)
+
+void buildLMRTable(){
+    const double div = optLMRDiv100 / 100.0;
+    for (int d=0; d<64; d++) {
+        for (int m=0; m<256; m++) {
+            LMR_TABLE[d][m] = 0;
+            if (d > 0 && m > 0) {
+                LMR_TABLE[d][m] = (int)(0.5 + log(d) * log(m) / div);
+            }
+        }
+    }
+}
+
 void initTables(){
     // Attacks
     int kdr[8]={1,1,-1,-1,2,2,-2,-2};
@@ -371,15 +395,8 @@ void initTables(){
         BLACK_PASSED_MASK[sq]=bm;
     }
     
-    // LMR Table
-    for (int d=0; d<64; d++) {
-        for (int m=0; m<256; m++) {
-            LMR_TABLE[d][m] = 0;
-            if (d > 0 && m > 0) {
-                LMR_TABLE[d][m] = (int)(0.5 + log(d) * log(m) / 2.25);
-            }
-        }
-    }
+    // LMR Table (built from optLMRDiv100; rebuilt when LMRDivisor changes)
+    buildLMRTable();
 }
 
 inline Bitboard slideAttack(int d, int sq, Bitboard occ){
@@ -4856,7 +4873,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Static Null Move Pruning / Reverse Futility Pruning
     if (!inCheck && !pvNode && !hasExcluded && depth<=6 && ply>0 && abs(beta)<MATE_THRESHOLD) {
-        int margin = 120 * (depth - (improving ? 1 : 0));
+        int margin = optRFPMargin * (depth - (improving ? 1 : 0));
         if (eval - margin >= beta) return hasNonCheckMove(b) ? eval - margin : 0;
     }
 
@@ -4879,7 +4896,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         positionHistory.push_back(b.hash);
         size_t oldFloor = repetitionFloor;
         repetitionFloor = positionHistory.size() - 1; // a null move is not a legal game move
-        int R = 3 + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
+        int R = optNullMoveBase + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
         int nd = depth-1-R; if (nd<0) nd=0;
         int score = -negamax(b, nd, -beta, -beta+1, ply+1, false, !cutNode);
         repetitionFloor = oldFloor;
@@ -4957,17 +4974,17 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
         // Futility Pruning
         if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
-            if (eval + 120 * depth <= alpha) continue;
+            if (eval + optFutilityMargin * depth <= alpha) continue;
         }
 
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -90*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
 
         // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
         if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -24*depth*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optQuietSeeCoeff*depth*depth)) continue;
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
@@ -4989,7 +5006,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history record.
         if (!pvNode && !inCheck && isQuiet && depth<=4 && legalCount>0 && bestScore > -MATE_THRESHOLD) {
             int hs = history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
-            if (hs < -3500*depth) continue;
+            if (hs < -optHistPruneCoeff*depth) continue;
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
@@ -5495,7 +5512,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (depth<=2 || !isMain) {
             score = negamax(board, depth, -INF_SCORE, INF_SCORE, 0, true);
         } else {
-            int window = 30;
+            int window = optAspirationWindow;
             int alpha = prevScore-window, beta = prevScore+window;
             while (true) {
                 // A completed iteration must actually search the advertised depth.
@@ -6124,6 +6141,14 @@ void uciLoop(string pending = "") {
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
             cout << "option name Threads type spin default " << DEFAULT_THREADS << " min 1 max " << MAX_THREADS << endl;
+            cout << "option name LMRDivisor type spin default " << optLMRDiv100 << " min 120 max 400" << endl;
+            cout << "option name FutilityMargin type spin default " << optFutilityMargin << " min 40 max 300" << endl;
+            cout << "option name RFPMargin type spin default " << optRFPMargin << " min 40 max 300" << endl;
+            cout << "option name NullMoveBase type spin default " << optNullMoveBase << " min 1 max 6" << endl;
+            cout << "option name AspirationWindow type spin default " << optAspirationWindow << " min 5 max 100" << endl;
+            cout << "option name SeePruneCoeff type spin default " << optSeePruneCoeff << " min 0 max 300" << endl;
+            cout << "option name QuietSeeCoeff type spin default " << optQuietSeeCoeff << " min 0 max 80" << endl;
+            cout << "option name HistPruneCoeff type spin default " << optHistPruneCoeff << " min 500 max 8000" << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6201,6 +6226,26 @@ void uciLoop(string pending = "") {
                 }
                 searchThreads = n;
                 cout << "info string Threads set to " << n << endl;
+            } else if (name == "LMRDivisor" || name == "FutilityMargin" || name == "RFPMargin" ||
+                       name == "NullMoveBase" || name == "AspirationWindow" || name == "SeePruneCoeff" ||
+                       name == "QuietSeeCoeff" || name == "HistPruneCoeff") {
+                // SPSA-tunable search constants (see tune.py). Applied immediately;
+                // LMRDivisor also rebuilds the reduction table.
+                int* target = nullptr;
+                int lo = 0, hi = 0;
+                if (name == "LMRDivisor")            { target = &optLMRDiv100;        lo = 120; hi = 400; }
+                else if (name == "FutilityMargin")   { target = &optFutilityMargin;   lo = 40;  hi = 300; }
+                else if (name == "RFPMargin")        { target = &optRFPMargin;        lo = 40;  hi = 300; }
+                else if (name == "NullMoveBase")     { target = &optNullMoveBase;     lo = 1;   hi = 6; }
+                else if (name == "AspirationWindow") { target = &optAspirationWindow; lo = 5;   hi = 100; }
+                else if (name == "SeePruneCoeff")    { target = &optSeePruneCoeff;    lo = 0;   hi = 300; }
+                else if (name == "QuietSeeCoeff")    { target = &optQuietSeeCoeff;    lo = 0;   hi = 80; }
+                else                                 { target = &optHistPruneCoeff;   lo = 500; hi = 8000; }
+                try {
+                    *target = clamp(stoi(value), lo, hi);
+                    if (name == "LMRDivisor") buildLMRTable();
+                    cout << "info string " << name << " set to " << *target << endl;
+                } catch (...) { cout << "info string Invalid " << name << endl; }
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
