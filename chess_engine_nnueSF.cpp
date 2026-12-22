@@ -3465,9 +3465,9 @@ namespace NNUE {
             const int16x8_t l1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + 8), zero), vmax);
             const int16x8_t h0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF), zero), vmax);
             const int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
-            const uint16x8_t p0 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0)), 9);
-            const uint16x8_t p1 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1)), 9);
-            vst1q_u8(out + j, vcombine_u8(vmovn_u16(p0), vmovn_u16(p1)));
+            const uint16x8_t p0 = vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0));
+            const uint16x8_t p1 = vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1));
+            vst1q_u8(out + j, vshrn_high_n_u16(vshrn_n_u16(p0, 9), p1, 9));
         }
     }
 #endif
