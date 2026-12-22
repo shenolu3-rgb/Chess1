@@ -24,8 +24,8 @@ engine echoes "<name> set to <value>") before playing any games.
 After a run finishes, tune.py prints the averaged parameters. To validate
 them: build a test binary with those values as the opt* defaults in
 chess_engine_nnueSF.cpp, then SPRT it against the untuned baseline with
-match.py (bound +-15 Elo), and only bake the values into the real defaults
-if the match accepts H1.
+match.py (default SPRT elo0 0, elo1 +5), and only bake the values into the
+real defaults if the match accepts H1.
 
 Standard library only; needs match.py in the same directory.
 """
@@ -179,7 +179,7 @@ def print_summary(state, target_iterations):
         print()
         print("Validate before adopting: build a test binary with these as the opt* "
               "defaults in chess_engine_nnueSF.cpp, then SPRT it vs the untuned "
-              "baseline with match.py (bound +-15 Elo).")
+              "baseline with match.py (default SPRT elo0 0, elo1 +5).")
     else:
         print("Averaging had not started yet; current parameters:")
         print("  " + format_params(state["theta"]))

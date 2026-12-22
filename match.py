@@ -8,10 +8,10 @@ Prompts for: two engines (selected by number from executables found in
 this script's directory), Threads and Hash applied to both, the game
 format (time per move / clock / nodes per move), the number of book
 openings (each played twice with colours swapped), and the SPRT Elo
-bound. Openings are generated from book.bin (weighted random, 12
-plies, no repeats within the match). Games are played sequentially
-with a fresh engine process per game. Results, a text log and a PGN
-are saved next to this script. Standard library only.
+hypotheses elo0/elo1 (default 0/+5). Openings are generated from
+book.bin (weighted random, 12 plies, no repeats within the match). Games
+are played sequentially with a fresh engine process per game. Results, a
+text log and a PGN are saved next to this script. Standard library only.
 """
 
 import math
@@ -728,12 +728,18 @@ class _LineQueue:
 class SPRT:
     """Wald SPRT on game outcomes for player 1 (the first selected engine).
 
-    H1: player 1 is at least +bound Elo; H0: at most -bound Elo.
+    H0: player 1 is elo0 Elo stronger than player 2; H1: it is elo1 Elo
+    stronger. The default 0/+5 asks "is this a gain?": a change worth +5 or
+    more passes, a change worth nothing fails (each with 1 error in 20), and
+    one in between can go either way.
     Trinomial W/D/L model with an auto-estimated draw rate.
     """
 
-    def __init__(self, elo_bound, alpha=0.05, beta=0.05, initial_draw_rate=0.30):
-        self.bound = float(elo_bound)
+    def __init__(self, elo0=0.0, elo1=5.0, alpha=0.05, beta=0.05, initial_draw_rate=0.30):
+        if not elo1 > elo0:
+            raise ValueError("SPRT needs elo1 > elo0")
+        self.elo0 = float(elo0)
+        self.elo1 = float(elo1)
         self.upper = math.log((1.0 - beta) / alpha)
         self.lower = -math.log((1.0 - alpha) / beta)
         self.llr = 0.0
@@ -781,8 +787,8 @@ class SPRT:
 
     def update(self, score_for_player1):
         """score: 1.0 win, 0.5 draw, 0.0 loss. Returns 'H1', 'H0' or None."""
-        p1 = self._probs(self._expected(+self.bound))
-        p0 = self._probs(self._expected(-self.bound))
+        p1 = self._probs(self._expected(self.elo1))
+        p0 = self._probs(self._expected(self.elo0))
         idx = 0 if score_for_player1 >= 1.0 else 2 if score_for_player1 <= 0.0 else 1
         self.llr += math.log(p1[idx] / p0[idx])
         if idx == 0:
@@ -1069,7 +1075,8 @@ def main():
         fmt_desc = f"nodes {nodes}/move"
 
     n_openings = ask_int("Number of openings (each = 2 games)", default=100, lo=1, hi=100000)
-    elo_bound = ask_int("SPRT Elo bound (symmetric, e.g. 5 means -5/+5)", default=5, lo=1, hi=100)
+    elo0 = ask_int("SPRT elo0 (Elo that should fail; 0 = no gain)", default=0, lo=-100, hi=100)
+    elo1 = ask_int("SPRT elo1 (Elo gain that should pass)", default=elo0 + 5, lo=elo0 + 1, hi=elo0 + 200)
 
     # Handshake-test both selected engines before generating openings.
     for path in {path1, path2}:
@@ -1100,9 +1107,9 @@ def main():
     log.write(f"match.py SPRT match {ts}\n")
     log.write(f"Engine 1 (White in odd games): {name1}\nEngine 2: {name2}\n")
     log.write(f"Threads {threads}, Hash {hash_mb} MB, format: {fmt_desc}, "
-              f"openings {n_openings} (2 games each, {OPENING_PLIES} plies), SPRT bound ±{elo_bound} Elo\n\n")
+              f"openings {n_openings} (2 games each, {OPENING_PLIES} plies), SPRT elo0 {elo0:+d} elo1 {elo1:+d}\n\n")
 
-    sprt = SPRT(elo_bound)
+    sprt = SPRT(elo0, elo1)
     total_games = n_openings * 2
     game_no = 0
     verdict = None
@@ -1140,11 +1147,13 @@ def main():
                       f"E1 {sprt.wins}W {sprt.draws}D {sprt.losses}L {sprt.score_pct():.1f}% "
                       f"Elo~{sprt.elo_estimate():+.0f} LLR {sprt.llr:.3f} [{sprt.lower:.2f},{sprt.upper:.2f}]")
                 if verdict == 'H1':
-                    print(f"SPRT ACCEPTED: engine 1 is at least +{elo_bound} Elo (LLR {sprt.llr:.3f} >= {sprt.upper:.3f})")
+                    print(f"SPRT ACCEPTED (H1): results favour {elo1:+d} Elo over {elo0:+d} for engine 1 "
+                          f"(LLR {sprt.llr:.3f} >= {sprt.upper:.3f})")
                     log.write(f"VERDICT: H1 accepted after {game_no} games (LLR {sprt.llr:.3f})\n")
                     break
                 if verdict == 'H0':
-                    print(f"SPRT REJECTED: engine 1 is at most -{elo_bound} Elo (LLR {sprt.llr:.3f} <= {sprt.lower:.3f})")
+                    print(f"SPRT REJECTED (H0): results favour {elo0:+d} Elo over {elo1:+d} for engine 1 "
+                          f"(LLR {sprt.llr:.3f} <= {sprt.lower:.3f})")
                     log.write(f"VERDICT: H0 accepted after {game_no} games (LLR {sprt.llr:.3f})\n")
                     break
             if verdict:
