@@ -1975,7 +1975,7 @@ namespace NNUE {
     }
     static void s19ApplyRowsNeonPrefetch(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                          const uint8_t* NN_RESTRICT add, int n, int dist) {
-        if (__builtin_expect(s19PrefetchLines == 2, 0))
+        if (__builtin_expect(s19PrefetchLines == 2, 1))
             s19ApplyRowsNeonImpl<true, true>(accs, rows, add, n, dist);
         else
             s19ApplyRowsNeonImpl<true, false>(accs, rows, add, n, dist);
