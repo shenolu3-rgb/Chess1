@@ -514,16 +514,29 @@ def load_book(path):
         key, mv, weight = struct.unpack_from('>QHH', data, off)
         if weight > 0:
             book.setdefault(key, []).append((mv, weight))
+
+    # Standard Polyglot books number squares a1=0..h8=63. Some tools write them
+    # rank-flipped (a8=0..h1=63); detect that from the start-position entries
+    # (from-squares 48..62 instead of 1..15) and normalize moves to standard
+    # encoding here, so book_move_to_legal() only handles one convention.
+    start_entries = book.get(STARTPOS_KEY)
+    if start_entries and ((start_entries[0][0] >> 6) & 63) >= 48:
+        flipped = {}
+        for key, entries in book.items():
+            flipped[key] = [((mv & 0x7000) | ((((mv >> 6) & 63) ^ 56) << 6)
+                             | ((mv & 63) ^ 56), weight)
+                            for mv, weight in entries]
+        book = flipped
     return book
 
 
 def book_move_to_legal(b, legal_by_uci, pg_move):
-    """Decode a Polyglot move (a8=0 squares) and return the matching legal
-    move tuple of this board, or None if it is not legal here."""
+    """Decode a standard Polyglot move (a1=0 squares) and return the matching
+    legal move tuple of this board, or None if it is not legal here."""
     promo_code = pg_move >> 12
     promo = {0: '', 1: 'n', 2: 'b', 3: 'r', 4: 'q'}.get(promo_code, '')
-    frm = ((pg_move >> 6) & 63) ^ 56
-    to = (pg_move & 63) ^ 56
+    frm = (pg_move >> 6) & 63
+    to = pg_move & 63
     # Polyglot encodes castling as a king move to its own rook's square (e1h1, e1a1, e8h8,
     # e8a8); translate to this board's king-destination squares (g1, c1, g8, c8).
     castle_to = {(4, 7): 6, (4, 0): 2, (60, 63): 62, (60, 56): 58}.get((frm, to))
@@ -997,7 +1010,7 @@ def main():
     book_path = os.path.join(SCRIPT_DIR, "book.bin")
     if not os.path.isfile(book_path):
         print(f"ERROR: book.bin not found in {SCRIPT_DIR}")
-        print("Place book.bin (converted Polyglot) next to match.py and the engine binaries.")
+        print("Place book.bin (Polyglot) next to match.py and the engine binaries.")
         return 1
     if polyglot_key(Board.startpos()) != STARTPOS_KEY:
         print("ERROR: internal Polyglot table self-test failed (startpos key mismatch).")

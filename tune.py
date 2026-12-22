@@ -301,6 +301,8 @@ def main():
                 eng_plus._send("ucinewgame")
                 eng_minus._send("ucinewgame")
                 result1, reason1, _ = match.play_game(eng_plus, eng_minus, opening, config)
+                eng_plus._send("ucinewgame")
+                eng_minus._send("ucinewgame")
                 result2, reason2, _ = match.play_game(eng_minus, eng_plus, opening, config)
                 if any(word in reason for reason in (reason1, reason2) for word in BAD_REASONS):
                     raise RuntimeError(f"bad game end: {reason1!r} / {reason2!r}")

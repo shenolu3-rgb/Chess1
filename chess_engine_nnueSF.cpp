@@ -50,6 +50,11 @@
 
 using namespace std;
 
+// Serializes complete output lines: the search thread prints info lines while the UCI
+// thread can print readyok at the same time, and unsynchronized insertions into
+// std::cout could otherwise interleave (or race) mid-line.
+static recursive_mutex coutMutex;
+
 // Opt-in sampling for sf19profile (build with PROFILE=1). Normal builds compile to empty scopes.
 // One 16-call batch per stride batches is timed, with a hashed phase per category/context/window;
 // unsampled calls only count. Batching keeps short-call branches predictable. Separate parent contexts
@@ -4289,6 +4294,7 @@ inline void ttEnsure() {
         static bool told = false;
         if (!told) {
             told = true;
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "info string Hash capped to " << cap << " MB (requested " << mb
                  << " MB, available " << available << " MB)" << endl;
         }
@@ -5199,6 +5205,44 @@ uint64_t computePolyglotHash(const Board& b) {
     return hash;
 }
 
+// Standard Polyglot books number squares a1=0..h8=63, the same as this engine. Some tools write
+// them rank-flipped (a8=0..h1=63); a book converted that way needs every square flipped (^56).
+// Which encoding book.bin uses is detected once from its start-position entries: at startpos a
+// standard book's from-squares are 1..15, a flipped book's are 48..62. A book with no
+// start-position entries is assumed standard.
+static bool bookFlipped = false;
+static bool bookFlippedKnown = false;
+static string bookFlippedPath;
+static long bookFlippedSize = -1;
+
+static bool detectBookFlipped(FILE* f, long numEntries, const string& path, long size) {
+    if (bookFlippedKnown && bookFlippedPath == path && bookFlippedSize == size) return bookFlipped;
+    bookFlipped = false;
+    static uint64_t startKey = 0;
+    if (!startKey) { Board sb; setupStartPosition(sb); startKey = computePolyglotHash(sb); }
+    long low = 0, high = numEntries - 1, firstMatch = -1;
+    while (low <= high) {
+        long mid = low + (high - low) / 2;
+        fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET);
+        PolyglotEntry entry;
+        if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
+        uint64_t key = BSWAP64(entry.key);
+        if (key < startKey) low = mid + 1;
+        else if (key > startKey) high = mid - 1;
+        else { firstMatch = mid; high = mid - 1; }
+    }
+    if (firstMatch >= 0) {
+        fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET);
+        PolyglotEntry entry;
+        if (fread(&entry, sizeof(PolyglotEntry), 1, f) == 1)
+            bookFlipped = (((BSWAP16(entry.move) >> 6) & 63) >= 48);
+    }
+    bookFlippedKnown = true;
+    bookFlippedPath = path;
+    bookFlippedSize = size;
+    return bookFlipped;
+}
+
 uint16_t getPolyglotMove(const Move& m) {
     int to = m.to;
     int from = m.from;
@@ -5217,23 +5261,24 @@ uint16_t getPolyglotMove(const Move& m) {
         if (m.piece == WK) { from = 4; to = 0; }
         else { from = 60; to = 56; }
     }
-    // Polyglot numbers squares a8=0..h1=63; this engine uses a1=0..h8=63, so flip the rank (^56).
-    // Without this, no move from a standard Polyglot book ever matches a legal move.
-    return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
+    if (bookFlipped) return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
+    return to | (from << 6) | (promo << 12);
 }
 
 Move probeBook(Board& b) {
     // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
     // then fall back to the current directory.
     FILE* f = nullptr;
-    if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
-    if (!f) f = fopen("book.bin", "rb");
+    string bookPath;
+    if (!execDir.empty()) { bookPath = execDir + "book.bin"; f = fopen(bookPath.c_str(), "rb"); }
+    if (!f) { bookPath = "book.bin"; f = fopen(bookPath.c_str(), "rb"); }
     if (!f) return NO_MOVE;
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     long numEntries = size / sizeof(PolyglotEntry);
     if (numEntries == 0) { fclose(f); return NO_MOVE; }
+    detectBookFlipped(f, numEntries, bookPath, size);
     
     uint64_t target = computePolyglotHash(b);
     
@@ -5545,6 +5590,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (uciMode) {
             vector<Move> pv;
             extractPV(board, globalBestMove, pv, 32);
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "info depth " << depth << " seldepth " << selDepth
                  << " score " << formatUciScore(reported(score))
                  << " nodes " << nodes;
@@ -5558,6 +5604,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
             cout << endl;
         } else {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "  info depth " << depth << " score " << formatScore(reported(score))
                  << " nodes " << nodes << " time " << elapsed << "ms" << endl;
         }
@@ -5787,7 +5834,7 @@ static vector<Move> tbRoot(Board& b, SearchStats& stats) {
     bool dtz = false;
     auto candidates = tbCandidates(b, true, dtz, stats.score);
     if (candidates.empty()) return {};
-    if (uciMode) cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl;
+    if (uciMode) { lock_guard<recursive_mutex> outLock(coutMutex); cout << "info string Syzygy root " << (dtz ? "DTZ" : "WDL (no DTZ)") << endl; }
     if (!dtz) {
         // WDL only: let the ordinary search break ties between eligible moves.
         vector<Move> moves;
@@ -5826,8 +5873,8 @@ Move runSearch(Board& board, long long timeMs, SearchStats& stats){
         stats.depth = max(1, stats.depth);
         stats.timeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
         stats.nps = stats.nodes * 1000.0 / max(1LL, stats.timeMs);
-        if (uciMode) cout << "info depth " << stats.depth << " score " << formatUciScore(stats.score) << " time " << stats.timeMs
-                          << " nodes " << stats.nodes << " tbhits " << tbHits.load() << " pv " << moveToStr(candidates.front()) << endl;
+        if (uciMode) { lock_guard<recursive_mutex> outLock(coutMutex); cout << "info depth " << stats.depth << " score " << formatUciScore(stats.score) << " time " << stats.timeMs
+                          << " nodes " << stats.nodes << " tbhits " << tbHits.load() << " pv " << moveToStr(candidates.front()) << endl; }
         return candidates.front();
     }
     const bool filtered = !candidates.empty();
@@ -6033,8 +6080,10 @@ void searchThreadFunc(Board board, long long budgetMs) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (uciMode) {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "bestmove " << moveToStr(best) << endl;
         } else {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "\nBook move played: " << moveToStr(best) << "\n";
             cout << "----------------------------------------\n";
         }
@@ -6131,6 +6180,7 @@ void uciLoop(string pending = "") {
             for (int i = 1; i < MAX_THREADS; ++i) workers[i].wait();
         }
         if (token == "uci") {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             cout << "id name Single-File C++ Chess Engine" << endl;
             cout << "id author You" << endl;
 #ifdef USE_SYZYGY
@@ -6155,9 +6205,11 @@ void uciLoop(string pending = "") {
             cout << "info string " << (NNUE::enabled ? "NNUE active: " + NNUE::loadedPath : "NNUE inactive: classical evaluation") << endl;
             cout << "uciok" << endl;
         } else if (token == "isready") {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             ttEnsure();
             cout << "readyok" << endl;
         } else if (token == "memcap") {
+            lock_guard<recursive_mutex> outLock(coutMutex);
             // Diagnostic only: reports what the Hash cap would do. Allocates nothing.
             const long long available = memAvailableMB();
             const int cap = hashCapMB(available);
