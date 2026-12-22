@@ -326,6 +326,30 @@ Bitboard BLACK_PASSED_MASK[64];
 
 int LMR_TABLE[64][256];
 
+// Tunable search constants, exposed as UCI spin options for SPSA tuning
+// (see tune.py). Defaults are the long-standing hand-set values; keep the
+// "option name ..." defaults in the UCI handshake in sync with these.
+int optLMRDiv100 = 225;        // LMR table divisor x100 (2.25)
+int optFutilityMargin = 120;   // futility pruning margin per depth
+int optRFPMargin = 120;        // reverse futility (static null-move) margin per depth
+int optNullMoveBase = 3;       // null-move reduction base R
+int optAspirationWindow = 30;  // initial aspiration window (cp)
+int optSeePruneCoeff = 90;     // SEE pruning threshold coeff (x depth)
+int optQuietSeeCoeff = 24;     // quiet SEE pruning coeff (x depth^2)
+int optHistPruneCoeff = 3500;  // history pruning threshold coeff (x depth)
+
+void buildLMRTable(){
+    const double div = optLMRDiv100 / 100.0;
+    for (int d=0; d<64; d++) {
+        for (int m=0; m<256; m++) {
+            LMR_TABLE[d][m] = 0;
+            if (d > 0 && m > 0) {
+                LMR_TABLE[d][m] = (int)(0.5 + log(d) * log(m) / div);
+            }
+        }
+    }
+}
+
 void initTables(){
     // Attacks
     int kdr[8]={1,1,-1,-1,2,2,-2,-2};
@@ -371,15 +395,8 @@ void initTables(){
         BLACK_PASSED_MASK[sq]=bm;
     }
     
-    // LMR Table
-    for (int d=0; d<64; d++) {
-        for (int m=0; m<256; m++) {
-            LMR_TABLE[d][m] = 0;
-            if (d > 0 && m > 0) {
-                LMR_TABLE[d][m] = (int)(0.5 + log(d) * log(m) / 2.25);
-            }
-        }
-    }
+    // LMR Table (built from optLMRDiv100; rebuilt when LMRDivisor changes)
+    buildLMRTable();
 }
 
 inline Bitboard slideAttack(int d, int sq, Bitboard occ){
@@ -994,6 +1011,7 @@ namespace NNUE {
             s19 = std::move(n);
             s19FinnyGeneration.fetch_add(1, std::memory_order_relaxed);
             delete renegade; renegade = nullptr;
+            delete net; net = nullptr;   // free the previous format's network too (no cross-format leak)
             isSf19 = true; isRenegade = false; loaded = true;
             loadedPath = path + (second ? " (split parts)" : "");
             accWidth = S19_L;
@@ -1012,6 +1030,7 @@ namespace NNUE {
             for (int i=0; i<8*2*RH; ++i)
                 if (n->outW[i] < -128 || n->outW[i] > 128) { simdSafe = false; break; }
             delete renegade; renegade = n; rSimdSafe = simdSafe;
+            delete net; net = nullptr;   // free the previous format's network too (no cross-format leak)
             s19.reset();
             isSf19 = false; isRenegade = true; loaded = true; loadedPath = path; accWidth = RH; updateEnabled();
             return true;
@@ -1048,7 +1067,9 @@ namespace NNUE {
         if (!ok) { delete n; err = "read error"; return false; }
         memcpy(psqtW, newPsqt, sizeof(psqtW));
         if (net) delete net;
-        net = n; buckets = nb; s19.reset(); isSf19 = false;
+        net = n; buckets = nb; s19.reset();
+        delete renegade; renegade = nullptr;   // free the previous format's network too (no cross-format leak)
+        isSf19 = false;
         isRenegade = false; loaded = true; loadedPath = path; accWidth = HIDDEN;
         updateEnabled();
         return true;
@@ -3501,6 +3522,9 @@ void makeNullMove(Board& b, NullUndo& u){
     if (hasLegalEnPassant(b)) h ^= zEP[fileOf(b.epSquare)];
     b.epSquare = -1;
     b.side = 1-b.side;
+    b.halfmoveClock++;   // a null move is a waiting halfmove: the 50-move clock, the rule50 TT key
+                         // and the repetition window inside the subtree must all see it counted
+                         // (the repetition floor still bars matches against pre-null positions)
     h ^= zSide;
     b.hash = h;
 }
@@ -3508,6 +3532,7 @@ void unmakeNullMove(Board& b, const NullUndo& u){
     Sf19Profile::Scope<Sf19Profile::MakeUnmake> profile;
     b.side = 1-b.side;
     b.epSquare = u.epSquare;
+    b.halfmoveClock--;
     b.hash = u.hash;
 }
 
@@ -4103,12 +4128,18 @@ static int mateDrive(const Board& b) {
     for (int strong = 0; strong < 2; ++strong) {
         const int weak = strong ^ 1;
         if (b.colorBB[weak] ^ b.pieceBB[6*weak + PT_KING]) continue;          // defender is not a bare king
+        if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own (checked first: it is the common case)
         const int q  = popcount(b.pieceBB[6*strong + PT_QUEEN]);
         const int r  = popcount(b.pieceBB[6*strong + PT_ROOK]);
-        const int nb = popcount(b.pieceBB[6*strong + PT_BISHOP]) + popcount(b.pieceBB[6*strong + PT_KNIGHT]);
-        const bool enough = q > 0 || r > 0 || (nb >= 2 && b.pieceBB[6*strong + PT_BISHOP]);
+        const Bitboard bishopsBB = b.pieceBB[6*strong + PT_BISHOP];
+        // K+B+N mates and K+B+B mates only with bishops on opposite colours; two same-colour
+        // bishops against a bare king are a dead draw (insufficientMaterial), not a win to steer for.
+        constexpr Bitboard darkSquares = 0xAA55AA55AA55AA55ULL;
+        const bool oppositeBishops = (bishopsBB & darkSquares) != 0 && (bishopsBB & ~darkSquares) != 0;
+        const bool enough = q > 0 || r > 0 ||
+                            (bishopsBB != 0 && b.pieceBB[6*strong + PT_KNIGHT] != 0) ||
+                            (popcount(bishopsBB) >= 2 && oppositeBishops);
         if (!enough) continue;                                               // K+N, K+B, K+N+N: not a forced win
-        if (b.pieceBB[6*strong + PT_PAWN]) continue;                          // a pawn is progress of its own
         const int sk = __builtin_ctzll(b.pieceBB[6*strong + PT_KING]);
         const int lk = __builtin_ctzll(b.pieceBB[6*weak   + PT_KING]);
         const int fileD = abs(fileOf(sk) - fileOf(lk)), rankD = abs(rankOf(sk) - rankOf(lk));
@@ -4489,13 +4520,13 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
         if (m == ttMove) scores[i]=2000000;
+        else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
         else if (m.captured!=EMPTY) {
             int mvvlva = baseValue[typeOf(m.captured)]*16 - baseValue[typeOf(m.piece)];
             // Winning/equal captures first; losing captures are tried after quiet moves.
             int chScore = capHist[(int)m.piece][(int)m.to][typeOf(m.captured)] / 16;
             scores[i] = seeGE(b, m, 0) ? 1000000 + mvvlva + chScore : -200000 + mvvlva + chScore;
         }
-        else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
         else if (m == killers[ply][0]) scores[i]=800000;
         else if (m == killers[ply][1]) scores[i]=790000;
         else if (counter.from != -1 && m == counter) scores[i]=780000;
@@ -4567,12 +4598,21 @@ static bool tbSearch(Board& b, int depth, int ply, bool inCheck, int& score) {
         score = -MATE_VALUE + ply;
         return true;
     }
+    // Cache under a rule-50-isolated key. ttKey() only differentiates the halfmove clock from
+    // 90 plies on, so storing under ttKey() would reuse a clock-0 TB verdict at any later clock
+    // < 90, where the 50-move deadline may already have made the win unattainable. With tbRule50
+    // on, tbSearch only runs at clock 0, so a dedicated key isolates the cache to that case.
+    const uint64_t tbKey = tbRule50 ? (b.hash ^ zRule50[0]) : ttKey(b);
+    if (tbRule50) {
+        const TTEntry cached = probeTT(tbKey);
+        if (cached.key == tbKey && cached.flag == TT_EXACT) { score = scoreFromTT(cached.score, ply); return true; }
+    }
     unsigned wdl = tbProbeWDL(b);
     if (wdl == TB_RESULT_FAILED) return false;
     tbHits.fetch_add(1, memory_order_relaxed);
     score = tbScore(wdl);
     // WDL is independent of root ply. Never invent a mate distance here.
-    storeTT(ttKey(b), MAX_SEARCH_DEPTH, score, TT_EXACT, NO_MOVE);
+    storeTT(tbKey, MAX_SEARCH_DEPTH, scoreToTT(score, ply), TT_EXACT, NO_MOVE);
     return true;
 }
 #else
@@ -4833,7 +4873,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
     // Static Null Move Pruning / Reverse Futility Pruning
     if (!inCheck && !pvNode && !hasExcluded && depth<=6 && ply>0 && abs(beta)<MATE_THRESHOLD) {
-        int margin = 120 * (depth - (improving ? 1 : 0));
+        int margin = optRFPMargin * (depth - (improving ? 1 : 0));
         if (eval - margin >= beta) return hasNonCheckMove(b) ? eval - margin : 0;
     }
 
@@ -4856,7 +4896,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         positionHistory.push_back(b.hash);
         size_t oldFloor = repetitionFloor;
         repetitionFloor = positionHistory.size() - 1; // a null move is not a legal game move
-        int R = 3 + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
+        int R = optNullMoveBase + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
         int nd = depth-1-R; if (nd<0) nd=0;
         int score = -negamax(b, nd, -beta, -beta+1, ply+1, false, !cutNode);
         repetitionFloor = oldFloor;
@@ -4934,17 +4974,17 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
 
         // Futility Pruning
         if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
-            if (eval + 120 * depth <= alpha) continue;
+            if (eval + optFutilityMargin * depth <= alpha) continue;
         }
 
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -90*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
 
         // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
         if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -24*depth*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optQuietSeeCoeff*depth*depth)) continue;
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
@@ -4966,7 +5006,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         // History pruning: at shallow depth in non-PV nodes, skip quiet moves with a very poor history record.
         if (!pvNode && !inCheck && isQuiet && depth<=4 && legalCount>0 && bestScore > -MATE_THRESHOLD) {
             int hs = history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
-            if (hs < -3500*depth) continue;
+            if (hs < -optHistPruneCoeff*depth) continue;
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
@@ -5259,7 +5299,9 @@ Move probeBook(Board& b) {
             if (r < sum) return c.first;
         }
     }
-    return candidates[0].first;
+    // Only zero-weight entries matched: a weight-0 book move is not playable, so fall through
+    // to search instead of forcing candidates[0].
+    return NO_MOVE;
 }
 
 
@@ -5470,7 +5512,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (depth<=2 || !isMain) {
             score = negamax(board, depth, -INF_SCORE, INF_SCORE, 0, true);
         } else {
-            int window = 30;
+            int window = optAspirationWindow;
             int alpha = prevScore-window, beta = prevScore+window;
             while (true) {
                 // A completed iteration must actually search the advertised depth.
@@ -5546,6 +5588,42 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     stats.timeMs = elapsed;
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
     stats.score = reported(prevScore);
+
+    // Stopped before the first iteration completed: fall back to the best fully searched root move
+    // of the partial iteration instead of the first pseudo-legal move in generation order.
+    if (globalBestMove.from < 0 && rootBestValid) globalBestMove = rootBestMove;
+
+    // No root move completed either (stop raced the very start of the search): use the table's
+    // best move for this position from an earlier search, if it is legal here.
+    if (globalBestMove.from < 0) {
+        const uint64_t key = ttKey(board);
+        const TTEntry e = probeTT(key);
+        if (e.key == key && e.best.from != -1) {
+            vector<Move> legal;
+            generateLegalMoves(board, legal);
+            for (const Move& lm : legal) if (lm == e.best) { globalBestMove = lm; break; }
+        }
+    }
+
+    // Still nothing (cold table and the stop landed before even one root move finished):
+    // choose the legal move with the best static evaluation after the move, rather than the
+    // first move in generation order. A handful of evaluations, so this stays prompt.
+    if (globalBestMove.from < 0) {
+        vector<Move> legal;
+        generateLegalMoves(board, legal);
+        int bestScore = -INF_SCORE;
+        for (const Move& lm : legal) {
+            if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), lm) == rootSearchMoves.end()) continue;
+            Undo u; makeMove(board, lm, u);
+            int s;
+            vector<Move> replies;
+            generateLegalMoves(board, replies);
+            if (replies.empty()) s = isInCheck(board, board.side) ? MATE_VALUE : 0;  // mate, or stalemate
+            else s = -evaluate(board);   // side to move has flipped after makeMove
+            unmakeMove(board, lm, u);
+            if (s > bestScore) { bestScore = s; globalBestMove = lm; }
+        }
+    }
 
     if (globalBestMove.from < 0) {
         MoveList ml; generateMoves(board, ml, false);
@@ -6042,11 +6120,15 @@ void uciLoop(string pending = "") {
         string token;
         ss >> token;
         // Search uses the TT, histories, network and positionHistory globally.
-        // Stop it before any command that mutates these shared objects.
+        // Stop it before any command that mutates these shared objects. Wait for the helper
+        // threads too, not just the main worker: they poll stopFlag and exit promptly, and
+        // until they are idle a command such as setoption EvalFile / SyzygyPath / Hash or
+        // ucinewgame could free or clear state they are still reading or writing.
         if (token == "position" || token == "ucinewgame" || token == "setoption" || token == "go") {
             stopFlag = true;
             ponderFlag = false;
             workers[0].wait();
+            for (int i = 1; i < MAX_THREADS; ++i) workers[i].wait();
         }
         if (token == "uci") {
             cout << "id name Single-File C++ Chess Engine" << endl;
@@ -6059,6 +6141,14 @@ void uciLoop(string pending = "") {
 #endif
             cout << "option name Hash type spin default " << TT_DEFAULT_MB << " min 1 max 4096" << endl;
             cout << "option name Threads type spin default " << DEFAULT_THREADS << " min 1 max " << MAX_THREADS << endl;
+            cout << "option name LMRDivisor type spin default " << optLMRDiv100 << " min 120 max 400" << endl;
+            cout << "option name FutilityMargin type spin default " << optFutilityMargin << " min 40 max 300" << endl;
+            cout << "option name RFPMargin type spin default " << optRFPMargin << " min 40 max 300" << endl;
+            cout << "option name NullMoveBase type spin default " << optNullMoveBase << " min 1 max 6" << endl;
+            cout << "option name AspirationWindow type spin default " << optAspirationWindow << " min 5 max 100" << endl;
+            cout << "option name SeePruneCoeff type spin default " << optSeePruneCoeff << " min 0 max 300" << endl;
+            cout << "option name QuietSeeCoeff type spin default " << optQuietSeeCoeff << " min 0 max 80" << endl;
+            cout << "option name HistPruneCoeff type spin default " << optHistPruneCoeff << " min 500 max 8000" << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6136,6 +6226,26 @@ void uciLoop(string pending = "") {
                 }
                 searchThreads = n;
                 cout << "info string Threads set to " << n << endl;
+            } else if (name == "LMRDivisor" || name == "FutilityMargin" || name == "RFPMargin" ||
+                       name == "NullMoveBase" || name == "AspirationWindow" || name == "SeePruneCoeff" ||
+                       name == "QuietSeeCoeff" || name == "HistPruneCoeff") {
+                // SPSA-tunable search constants (see tune.py). Applied immediately;
+                // LMRDivisor also rebuilds the reduction table.
+                int* target = nullptr;
+                int lo = 0, hi = 0;
+                if (name == "LMRDivisor")            { target = &optLMRDiv100;        lo = 120; hi = 400; }
+                else if (name == "FutilityMargin")   { target = &optFutilityMargin;   lo = 40;  hi = 300; }
+                else if (name == "RFPMargin")        { target = &optRFPMargin;        lo = 40;  hi = 300; }
+                else if (name == "NullMoveBase")     { target = &optNullMoveBase;     lo = 1;   hi = 6; }
+                else if (name == "AspirationWindow") { target = &optAspirationWindow; lo = 5;   hi = 100; }
+                else if (name == "SeePruneCoeff")    { target = &optSeePruneCoeff;    lo = 0;   hi = 300; }
+                else if (name == "QuietSeeCoeff")    { target = &optQuietSeeCoeff;    lo = 0;   hi = 80; }
+                else                                 { target = &optHistPruneCoeff;   lo = 500; hi = 8000; }
+                try {
+                    *target = clamp(stoi(value), lo, hi);
+                    if (name == "LMRDivisor") buildLMRTable();
+                    cout << "info string " << name << " set to " << *target << endl;
+                } catch (...) { cout << "info string Invalid " << name << endl; }
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {

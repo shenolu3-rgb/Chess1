@@ -466,16 +466,35 @@ def polyglot_key(b):
     return h
 
 
+def repetition_key(b):
+    """Position identity for threefold-repetition adjudication (FIDE: same legal moves).
+
+    Unlike the Polyglot book key, an en-passant target only counts when a legal en-passant
+    capture actually exists; with a pinned pawn the ep capture is illegal, so the position
+    is identical to the same board with no ep target.
+    """
+    if b.ep is None:
+        return polyglot_key(b)
+    for mv in legal_moves(b):
+        if mv[1] == b.ep and b.sq[mv[0]].upper() == 'P' and (mv[0] & 7) != (b.ep & 7):
+            return polyglot_key(b)   # a legal ep capture exists: ep square is part of the identity
+    nb = b.copy()
+    nb.ep = None
+    return polyglot_key(nb)
+
+
 def insufficient_material(b):
     pieces = [(sq, pc) for sq, pc in enumerate(b.sq) if pc and pc.upper() != 'K']
     if not pieces:
         return True
     if len(pieces) == 1:
         return pieces[0][1].upper() in ('B', 'N')
-    if len(pieces) == 2:
-        (s1, p1), (s2, p2) = pieces
-        if p1.upper() == 'B' and p2.upper() == 'B' and p1.isupper() != p2.isupper():
-            return ((s1 & 7) + (s1 >> 3)) % 2 == ((s2 & 7) + (s2 >> 3)) % 2
+    # Bishops only (either side), all on the same colour: no mate is possible.
+    # This covers K+B vs K+B on one colour and same-colour K+B+B vs K.
+    if all(pc.upper() == 'B' for _, pc in pieces):
+        colours = {((sq & 7) + (sq >> 3)) % 2 for sq, _ in pieces}
+        if len(colours) == 1:
+            return True
     return False
 
 
@@ -505,6 +524,11 @@ def book_move_to_legal(b, legal_by_uci, pg_move):
     promo = {0: '', 1: 'n', 2: 'b', 3: 'r', 4: 'q'}.get(promo_code, '')
     frm = ((pg_move >> 6) & 63) ^ 56
     to = (pg_move & 63) ^ 56
+    # Polyglot encodes castling as a king move to its own rook's square (e1h1, e1a1, e8h8,
+    # e8a8); translate to this board's king-destination squares (g1, c1, g8, c8).
+    castle_to = {(4, 7): 6, (4, 0): 2, (60, 63): 62, (60, 56): 58}.get((frm, to))
+    if castle_to is not None:
+        to = castle_to
     return legal_by_uci.get(sq_name(frm) + sq_name(to) + promo)
 
 
@@ -709,14 +733,37 @@ class SPRT:
         return 1.0 / (1.0 + 10.0 ** (-elo_diff / 400.0))
 
     def _probs(self, expected_score):
+        # Trinomial model that preserves the logistic expected score exactly and the draw rate
+        # at equality (expected_score == 0.5), without ever producing a non-positive probability.
+        # The old linear pw = E - d/2 went negative for high draw rates / wide Elo bounds, and
+        # the 1e-6 clamp then let a single game jump LLR by ~12.4 (past the +-2.944 bounds).
+        # Decisive odds are amplified instead: with r = E/(1-E) and t = r ** (1/(1-d)),
+        # pw = t(2E-1)/(t-1), pl = pw/t, pd = 2(E-pw). At d=0 this is exactly (E, 0, 1-E);
+        # a 1e-12 floor only guards log(0) if a draw occurs at d=0.
         d = min(max(self.draw_rate, 0.0), 0.9)
-        pw = expected_score - d / 2.0
-        pl = (1.0 - expected_score) - d / 2.0
-        pw = max(pw, 1e-6)
-        pl = max(pl, 1e-6)
-        pd = max(1.0 - pw - pl, 1e-6)
-        total = pw + pd + pl
-        return pw / total, pd / total, pl / total
+        e = min(max(expected_score, 1e-12), 1.0 - 1e-12)
+        if e < 0.5:
+            pw, pd, pl = self._probs_for(1.0 - e, d)   # symmetric: swap win/loss roles
+            pw, pl = pl, pw
+        else:
+            pw, pd, pl = self._probs_for(e, d)
+        probs = [max(pw, 1e-12), max(pd, 1e-12), max(pl, 1e-12)]
+        total = sum(probs)
+        return probs[0] / total, probs[1] / total, probs[2] / total
+
+    @staticmethod
+    def _probs_for(e, d):
+        # e >= 0.5
+        if e == 0.5:
+            return (1.0 - d) / 2.0, d, (1.0 - d) / 2.0
+        if d <= 0.0:
+            return e, 0.0, 1.0 - e
+        r = e / (1.0 - e)
+        t = r ** (1.0 / (1.0 - d))
+        pw = t * (2.0 * e - 1.0) / (t - 1.0)
+        pl = pw / t
+        pd = 2.0 * (e - pw)
+        return pw, pd, pl
 
     def update(self, score_for_player1):
         """score: 1.0 win, 0.5 draw, 0.0 loss. Returns 'H1', 'H0' or None."""
@@ -782,7 +829,7 @@ def play_game(white_engine, black_engine, opening_moves, config):
     engines = {'w': white_engine, 'b': black_engine}
     board = Board.startpos()
     san_moves = []
-    key_counts = Counter({polyglot_key(board): 1})
+    key_counts = Counter({repetition_key(board): 1})
     # Apply the opening, recording SAN and repetition keys.
     for uci in opening_moves:
         legal = legal_moves(board)
@@ -792,7 +839,7 @@ def play_game(white_engine, black_engine, opening_moves, config):
             raise RuntimeError(f"internal error: opening move {uci} not legal in {board.to_fen()}")
         san_moves.append(make_san(board, mv, legal))
         board = apply_move(board, mv)
-        key_counts[polyglot_key(board)] += 1
+        key_counts[repetition_key(board)] += 1
 
     clocks = None
     if config['kind'] == 'clock':
@@ -831,7 +878,7 @@ def play_game(white_engine, black_engine, opening_moves, config):
         san_moves.append(make_san(board, mv, legal))
         board = apply_move(board, mv)
         move_list.append(uci_of(mv))
-        key = polyglot_key(board)
+        key = repetition_key(board)
         key_counts[key] += 1
         # Terminal checks after the move (mate takes precedence over 50-move).
         opp_legal = legal_moves(board)
