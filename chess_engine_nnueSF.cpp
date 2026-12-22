@@ -3638,7 +3638,8 @@ namespace NNUE {
             const int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
             const uint16x8_t p0 = vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0));
             const uint16x8_t p1 = vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1));
-            vst1q_u8(out + j, vshrn_high_n_u16(vshrn_n_u16(p0, 9), p1, 9));
+            // ARMv8 SHRN immediate range is [1, 8]: extract top byte (>> 8), then >> 1 across 16 lanes.
+            vst1q_u8(out + j, vshrq_n_u8(vshrn_high_n_u16(vshrn_n_u16(p0, 8), p1, 8), 1));
         }
     }
 #endif
