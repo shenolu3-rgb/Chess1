@@ -269,28 +269,55 @@ static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
 }
 
 struct Board {
-    Bitboard pieceBB[12];
-    Bitboard colorBB[2];
-    Bitboard allBB;
-    int mailbox[64];
-    int side;
-    int castleRights;
-    int epSquare;
-    int halfmoveClock;
-    int fullmoveNumber;
-    uint64_t hash;
+    Bitboard pieceBB[12]{};
+    Bitboard colorBB[2]{};
+    Bitboard allBB = 0;
+    int mailbox[64]{};
+    int side = 0;
+    int castleRights = 0;
+    int epSquare = 0;
+    int halfmoveClock = 0;
+    int fullmoveNumber = 0;
+    uint64_t hash = 0;
     // Lazy NNUE update: inside the search a move only RECORDS what changed (nnPend); the accumulators are
     // brought up to date the first time they are needed (flush). Moves that get pruned never pay for it.
     struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
-    alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
+    mutable int16_t (*nnAcc)[NN_H] = nnAccBuf;    // points at nnAccBuf or active Undo ply slot
+    alignas(16) mutable int16_t nnAccBuf[2][NN_H]{}; // embedded NNUE accumulators (fallback / root slot)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
     Move nnS19Move{};                         // pending SF19 move; its pre-position is recovered only at flush
     bool nnLazy = false;                         // true only while searchRoot runs on this board
+
+    Board() = default;
+    Board(const Board& o) { copyFrom(o); }
+    Board& operator=(const Board& o) { if (this != &o) copyFrom(o); return *this; }
+    void copyFrom(const Board& o) {
+        memcpy(pieceBB, o.pieceBB, sizeof(pieceBB));
+        memcpy(colorBB, o.colorBB, sizeof(colorBB));
+        allBB = o.allBB;
+        memcpy(mailbox, o.mailbox, sizeof(mailbox));
+        side = o.side;
+        castleRights = o.castleRights;
+        epSquare = o.epSquare;
+        halfmoveClock = o.halfmoveClock;
+        fullmoveNumber = o.fullmoveNumber;
+        hash = o.hash;
+        nnAcc = nnAccBuf;
+        memcpy(nnAccBuf, o.nnAcc, sizeof(nnAccBuf));
+        memcpy(nnPsqt, o.nnPsqt, sizeof(nnPsqt));
+        nnPend = o.nnPend;
+        nnPend.save = nullptr;
+        nnPend.savePsqt = nullptr;
+        nnPend.valid = false;
+        nnS19Move = o.nnS19Move;
+        nnLazy = o.nnLazy;
+    }
 };
 
 struct Undo {
-    alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators (restored by unmakeMove instead of recomputing)
+    alignas(16) int16_t nnAcc[2][NN_H];   // ply-indexed NNUE accumulator slot (activated via Board::nnAcc pointer)
+    int16_t (*prevAcc)[NN_H] = nullptr;   // parent accumulator slot restored by unmakeMove with zero copy
     int64_t nnPsqt[2];
     int castleRights;
     int epSquare;
@@ -2117,7 +2144,7 @@ namespace NNUE {
         return b.mailbox[sq];
     }
     // Apply the difference between the position before the move and the board as it now stands.
-    static void s19ApplyMove(const Board& b, const Move& m) {
+    static void s19ApplyMove(const Board& b, const Move& m, const int16_t (*prevAcc)[NN_H] = nullptr) {
         Sf19Profile::Scope<Sf19Profile::IncrementalUpdate> profile;
         ++s19StatMoves;
         const int side = colorOf(m.piece);  // independent of null moves that may intervene before flush
@@ -2222,6 +2249,13 @@ namespace NNUE {
         // throw it away and rebuild instead of applying a partial update.
         assert(!overfull && "row batch overflow in the incremental SF19 update");
         if (overfull) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+        // Ply-stack update: copy the untouched parent slot into this ply's slot only for
+        // non-refreshed perspectives, after issuing row prefetches so the copy hides behind DRAM
+        // latency. Full refreshes already wrote straight into b.nnAcc[p] with zero copy.
+        if (prevAcc) {
+            for (int p = 0; p < 2; ++p)
+                if (!full[p]) memcpy(b.nnAcc[p], prevAcc[p], (size_t)S19_L * sizeof(int16_t));
+        }
         // If perspective 1 refreshed after perspective 0's rows were collected, repeat those hints:
         // a refresh can evict them. If perspective 0 refreshed first, the other hints are still fresh.
         const int prefetched = s19PrefetchEarly && !(full[1] && n) ? n : 0;
@@ -3518,16 +3552,21 @@ namespace NNUE {
         }
     }
 
-    // Apply the recorded-but-not-yet-applied move. The old accumulators are first copied into the Undo of that
-    // move, so that unmakeMove can restore them.
+    // Apply the recorded-but-not-yet-applied move directly into this ply's Undo accumulator slot
+    // (q.save), leaving the parent slot untouched so unmakeMove restores it with a pointer store.
     inline void flush(const Board& b) {
         Board::NNPend& q = b.nnPend;
         if (!q.valid) return;
-        nnSaveAcc(b, q.save);
+        const int16_t (*prev)[NN_H] = b.nnAcc;
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
-        if (isSf19) s19ApplyMove(b, b.nnS19Move);
-        else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        b.nnAcc = q.save;
         q.valid = false;
+        if (isSf19) {
+            s19ApplyMove(b, b.nnS19Move, prev);
+        } else {
+            for (int p = 0; p < 2; ++p) memcpy(b.nnAcc[p], prev[p], nnAccBytes());
+            applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        }
     }
 
     // Rebuild the accumulators of a board from scratch (after setting up a position, or after enabling NNUE).
@@ -3725,7 +3764,12 @@ void makeMove(Board& b, const Move& m, Undo& u){
     const bool s19 = NNUE::enabled && NNUE::isSf19;
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
-        else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+        u.prevAcc = b.nnAcc;                                   // remember parent accumulator slot for O(1) unmake
+        if (!b.nnLazy) {
+            memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt));
+            b.nnAcc = u.nnAcc;                                 // activate child slot; SF19 copies only non-refreshed sides
+            if (!s19) nnLoadAcc(b, u.prevAcc);
+        }
     }
     // Same trick as the other networks: a search move that may never be evaluated only records
     // itself. The pre-position and threat diff are reconstructed in flush() when actually needed.
@@ -3799,7 +3843,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     updateOccupancies(b);
     if (hasLegalEnPassant(b)) h ^= zEP[fileOf(newEP)];
     b.hash = h;
-    if (s19 && !b.nnLazy) NNUE::s19ApplyMove(b, m);
+    if (s19 && !b.nnLazy) NNUE::s19ApplyMove(b, m, u.prevAcc);
 }
 
 void unmakeMove(Board& b, const Move& m, const Undo& u){
@@ -3829,8 +3873,8 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.fullmoveNumber = u.fullmoveNumber;
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
-        if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+        if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: b.nnAcc still points at parent slot
+        else { b.nnAcc = u.prevAcc; memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
     }
     updateOccupancies(b);
 }
