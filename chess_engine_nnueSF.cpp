@@ -2321,9 +2321,15 @@ namespace NNUE {
         // its bucket or changed orientation, and the material block (which selects the psq slab)
         // must be the same.
         bool full[2];
-        for (int p = 0; p < 2; ++p)
-            full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
-                      s19Block(posBefore.bb, p) != s19Block(b.pieceBB, p);
+        int blockBefore[2] = {0, 0};
+        for (int p = 0; p < 2; ++p) {
+            if (s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p])) {
+                full[p] = true;
+            } else {
+                blockBefore[p] = s19Block(posBefore.bb, p);
+                full[p] = blockBefore[p] != s19Block(b.pieceBB, p);
+            }
+        }
 
         // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
         // exactly what a threat index is made of) in one sort per side, and only the keys that
@@ -2336,8 +2342,11 @@ namespace NNUE {
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
             int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
-            for (int i = 0; i < k; ++i)
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
+            for (int i = 0; i < k; ++i) {
+                const int to = tuples[i].to;
+                const int pc = (dirty & sqBB(to)) ? s19PieceBefore(b, m, to) : b.mailbox[to];
+                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pc));
+            }
             k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
@@ -2361,7 +2370,7 @@ namespace NNUE {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
-            const int block = s19Block(posBefore.bb, p);
+            const int block = blockBefore[p];
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
             };
@@ -2581,14 +2590,35 @@ namespace NNUE {
         const int pawns = popcount(pawnsBB);
         const int pieces = popcount(b.allBB);
         const int queensidePawns = popcount(pawnsBB & 0x0F0F0F0F0F0F0F0FULL);
-        const int queens[2] = {popcount(b.pieceBB[WQ]), popcount(b.pieceBB[BQ])};
-        const int officers[2] = {
-            popcount(b.pieceBB[WN] | b.pieceBB[WB] | b.pieceBB[WR] | b.pieceBB[WQ]),
-            popcount(b.pieceBB[BN] | b.pieceBB[BB] | b.pieceBB[BR] | b.pieceBB[BQ])};
+        const Bitboard ow = b.pieceBB[WN] | b.pieceBB[WB] | b.pieceBB[WR] | b.pieceBB[WQ];
+        const Bitboard ob = b.pieceBB[BN] | b.pieceBB[BB] | b.pieceBB[BR] | b.pieceBB[BQ];
+        const bool qSide = b.pieceBB[b.side == WHITE ? WQ : BQ] != 0;
+        const bool qOpp  = b.pieceBB[b.side == WHITE ? BQ : WQ] != 0;
         const int band = (pieces - 1) / 4;
-        const int qs = 2 * (queens[b.side] != 0) + (queens[1 - b.side] != 0);
+        const int qs = 2 * qSide + qOpp;
         const int layout = pawns == 0 ? 2 : ((queensidePawns && pawns - queensidePawns) ? 0 : 1);
-        const int many = (officers[0] > officers[1] ? officers[0] : officers[1]) >= 2;
+        const int many = ((ow & (ow - 1)) != 0) || ((ob & (ob - 1)) != 0);
+        return ((band * 4 + qs) * 3 + layout) * 2 + many;
+    }
+    // Shared popcounts for s19RawOutput + s19ToCp: 7 popcounts instead of 12.
+    static inline int s19RawStackAndMaterial(const Board& b, int& mat) {
+        const Bitboard pawnsBB = b.pieceBB[WP] | b.pieceBB[BP];
+        const Bitboard wq = b.pieceBB[WQ], bq = b.pieceBB[BQ];
+        const Bitboard wrb = b.pieceBB[WR] | b.pieceBB[BR];
+        const Bitboard minorsBB = b.pieceBB[WN] | b.pieceBB[BN] | b.pieceBB[WB] | b.pieceBB[BB];
+        const int pawns = popcount(pawnsBB);
+        const int queensidePawns = popcount(pawnsBB & 0x0F0F0F0F0F0F0F0FULL);
+        const int qW = popcount(wq), qB = popcount(bq);
+        const int rooks = popcount(wrb);
+        const int minors = popcount(minorsBB);
+        const int pieces = popcount(b.allBB);
+        mat = pawns + 3 * minors + 5 * rooks + 9 * (qW + qB);
+        const Bitboard ow = b.pieceBB[WN] | b.pieceBB[WB] | b.pieceBB[WR] | wq;
+        const Bitboard ob = b.pieceBB[BN] | b.pieceBB[BB] | b.pieceBB[BR] | bq;
+        const int band = (pieces - 1) / 4;
+        const int qs = 2 * ((b.side == WHITE ? qW : qB) != 0) + ((b.side == WHITE ? qB : qW) != 0);
+        const int layout = pawns == 0 ? 2 : ((queensidePawns && pawns - queensidePawns) ? 0 : 1);
+        const int many = ((ow & (ow - 1)) != 0) || ((ob & (ob - 1)) != 0);
         return ((band * 4 + qs) * 3 + layout) * 2 + many;
     }
     // Dense layers: int8 weights times uint8 activations. The activations are at most 127, so
@@ -3665,7 +3695,7 @@ namespace NNUE {
     }
 
     // The two perspectives' accumulators -> Stockfish's internal units.
-    static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1) {
+    static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1, int* outMat = nullptr) {
         // The transformed feature vector is ordered side-to-move first, so the two halves of the
         // accumulator have to follow the side to move, not the colour indexing used for features.
         const int16_t* accs[2] = {b.side == WHITE ? acc0 : acc1, b.side == WHITE ? acc1 : acc0};
@@ -3681,7 +3711,8 @@ namespace NNUE {
 #endif
             { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
         }
-        const int stack = s19->layerStack[s19RawStack(b)];
+        const int rawStack = outMat ? s19RawStackAndMaterial(b, *outMat) : s19RawStack(b);
+        const int stack = s19->layerStack[rawStack];
         const S19Stack* st = &s19->stacks[stack];
         const S19HotStack* hst = &s19->hotStacks[stack];
         const int8_t* packed = s19->fc0SparseW ? s19->fc0SparseW + (size_t)stack * S19_L2 * S19_L : nullptr;
@@ -3692,42 +3723,36 @@ namespace NNUE {
             Sf19Profile::Scope<Sf19Profile::Fc0> profile;
             s19Fc0All(st->fc0w, packed, x, hst->fc0b, l0);
         }
-        uint8_t sq0[S19_L2], cl0[S19_L2];
+        alignas(64) uint8_t in2[2 * S19_L2 + 2 * S19_L3];
         for (int i = 0; i < S19_L2; ++i) {
             const int64_t s = ((int64_t)l0[i] * l0[i]) >> (2 * 7 + 7);    // squared clipped ReLU
-            sq0[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
+            in2[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
             const int c = l0[i] >> 7;
-            cl0[i] = (uint8_t)(c < 0 ? 0 : (c > 127 ? 127 : c));          // clipped ReLU
+            in2[S19_L2 + i] = (uint8_t)(c < 0 ? 0 : (c > 127 ? 127 : c)); // clipped ReLU
         }
-        uint8_t in1[2 * S19_L2];
-        for (int i = 0; i < S19_L2; ++i) { in1[i] = sq0[i]; in1[S19_L2 + i] = cl0[i]; }
 
         int32_t l1[S19_L3];
         {
             Sf19Profile::Scope<Sf19Profile::Fc1> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (s19HasVNNI())
-                s19Fc1AllVNNI(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1AllVNNI(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else if (s19HasAvx2())
-                s19Fc1AllAVX2(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1AllAVX2(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
-            else if (s19UseNeon()) s19DotAllNeon(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+            if (s19HasDotprod()) s19DotAllDotprod(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+            else if (s19UseNeon()) s19DotAllNeon(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #endif
-            s19DotAllPortable(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+            s19DotAllPortable(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
         }
-        uint8_t sq1[S19_L3], cl1[S19_L3];
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
-            sq1[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
+            in2[2 * S19_L2 + i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
             const int c = l1[i] >> 6;
-            cl1[i] = (uint8_t)(c < 0 ? 0 : (c > 127 ? 127 : c));
+            in2[2 * S19_L2 + S19_L3 + i] = (uint8_t)(c < 0 ? 0 : (c > 127 ? 127 : c));
         }
-        uint8_t in2[2 * S19_L2 + 2 * S19_L3];
-        for (int i = 0; i < S19_L2; ++i) { in2[i] = sq0[i]; in2[S19_L2 + i] = cl0[i]; }
-        for (int i = 0; i < S19_L3; ++i) { in2[2 * S19_L2 + i] = sq1[i]; in2[2 * S19_L2 + S19_L3 + i] = cl1[i]; }
 
         int32_t fc2 = hst->fc2b;
         {
@@ -3757,29 +3782,35 @@ namespace NNUE {
         return (int)(((int64_t)fwdOut * multiplier) / denominator);
     }
     // Internal units -> the engine's centipawns.
-    static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
+    static inline int s19ToCpFromMat(int value, int matIdx) {
         // The weights below add up to at most 78 for the starting material, but a promotion adds a
         // piece without removing a pawn's worth of weight (a third queen is +9), which would index
         // past the table. Stockfish clamps the material count to 78 before this fit, so clamp too.
-        const int matIdx = s19Material(mb, pbb);
         const int32_t scale = s19CpScale[matIdx < 17 ? 17 : (matIdx > 78 ? 78 : matIdx)];
         const int64_t v = (int64_t)value * scale;
         // Division truncates toward zero, unlike a signed right shift.
         return (int)((v + (v >= 0 ? 32768 : -32768)) / 65536);
     }
-    static int s19EvaluateInternal(const Board& b) {  // from scratch, in Stockfish's internal units
+    static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
+        return s19ToCpFromMat(value, s19Material(mb, pbb));
+    }
+    static int s19EvaluateInternal(const Board& b, int* outMat = nullptr) {  // from scratch, in Stockfish's internal units
         int16_t a0[S19_L], a1[S19_L];
         s19RefreshFullInto(b, WHITE, a0);
         s19RefreshFullInto(b, BLACK, a1);
-        return s19RawOutput(b, a0, a1);
+        return s19RawOutput(b, a0, a1, outMat);
     }
     static int s19Evaluate(const Board& b) {          // from scratch, in the engine's centipawns
         ++s19StatEvalFull;
-        return s19ToCp(s19EvaluateInternal(b), b.mailbox, b.pieceBB);
+        int mat = 0;
+        const int raw = s19EvaluateInternal(b, &mat);
+        return s19ToCpFromMat(raw, mat);
     }
     static inline int s19EvaluateIncremental(const Board& b) {
         ++s19StatEval;
-        return s19ToCp(s19RawOutput(b, b.nnAcc[0], b.nnAcc[1]), b.mailbox, b.pieceBB);
+        int mat = 0;
+        const int raw = s19RawOutput(b, b.nnAcc[0], b.nnAcc[1], &mat);
+        return s19ToCpFromMat(raw, mat);
     }
 
     // Add / remove one piece in both accumulators (int16 is safe: |value| <= 32*255+bias << 32767).
