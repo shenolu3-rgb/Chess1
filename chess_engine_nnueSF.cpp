@@ -350,6 +350,108 @@ void buildLMRTable(){
     }
 }
 
+// ============================================================================
+// Sliding attacks (magic bitboards)
+// ============================================================================
+// Walks one ray up to the first blocker. Only used to build the tables below.
+inline Bitboard slideAttack(int d, int sq, Bitboard occ){
+    Bitboard ray = RAY[d][sq];
+    Bitboard blockers = ray & occ;
+    if (blockers) {
+        int bsq = RAY_POS[d] ? bsf(blockers) : bsr(blockers);
+        ray &= ~RAY[d][bsq];
+    }
+    return ray;
+}
+
+// The blockers on a slider's lines, edge squares excluded, are hashed by a multiply and a shift
+// into a precomputed attack set.
+struct Magic {
+    Bitboard mask, magic;
+    const Bitboard* attacks;   // this square's part of sliderTable
+    int shift;
+    inline size_t index(Bitboard occ) const { return (size_t)(((occ & mask) * magic) >> shift); }
+};
+static Magic rookMagics[64], bishopMagics[64];
+static Bitboard sliderTable[102400 + 5248];   // one entry per blocker subset (rooks + bishops), 840 KB
+
+// Multipliers that index every blocker subset without a harmful collision.
+static const Bitboard ROOK_MAGIC[64] = {
+    0x1080004008801020ULL, 0x0840092002C03000ULL, 0x1900200010400900ULL, 0x0880100008000480ULL,
+    0x4200100420080200ULL, 0x8100020100080400ULL, 0x0200040110886200ULL, 0x0200008040220411ULL,
+    0x0404800084400220ULL, 0x0000401000402000ULL, 0x0086001081220440ULL, 0x0408800800100280ULL,
+    0x000A001201040820ULL, 0x8848800200840080ULL, 0x4001000100040200ULL, 0x0442000102105084ULL,
+    0x9080010020804100ULL, 0x0040404000201009ULL, 0x0000808010002009ULL, 0x2200090021D00100ULL,
+    0x0008008008040080ULL, 0x0004004002010040ULL, 0x0011040008015042ULL, 0x00000A0001768104ULL,
+    0x0000800080204009ULL, 0x2010004140002001ULL, 0x9800200280100080ULL, 0x1000100080080080ULL,
+    0x0442000A00049020ULL, 0x2100040080020080ULL, 0x0800120400900148ULL, 0x0010040A00128541ULL,
+    0x2800804000800030ULL, 0x1010002000400041ULL, 0x4000200011004100ULL, 0x0610008410800800ULL,
+    0x0400802402800800ULL, 0xC100020080800400ULL, 0x0002000802000401ULL, 0x0182085882000401ULL,
+    0x0220204000808000ULL, 0x2860100040024022ULL, 0x0001002004110040ULL, 0x99101042000A0020ULL,
+    0x0004080004008080ULL, 0x0010040002008080ULL, 0x2012004881020004ULL, 0x8300842444820011ULL,
+    0x0088403882010200ULL, 0x0820400080210100ULL, 0x0110910040A00300ULL, 0x0801100280080480ULL,
+    0x0242009008200600ULL, 0x1002000489500200ULL, 0x0040800200010080ULL, 0x0091800041000080ULL,
+    0x0000209300488001ULL, 0x04C1002414824001ULL, 0x020020000B001041ULL, 0x7000100004200901ULL,
+    0x8002002004100802ULL, 0x30010002084C0007ULL, 0x0888221800813004ULL, 0x4000002840840112ULL
+};
+static const Bitboard BISHOP_MAGIC[64] = {
+    0x1010900200902200ULL, 0x0260046086204080ULL, 0x0804087081012C80ULL, 0x0008208A240A1084ULL,
+    0x0004042080020020ULL, 0x8019100210008080ULL, 0x0400480444212004ULL, 0xA200240C02882800ULL,
+    0xA0A0042008410102ULL, 0x064A08010802004AULL, 0x0008080204322440ULL, 0x0031280600400200ULL,
+    0x0000240504100C00ULL, 0x1404020804040400ULL, 0x39A0042104022012ULL, 0x0000802092101005ULL,
+    0x0010602420021C44ULL, 0x2020000802841044ULL, 0x15C0800802031022ULL, 0x0084000804240800ULL,
+    0x0013002820080001ULL, 0x050102008080C008ULL, 0x8040882062082000ULL, 0x5001840044208810ULL,
+    0x0002400110108201ULL, 0x0110080022424421ULL, 0x0800A60410040844ULL, 0x1144040080410200ULL,
+    0x0106001002005001ULL, 0x1811050012048080ULL, 0x80020C0800410800ULL, 0x8001204011040880ULL,
+    0x048484404A200284ULL, 0x0000901004040480ULL, 0x5224004800210204ULL, 0x05A6008020020201ULL,
+    0x0010220200002008ULL, 0x0632080201404044ULL, 0x100801004C010818ULL, 0x0011012601A10444ULL,
+    0x0004112441071021ULL, 0x8812021004060314ULL, 0x0000082690000801ULL, 0xC000020212000400ULL,
+    0x0000084104002442ULL, 0x0081100101100200ULL, 0x7288816102018404ULL, 0x9408008C0048208AULL,
+    0x08040C0208440200ULL, 0x0000440088080400ULL, 0x00200D0290D00160ULL, 0x4000000020880008ULL,
+    0x000840A002048001ULL, 0x0001204410208400ULL, 0x4040880280861288ULL, 0x20103C0800604100ULL,
+    0x050841040101C000ULL, 0x2020102401241040ULL, 0x4A12000024020800ULL, 0x3201000C00420200ULL,
+    0xA559000004050408ULL, 0x1102440892080A10ULL, 0x0400402849046080ULL, 0x0060111001090121ULL
+};
+
+// firstDir selects the four RAY directions: 0 for rooks, 4 for bishops.
+static void initMagics(Magic* magics, const Bitboard* numbers, int firstDir, Bitboard*& next) {
+    for (int sq = 0; sq < 64; ++sq) {
+        auto rayAttacks = [&](Bitboard occ) {
+            Bitboard a = 0;
+            for (int d = firstDir; d < firstDir + 4; ++d) a |= slideAttack(d, sq, occ);
+            return a;
+        };
+        const Bitboard edges = ((RANK_MASKS[0] | RANK_MASKS[7]) & ~RANK_MASKS[rankOf(sq)]) |
+                               ((FILE_MASKS[0] | FILE_MASKS[7]) & ~FILE_MASKS[fileOf(sq)]);
+        Magic& m = magics[sq];
+        m.mask = rayAttacks(0) & ~edges;   // a piece on the far edge square hides nothing
+        m.magic = numbers[sq];
+        m.shift = 64 - popcount(m.mask);
+        m.attacks = next;
+        Bitboard occ = 0;
+        do {   // every subset of the mask (Carry-Rippler)
+            const Bitboard a = rayAttacks(occ);
+            const size_t i = m.index(occ);
+            assert(next[i] == 0 || next[i] == a);   // slider attacks are never empty
+            next[i] = a;
+            occ = (occ - m.mask) & m.mask;
+        } while (occ);
+        next += size_t(1) << popcount(m.mask);
+    }
+}
+
+inline Bitboard getRookAttacks(int sq, Bitboard occ){
+    const Magic& m = rookMagics[sq];
+    return m.attacks[m.index(occ)];
+}
+inline Bitboard getBishopAttacks(int sq, Bitboard occ){
+    const Magic& m = bishopMagics[sq];
+    return m.attacks[m.index(occ)];
+}
+inline Bitboard getQueenAttacks(int sq, Bitboard occ){
+    return getRookAttacks(sq,occ)|getBishopAttacks(sq,occ);
+}
+
 void initTables(){
     // Attacks
     int kdr[8]={1,1,-1,-1,2,2,-2,-2};
@@ -394,28 +496,15 @@ void initTables(){
         for (int rr=r-1; rr>=0; rr--) for (int ff=f-1; ff<=f+1; ff++) if (ff>=0&&ff<8) bm|=sqBB(rr*8+ff);
         BLACK_PASSED_MASK[sq]=bm;
     }
-    
+
+    // Magic slider tables (built from the rays above)
+    Bitboard* next = sliderTable;
+    initMagics(rookMagics, ROOK_MAGIC, 0, next);
+    initMagics(bishopMagics, BISHOP_MAGIC, 4, next);
+    assert(next == sliderTable + sizeof(sliderTable) / sizeof(sliderTable[0]));
+
     // LMR Table (built from optLMRDiv100; rebuilt when LMRDivisor changes)
     buildLMRTable();
-}
-
-inline Bitboard slideAttack(int d, int sq, Bitboard occ){
-    Bitboard ray = RAY[d][sq];
-    Bitboard blockers = ray & occ;
-    if (blockers) {
-        int bsq = RAY_POS[d] ? bsf(blockers) : bsr(blockers);
-        ray &= ~RAY[d][bsq];
-    }
-    return ray;
-}
-inline Bitboard getRookAttacks(int sq, Bitboard occ){
-    return slideAttack(0,sq,occ)|slideAttack(1,sq,occ)|slideAttack(2,sq,occ)|slideAttack(3,sq,occ);
-}
-inline Bitboard getBishopAttacks(int sq, Bitboard occ){
-    return slideAttack(4,sq,occ)|slideAttack(5,sq,occ)|slideAttack(6,sq,occ)|slideAttack(7,sq,occ);
-}
-inline Bitboard getQueenAttacks(int sq, Bitboard occ){
-    return getRookAttacks(sq,occ)|getBishopAttacks(sq,occ);
 }
 
 // ============================================================================
