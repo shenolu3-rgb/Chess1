@@ -832,14 +832,20 @@ namespace NNUE {
     // NN_PREFETCH_LINES can ask for 8 or 16 (a row is 16 lines / 1024 bytes). Read once at startup.
     // split prefetches during feature discovery and only the remaining rows immediately before
     // applying; both also repeats the early rows (the old behavior), batch waits until application,
-    // and off disables hints. ahead4/8/16 are opt-in chunked lookahead for comparison; they do not
-    // prefetch during discovery. The default helper has four explicit hints and one predictable
-    // branch for the optional extra lines, not a loop on the hot path.
+    // and off disables hints. ahead4/8/16 use chunked lookahead without discovery prefetching.
+    // ARM64 defaults to ahead8 (measured fastest on tablet without flooding the miss queue);
+    // other architectures default to split. The default helper has four explicit hints and one
+    // predictable branch for the optional extra lines, not a loop on the hot path.
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
                            S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static S19PrefetchMode s19PrefetchMode = S19PrefetchAhead8;
+    static bool s19PrefetchEarly = false;
+#else
     static S19PrefetchMode s19PrefetchMode = S19PrefetchSplit;
     static bool s19PrefetchEarly = true;
+#endif
     static int s19PrefetchLines = 4;
     // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
     // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
