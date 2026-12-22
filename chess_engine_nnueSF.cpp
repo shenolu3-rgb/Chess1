@@ -1624,50 +1624,144 @@ namespace NNUE {
         }
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                                          const uint8_t* NN_RESTRICT add, int n) {
-        // Eight 128-bit registers hold 64 int16 lanes (one sixteenth of an accumulator). Keep
-        // them across every consecutive row for the same perspective, just like the x86 batch.
-        // Explicit names leave room for weight loads and prevent spills in the inner row loop.
+    template<bool UsePrefetch>
+    __attribute__((noinline)) static void s19ApplyRowsNeonImpl(int16_t** NN_RESTRICT accs,
+                                                              const int8_t* const* NN_RESTRICT rows,
+                                                              const uint8_t* NN_RESTRICT add, int n, int dist) {
+        // Sixteen 128-bit registers hold 128 int16 lanes (one eighth of an accumulator, 128 bytes
+        // of int8 weights = 2 cache lines). Keeping them across every consecutive row for the same
+        // perspective loads and stores each 2 KB accumulator once per perspective instead of once
+        // per chunked ahead8 slice. Sixteen registers leave ample room for weight loads on ARM64's
+        // 32-register NEON file without spilling.
 #define S19_NEON_PAIR(op, a, b, off) do { \
             const int8x16_t bytes = vld1q_s8(w + (off)); \
             a = v##op##w_s8(a, vget_low_s8(bytes)); \
             b = v##op##w_high_s8(b, bytes); \
         } while (0)
-#define S19_NEON_APPLY(op) do { \
-            S19_NEON_PAIR(op, r0, r1,  0); S19_NEON_PAIR(op, r2, r3, 16); \
-            S19_NEON_PAIR(op, r4, r5, 32); S19_NEON_PAIR(op, r6, r7, 48); \
+#define S19_NEON_APPLY128(op) do { \
+            S19_NEON_PAIR(op, r0,  r1,    0); S19_NEON_PAIR(op, r2,  r3,   16); \
+            S19_NEON_PAIR(op, r4,  r5,   32); S19_NEON_PAIR(op, r6,  r7,   48); \
+            S19_NEON_PAIR(op, r8,  r9,   64); S19_NEON_PAIR(op, r10, r11,  80); \
+            S19_NEON_PAIR(op, r12, r13,  96); S19_NEON_PAIR(op, r14, r15, 112); \
         } while (0)
+        auto pf4 = [](const int8_t* p) {
+            __builtin_prefetch(p + 0,   0, 3);
+            __builtin_prefetch(p + 64,  0, 3);
+            __builtin_prefetch(p + 128, 0, 3);
+            __builtin_prefetch(p + 192, 0, 3);
+        };
+        const int8_t* ordered[256];
         int i = 0;
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
             if (k == i) {
+                if constexpr (UsePrefetch) {
+                    if (i == 0) s19PrefetchRow(rows[0]);
+                    const int pfEnd = min(i + 1 + dist, n);
+                    for (int j = i + 1; j < pfEnd; ++j) s19PrefetchRow(rows[j]);
+                }
                 if (add[i]) s19RowAddNeon(accs[i], rows[i]);
                 else        s19RowSubNeon(accs[i], rows[i]);
                 ++i;
                 continue;
             }
-            for (int base = 0; base < S19_L; base += 64) {
-                int16_t* acc = accs[i] + base;
-                int16x8_t r0 = vld1q_s16(acc),      r1 = vld1q_s16(acc + 8);
-                int16x8_t r2 = vld1q_s16(acc + 16), r3 = vld1q_s16(acc + 24);
-                int16x8_t r4 = vld1q_s16(acc + 32), r5 = vld1q_s16(acc + 40);
-                int16x8_t r6 = vld1q_s16(acc + 48), r7 = vld1q_s16(acc + 56);
-                for (int t = i; t <= k; ++t) {
-                    const int8_t* w = rows[t] + base;
-                    if (add[t]) { S19_NEON_APPLY(add); }
-                    else        { S19_NEON_APPLY(sub); }
+            const int cnt = k - i + 1;
+            const int8_t* const* curRows = rows + i;
+            const uint8_t* curAdd = add + i;
+            int addCount = 0;
+            for (int t = 0; t < cnt; ++t) addCount += curAdd[t] != 0;
+            int split = -1;
+            if (addCount == cnt || addCount == 0) {
+                split = addCount;
+            } else if (cnt <= 256) {
+                // Partition adds before subs (int16 wrap-around add/sub is commutative) to
+                // eliminate branch mispredictions across all 8 outer passes.
+                int a = 0, s = addCount;
+                for (int t = 0; t < cnt; ++t) {
+                    if (curAdd[t]) ordered[a++] = curRows[t];
+                    else           ordered[s++] = curRows[t];
                 }
-                vst1q_s16(acc, r0);       vst1q_s16(acc + 8, r1);
-                vst1q_s16(acc + 16, r2); vst1q_s16(acc + 24, r3);
-                vst1q_s16(acc + 32, r4); vst1q_s16(acc + 40, r5);
-                vst1q_s16(acc + 48, r6); vst1q_s16(acc + 56, r7);
+                curRows = ordered;
+                split = addCount;
+            }
+            const int pfFirst = UsePrefetch ? min(dist, cnt) : 0;
+            const int tail = cnt - pfFirst;
+            if constexpr (UsePrefetch) {
+                for (int j = 0; j < pfFirst; ++j) s19PrefetchRow(curRows[j]);
+            }
+            for (int base = 0; base < S19_L; base += 128) {
+                int16_t* acc = accs[i] + base;
+                int16x8_t r0  = vld1q_s16(acc),       r1  = vld1q_s16(acc + 8);
+                int16x8_t r2  = vld1q_s16(acc + 16),  r3  = vld1q_s16(acc + 24);
+                int16x8_t r4  = vld1q_s16(acc + 32),  r5  = vld1q_s16(acc + 40);
+                int16x8_t r6  = vld1q_s16(acc + 48),  r7  = vld1q_s16(acc + 56);
+                int16x8_t r8  = vld1q_s16(acc + 64),  r9  = vld1q_s16(acc + 72);
+                int16x8_t r10 = vld1q_s16(acc + 80),  r11 = vld1q_s16(acc + 88);
+                int16x8_t r12 = vld1q_s16(acc + 96),  r13 = vld1q_s16(acc + 104);
+                int16x8_t r14 = vld1q_s16(acc + 112), r15 = vld1q_s16(acc + 120);
+                // Each 4-line prefetch (256 bytes) covers two consecutive 128-lane passes:
+                // even passes (0, 256, 512, 768) prefetch t+dist for the current 256-byte slab,
+                // odd passes (128, 384, 640) prime the first dist rows of the next slab, and the
+                // final pass (896) primes the first dist rows of the next perspective group.
+                const bool evenPass = (base & 255) == 0;
+                const bool hasMore = (base == 0 && s19PrefetchLines > 4);
+                const bool nextSlab = (base + 128 < S19_L);
+                auto pfAt = [&](int t) {
+                    if (evenPass) {
+                        if (t + dist < cnt) {
+                            pf4(curRows[t + dist] + base);
+                            if (__builtin_expect(hasMore, 0))
+                                s19PrefetchRowMore(curRows[t + dist], s19PrefetchLines);
+                        }
+                    } else {
+                        const int pfIdx = t - tail;
+                        if (pfIdx >= 0) {
+                            if (nextSlab) pf4(curRows[pfIdx] + base + 128);
+                            else if (k + 1 + pfIdx < n) s19PrefetchRow(rows[k + 1 + pfIdx]);
+                        }
+                    }
+                };
+                if (split < 0) {
+                    for (int t = 0; t < cnt; ++t) {
+                        if constexpr (UsePrefetch) pfAt(t);
+                        const int8_t* w = curRows[t] + base;
+                        if (curAdd[t]) { S19_NEON_APPLY128(add); }
+                        else           { S19_NEON_APPLY128(sub); }
+                    }
+                } else {
+                    for (int t = 0; t < split; ++t) {
+                        if constexpr (UsePrefetch) pfAt(t);
+                        const int8_t* w = curRows[t] + base;
+                        S19_NEON_APPLY128(add);
+                    }
+                    for (int t = split; t < cnt; ++t) {
+                        if constexpr (UsePrefetch) pfAt(t);
+                        const int8_t* w = curRows[t] + base;
+                        S19_NEON_APPLY128(sub);
+                    }
+                }
+                vst1q_s16(acc,       r0);  vst1q_s16(acc + 8,   r1);
+                vst1q_s16(acc + 16,  r2);  vst1q_s16(acc + 24,  r3);
+                vst1q_s16(acc + 32,  r4);  vst1q_s16(acc + 40,  r5);
+                vst1q_s16(acc + 48,  r6);  vst1q_s16(acc + 56,  r7);
+                vst1q_s16(acc + 64,  r8);  vst1q_s16(acc + 72,  r9);
+                vst1q_s16(acc + 80,  r10); vst1q_s16(acc + 88,  r11);
+                vst1q_s16(acc + 96,  r12); vst1q_s16(acc + 104, r13);
+                vst1q_s16(acc + 112, r14); vst1q_s16(acc + 120, r15);
             }
             i = k + 1;
         }
-#undef S19_NEON_APPLY
+#undef S19_NEON_APPLY128
 #undef S19_NEON_PAIR
+    }
+    static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                 const uint8_t* NN_RESTRICT add, int n) {
+        s19ApplyRowsNeonImpl<false>(accs, rows, add, n, 0);
+    }
+    static void s19ApplyRowsNeonPrefetch(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                         const uint8_t* NN_RESTRICT add, int n, int dist) {
+        s19ApplyRowsNeonImpl<true>(accs, rows, add, n, dist);
     }
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -1769,6 +1863,9 @@ namespace NNUE {
         if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
         if (s19PrefetchMode >= S19PrefetchAhead4) {
             const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (s19UseNeon()) { s19ApplyRowsNeonPrefetch(accs, rows, add, n, distance); return; }
+#endif
             const int first = min(distance, n);
             for (int i = 0; i < first; ++i) s19PrefetchRow(rows[i]);
             for (int i = 0; i < n; i += distance) {
@@ -1833,6 +1930,14 @@ namespace NNUE {
                 if (distance == 0) {
                     for (int j = 0; j < group; ++j) s19RowBenchPrefetch<Lines>(rows[i + j]);
                 } else {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                    if constexpr (Lines == 4) {
+                        if (s19UseNeon()) {
+                            s19ApplyRowsNeonPrefetch(accs, rows + i, add, group, distance);
+                            continue;
+                        }
+                    }
+#endif
                     const int first = min(distance, group);
                     for (int j = 0; j < first; ++j) s19RowBenchPrefetch<Lines>(rows[i + j]);
                     for (int j = 0; j < group; j += distance) {
