@@ -4972,8 +4972,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
 
-        // Futility Pruning
-        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
+        // Futility Pruning (never while every move searched so far gets us mated: a quiet may escape)
+        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && bestScore > -MATE_THRESHOLD &&
+            abs(beta)<MATE_THRESHOLD) {
             if (eval + optFutilityMargin * depth <= alpha) continue;
         }
 
