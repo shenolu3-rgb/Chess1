@@ -1462,8 +1462,8 @@ namespace NNUE {
         return (int)(std::unique(out, out + m) - out);
     }
     // A pawn pair, canonical (the two squares ascending). Which feature index it is depends on the
-    // perspective, so the set is enumerated once and indexed per side; the enumeration walks the
-    // lower square outwards, which makes the list sorted without any sorting.
+    // perspective, so a diff enumerates the pairs once and indexes them per side; the enumeration
+    // walks the lower square outwards, which makes the list sorted without any sorting.
     // The colours belong to the pair: a capture can change one without changing the squares, and the
     // index is computed from 48*colour + square, so the same two squares with a different colour on
     // one of them are two different features.
@@ -1473,17 +1473,20 @@ namespace NNUE {
     static inline uint32_t s19PairKey(const S19Pair& q) {
         return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
     }
-    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap, bool* truncated = nullptr) {
+    // Only pairs with at least one pawn on a square in `dirty` (the changed squares) are listed:
+    // every other pair is the same before and after, so it cannot show up in the difference.
+    static int s19PairTuples(const S19Pos& pos, Bitboard dirty, S19Pair* out, int cap,
+                             bool* truncated = nullptr) {
         int n = 0;
         if (truncated) *truncated = false;
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
-            Bitboard rest = pawns;
+            // the later pawns on a's file or an adjacent one; unless a is dirty, only the dirty ones
+            Bitboard rest = pawns & (FILE_MASKS[fileOf(a)] | ADJ_FILE_MASKS[fileOf(a)]);
+            if (!(sqBB(a) & dirty)) rest &= dirty;
             while (rest) {
                 const int b = pop_lsb(rest);
-                const int df = fileOf(b) - fileOf(a);
-                if (df < -1 || df > 1) continue;
                 if (n >= cap) { if (truncated) *truncated = true; return n; }
                 out[n].a = (uint8_t)a;
                 out[n].b = (uint8_t)b;
@@ -1903,8 +1906,8 @@ namespace NNUE {
         const Bitboard pawnDirty = (e.pos.bb[WP] ^ pos.bb[WP]) | (e.pos.bb[BP] ^ pos.bb[BP]);
         if (pawnDirty) {
             S19Pair before[S19_MAX_LOCAL], after[S19_MAX_LOCAL]; bool truncBefore = false, truncAfter = false;
-            const int bn = s19PairTuples(e.pos, before, S19_MAX_LOCAL, &truncBefore);
-            const int an = s19PairTuples(pos, after, S19_MAX_LOCAL, &truncAfter);
+            const int bn = s19PairTuples(e.pos, dirty, before, S19_MAX_LOCAL, &truncBefore);
+            const int an = s19PairTuples(pos, dirty, after, S19_MAX_LOCAL, &truncAfter);
             if (truncBefore || truncAfter) return -1;
             auto pairRow = [&](const S19Pair& q) {
                 return s19->pairW + (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
@@ -2098,8 +2101,8 @@ namespace NNUE {
         // the whole diff unusable.
         bool trunc[4] = {false, false, false, false};
         if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL, &trunc[0]);
-            pairAfterN  = s19PairTuples(posAfter,  pairAfter,  S19_MAX_LOCAL, &trunc[1]);
+            pairBeforeN = s19PairTuples(posBefore, dirty, pairBefore, S19_MAX_LOCAL, &trunc[0]);
+            pairAfterN  = s19PairTuples(posAfter,  dirty, pairAfter,  S19_MAX_LOCAL, &trunc[1]);
         }
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
