@@ -789,7 +789,8 @@ namespace NNUE {
     // applying; both also repeats the early rows (the old behavior), batch waits until application,
     // and off disables hints. ahead4/8/16 are opt-in chunked lookahead for comparison; they do not
     // prefetch during discovery. The default helper has four explicit hints and one predictable
-    // branch for the optional extra lines, not a loop on the hot path.
+    // branch for the optional extra lines, not a loop on the hot path. The AArch64 batch kernel also
+    // prefetches ahead inside its loop (every mode except off).
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
                            S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
@@ -827,18 +828,6 @@ namespace NNUE {
         else if (strcmp(v, "ahead16") == 0) s19PrefetchMode = S19PrefetchAhead16;
         else { cerr << "info string NN_PREFETCH_MODE=" << v << " ignored (split, both, batch, off, ahead4, ahead8 or ahead16)" << endl; return; }
         s19PrefetchEarly = s19PrefetchMode == S19PrefetchSplit || s19PrefetchMode == S19PrefetchBoth;
-    }
-    // NN_ROW_KERNEL picks the AArch64 row-batch kernel for A/B timing runs: old (default), split or
-    // splitpf (see s19ApplyRowsNeonSplit). It does nothing on other CPUs. Read once at startup.
-    enum S19NeonRows { S19NeonRowsOld, S19NeonRowsSplit, S19NeonRowsSplitPf };
-    static S19NeonRows s19NeonRows = S19NeonRowsOld;
-    static void s19InitRowKernel() {
-        const char* v = getenv("NN_ROW_KERNEL");
-        if (!v || !*v) return;
-        if (strcmp(v, "old") == 0) s19NeonRows = S19NeonRowsOld;
-        else if (strcmp(v, "split") == 0) s19NeonRows = S19NeonRowsSplit;
-        else if (strcmp(v, "splitpf") == 0) s19NeonRows = S19NeonRowsSplitPf;
-        else cerr << "info string NN_ROW_KERNEL=" << v << " ignored (old, split or splitpf)" << endl;
     }
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
 
@@ -1547,58 +1536,14 @@ namespace NNUE {
         }
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                                          const uint8_t* NN_RESTRICT add, int n) {
-        // Eight 128-bit registers hold 64 int16 lanes (one sixteenth of an accumulator). Keep
-        // them across every consecutive row for the same perspective, just like the x86 batch.
-        // Explicit names leave room for weight loads and prevent spills in the inner row loop.
-#define S19_NEON_PAIR(op, a, b, off) do { \
-            const int8x16_t bytes = vld1q_s8(w + (off)); \
-            a = v##op##w_s8(a, vget_low_s8(bytes)); \
-            b = v##op##w_high_s8(b, bytes); \
-        } while (0)
-#define S19_NEON_APPLY(op) do { \
-            S19_NEON_PAIR(op, r0, r1,  0); S19_NEON_PAIR(op, r2, r3, 16); \
-            S19_NEON_PAIR(op, r4, r5, 32); S19_NEON_PAIR(op, r6, r7, 48); \
-        } while (0)
-        int i = 0;
-        while (i < n) {
-            int k = i;
-            while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
-            if (k == i) {
-                if (add[i]) s19RowAddNeon(accs[i], rows[i]);
-                else        s19RowSubNeon(accs[i], rows[i]);
-                ++i;
-                continue;
-            }
-            for (int base = 0; base < S19_L; base += 64) {
-                int16_t* acc = accs[i] + base;
-                int16x8_t r0 = vld1q_s16(acc),      r1 = vld1q_s16(acc + 8);
-                int16x8_t r2 = vld1q_s16(acc + 16), r3 = vld1q_s16(acc + 24);
-                int16x8_t r4 = vld1q_s16(acc + 32), r5 = vld1q_s16(acc + 40);
-                int16x8_t r6 = vld1q_s16(acc + 48), r7 = vld1q_s16(acc + 56);
-                for (int t = i; t <= k; ++t) {
-                    const int8_t* w = rows[t] + base;
-                    if (add[t]) { S19_NEON_APPLY(add); }
-                    else        { S19_NEON_APPLY(sub); }
-                }
-                vst1q_s16(acc, r0);       vst1q_s16(acc + 8, r1);
-                vst1q_s16(acc + 16, r2); vst1q_s16(acc + 24, r3);
-                vst1q_s16(acc + 32, r4); vst1q_s16(acc + 40, r5);
-                vst1q_s16(acc + 48, r6); vst1q_s16(acc + 56, r7);
-            }
-            i = k + 1;
-        }
-#undef S19_NEON_APPLY
-#undef S19_NEON_PAIR
-    }
-    // The same sums, arranged so that the inner loops have no data-dependent branch: the rows of one
-    // accumulator are first split into additions and subtractions. (In the kernel above, clang widens
-    // all the weights first and then branches on add or subtract, which is about twice the work.) A
-    // tile is 128 lanes in 16 registers. Ahead also prefetches each row's lines for the tile after next.
+    // The rows of one accumulator are first split into additions and subtractions, so the inner loops
+    // have no data-dependent branch. (With both in one loop, clang widens all the weights and then
+    // branches on add or subtract, which is about twice the work.) A tile is 128 lanes held in 16
+    // registers. Ahead also prefetches each row's lines for the tile after next; on a Cortex-A75 that
+    // gave most of the 10% speed-up over the previous kernel.
     template<bool Ahead>
-    __attribute__((noinline)) static void s19ApplyRowsNeonSplit(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                                                const uint8_t* NN_RESTRICT add, int n) {
+    __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                                           const uint8_t* NN_RESTRICT add, int n) {
         constexpr int kChunk = 64;
         const int8_t* plus[kChunk];
         const int8_t* minus[kChunk];
@@ -1720,9 +1665,8 @@ namespace NNUE {
         if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
         if (s19UseNeon()) {
-            if (s19NeonRows == S19NeonRowsSplit) s19ApplyRowsNeonSplit<false>(accs, rows, add, n);
-            else if (s19NeonRows == S19NeonRowsSplitPf) s19ApplyRowsNeonSplit<true>(accs, rows, add, n);
-            else s19ApplyRowsNeon(accs, rows, add, n);
+            if (s19PrefetchMode == S19PrefetchOff) s19ApplyRowsNeon<false>(accs, rows, add, n);
+            else s19ApplyRowsNeon<true>(accs, rows, add, n);
             return;
         }
         s19ApplyRowsPortable(accs, rows, add, n); return;
@@ -2742,9 +2686,7 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         return s19HasVNNI() ? "vnni" : (s19HasAvx2() ? "avx2" : "sse2");
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (!s19UseNeon()) return "portable";
-        return s19NeonRows == S19NeonRowsSplit ? "neon split"
-             : (s19NeonRows == S19NeonRowsSplitPf ? "neon splitpf" : "neon");
+        return s19UseNeon() ? "neon" : "portable";
 #else
         return "portable";
 #endif
@@ -3056,15 +2998,13 @@ namespace NNUE {
 
     struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int); };
     static int s19BatchSelfTest(int iters) {
-        S19BatchTest tests[8]; int nt = 0;
+        S19BatchTest tests[6]; int nt = 0;
         tests[nt++] = {"portable", s19ApplyRowsPortable};
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasAvx2()) tests[nt++] = {"avx2", s19ApplyRowsAVX2};
         if (s19HasVNNI()) tests[nt++] = {"vnni", s19ApplyRowsAVX512};
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        tests[nt++] = {"neon", s19ApplyRowsNeon};
-        tests[nt++] = {"neon-split", s19ApplyRowsNeonSplit<false>};
-        tests[nt++] = {"neon-splitpf", s19ApplyRowsNeonSplit<true>};
+        tests[nt++] = {"neon", s19ApplyRowsNeon<true>};
 #endif
         tests[nt++] = {"active", s19ApplyRowsActive};
         const int n = 64, cases = min(iters, 32) + 3;
@@ -7488,7 +7428,6 @@ int main(int argc, char* argv[]) {
     NNUE::s19InitPrefetch();          // NN_PREFETCH_LINES / MODE, read once
     NNUE::s19InitFc0Sparse();        // NN_FC0_SPARSE / MIN, read once
     NNUE::s19InitFinny();            // NN_FINNY / STATS, read once
-    NNUE::s19InitRowKernel();         // NN_ROW_KERNEL, read once
     execDir = executableDir(argc > 0 ? argv[0] : "");
     memset(history, 0, sizeof(history));
     memset(capHist, 0, sizeof(capHist));
