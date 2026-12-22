@@ -2342,11 +2342,8 @@ namespace NNUE {
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
             int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
-            for (int i = 0; i < k; ++i) {
-                const int to = tuples[i].to;
-                const int pc = (dirty & sqBB(to)) ? s19PieceBefore(b, m, to) : b.mailbox[to];
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(pc));
-            }
+            for (int i = 0; i < k; ++i)
+                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
             k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
@@ -2596,27 +2593,6 @@ namespace NNUE {
         const bool qOpp  = b.pieceBB[b.side == WHITE ? BQ : WQ] != 0;
         const int band = (pieces - 1) / 4;
         const int qs = 2 * qSide + qOpp;
-        const int layout = pawns == 0 ? 2 : ((queensidePawns && pawns - queensidePawns) ? 0 : 1);
-        const int many = ((ow & (ow - 1)) != 0) || ((ob & (ob - 1)) != 0);
-        return ((band * 4 + qs) * 3 + layout) * 2 + many;
-    }
-    // Shared popcounts for s19RawOutput + s19ToCp: 7 popcounts instead of 12.
-    static inline int s19RawStackAndMaterial(const Board& b, int& mat) {
-        const Bitboard pawnsBB = b.pieceBB[WP] | b.pieceBB[BP];
-        const Bitboard wq = b.pieceBB[WQ], bq = b.pieceBB[BQ];
-        const Bitboard wrb = b.pieceBB[WR] | b.pieceBB[BR];
-        const Bitboard minorsBB = b.pieceBB[WN] | b.pieceBB[BN] | b.pieceBB[WB] | b.pieceBB[BB];
-        const int pawns = popcount(pawnsBB);
-        const int queensidePawns = popcount(pawnsBB & 0x0F0F0F0F0F0F0F0FULL);
-        const int qW = popcount(wq), qB = popcount(bq);
-        const int rooks = popcount(wrb);
-        const int minors = popcount(minorsBB);
-        const int pieces = popcount(b.allBB);
-        mat = pawns + 3 * minors + 5 * rooks + 9 * (qW + qB);
-        const Bitboard ow = b.pieceBB[WN] | b.pieceBB[WB] | b.pieceBB[WR] | wq;
-        const Bitboard ob = b.pieceBB[BN] | b.pieceBB[BB] | b.pieceBB[BR] | bq;
-        const int band = (pieces - 1) / 4;
-        const int qs = 2 * ((b.side == WHITE ? qW : qB) != 0) + ((b.side == WHITE ? qB : qW) != 0);
         const int layout = pawns == 0 ? 2 : ((queensidePawns && pawns - queensidePawns) ? 0 : 1);
         const int many = ((ow & (ow - 1)) != 0) || ((ob & (ob - 1)) != 0);
         return ((band * 4 + qs) * 3 + layout) * 2 + many;
@@ -3695,7 +3671,7 @@ namespace NNUE {
     }
 
     // The two perspectives' accumulators -> Stockfish's internal units.
-    static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1, int* outMat = nullptr) {
+    static int s19RawOutput(const Board& b, const int16_t* acc0, const int16_t* acc1) {
         // The transformed feature vector is ordered side-to-move first, so the two halves of the
         // accumulator have to follow the side to move, not the colour indexing used for features.
         const int16_t* accs[2] = {b.side == WHITE ? acc0 : acc1, b.side == WHITE ? acc1 : acc0};
@@ -3711,8 +3687,7 @@ namespace NNUE {
 #endif
             { s19TransformPortable(accs[0], x); s19TransformPortable(accs[1], x + S19_HALF); }
         }
-        const int rawStack = outMat ? s19RawStackAndMaterial(b, *outMat) : s19RawStack(b);
-        const int stack = s19->layerStack[rawStack];
+        const int stack = s19->layerStack[s19RawStack(b)];
         const S19Stack* st = &s19->stacks[stack];
         const S19HotStack* hst = &s19->hotStacks[stack];
         const int8_t* packed = s19->fc0SparseW ? s19->fc0SparseW + (size_t)stack * S19_L2 * S19_L : nullptr;
@@ -3782,35 +3757,29 @@ namespace NNUE {
         return (int)(((int64_t)fwdOut * multiplier) / denominator);
     }
     // Internal units -> the engine's centipawns.
-    static inline int s19ToCpFromMat(int value, int matIdx) {
+    static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
         // The weights below add up to at most 78 for the starting material, but a promotion adds a
         // piece without removing a pawn's worth of weight (a third queen is +9), which would index
         // past the table. Stockfish clamps the material count to 78 before this fit, so clamp too.
+        const int matIdx = s19Material(mb, pbb);
         const int32_t scale = s19CpScale[matIdx < 17 ? 17 : (matIdx > 78 ? 78 : matIdx)];
         const int64_t v = (int64_t)value * scale;
         // Division truncates toward zero, unlike a signed right shift.
         return (int)((v + (v >= 0 ? 32768 : -32768)) / 65536);
     }
-    static inline int s19ToCp(int value, const int* mb, const Bitboard* pbb) {
-        return s19ToCpFromMat(value, s19Material(mb, pbb));
-    }
-    static int s19EvaluateInternal(const Board& b, int* outMat = nullptr) {  // from scratch, in Stockfish's internal units
+    static int s19EvaluateInternal(const Board& b) {  // from scratch, in Stockfish's internal units
         int16_t a0[S19_L], a1[S19_L];
         s19RefreshFullInto(b, WHITE, a0);
         s19RefreshFullInto(b, BLACK, a1);
-        return s19RawOutput(b, a0, a1, outMat);
+        return s19RawOutput(b, a0, a1);
     }
     static int s19Evaluate(const Board& b) {          // from scratch, in the engine's centipawns
         ++s19StatEvalFull;
-        int mat = 0;
-        const int raw = s19EvaluateInternal(b, &mat);
-        return s19ToCpFromMat(raw, mat);
+        return s19ToCp(s19EvaluateInternal(b), b.mailbox, b.pieceBB);
     }
     static inline int s19EvaluateIncremental(const Board& b) {
         ++s19StatEval;
-        int mat = 0;
-        const int raw = s19RawOutput(b, b.nnAcc[0], b.nnAcc[1], &mat);
-        return s19ToCpFromMat(raw, mat);
+        return s19ToCp(s19RawOutput(b, b.nnAcc[0], b.nnAcc[1]), b.mailbox, b.pieceBB);
     }
 
     // Add / remove one piece in both accumulators (int16 is safe: |value| <= 32*255+bias << 32767).
