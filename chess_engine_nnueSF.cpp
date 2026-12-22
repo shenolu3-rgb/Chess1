@@ -2731,13 +2731,52 @@ namespace NNUE {
     __attribute__((target("+dotprod")))
     static void s19DotAllDotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
                                  const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
-        for (int o = 0; o < n; ++o) {
-            const int8_t* row = w + (size_t)o * k;
-            int32x4_t acc = vdupq_n_s32(0);
+        int o = 0;
+        for (; o + 4 <= n; o += 4) {
+            const int8_t* r0 = w + (size_t)(o + 0) * k;
+            const int8_t* r1 = w + (size_t)(o + 1) * k;
+            const int8_t* r2 = w + (size_t)(o + 2) * k;
+            const int8_t* r3 = w + (size_t)(o + 3) * k;
+            int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0);
+            int32x4_t a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
             int j = 0;
-            for (; j + 16 <= k; j += 16)
-                acc = vdotq_s32(acc, vld1q_s8(row + j), vreinterpretq_s8_u8(vld1q_u8(x + j)));
-            int32_t sum = vaddvq_s32(acc);
+            for (; j + 16 <= k; j += 16) {
+                const int8x16_t xv = vreinterpretq_s8_u8(vld1q_u8(x + j));
+                a0 = vdotq_s32(a0, vld1q_s8(r0 + j), xv);
+                a1 = vdotq_s32(a1, vld1q_s8(r1 + j), xv);
+                a2 = vdotq_s32(a2, vld1q_s8(r2 + j), xv);
+                a3 = vdotq_s32(a3, vld1q_s8(r3 + j), xv);
+            }
+            const int32x4_t s01 = vpaddq_s32(a0, a1);
+            const int32x4_t s23 = vpaddq_s32(a2, a3);
+            int32x4_t sum = vaddq_s32(vpaddq_s32(s01, s23), vld1q_s32(bias + o));
+            if (j < k) {
+                int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+                for (; j < k; ++j) {
+                    const int32_t xj = (int32_t)x[j];
+                    t0 += (int32_t)r0[j] * xj;
+                    t1 += (int32_t)r1[j] * xj;
+                    t2 += (int32_t)r2[j] * xj;
+                    t3 += (int32_t)r3[j] * xj;
+                }
+                const int32_t tail[4] = {t0, t1, t2, t3};
+                sum = vaddq_s32(sum, vld1q_s32(tail));
+            }
+            vst1q_s32(out + o, sum);
+        }
+        for (; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * k;
+            int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
+            int j = 0;
+            for (; j + 32 <= k; j += 32) {
+                acc0 = vdotq_s32(acc0, vld1q_s8(row + j),      vreinterpretq_s8_u8(vld1q_u8(x + j)));
+                acc1 = vdotq_s32(acc1, vld1q_s8(row + j + 16), vreinterpretq_s8_u8(vld1q_u8(x + j + 16)));
+            }
+            if (j + 16 <= k) {
+                acc0 = vdotq_s32(acc0, vld1q_s8(row + j), vreinterpretq_s8_u8(vld1q_u8(x + j)));
+                j += 16;
+            }
+            int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
             for (; j < k; ++j) sum += (int32_t)row[j] * (int32_t)x[j];
             out[o] = bias[o] + sum;
         }
@@ -2764,11 +2803,9 @@ namespace NNUE {
         return ok;
     }
 #endif
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    __attribute__((target("avx2")))
-    static int s19Fc0NonzeroGroupsAVX2(const uint8_t* x, uint8_t* groups) {
+    static const uint64_t* s19Fc0GroupLut() {
         static uint64_t lut[256];
-        static bool lutInit = []() {
+        static const bool lutInit = []() {
             for (int m = 0; m < 256; ++m) {
                 uint64_t v = 0; int k = 0;
                 for (int bit = 0; bit < 8; ++bit)
@@ -2778,6 +2815,12 @@ namespace NNUE {
             return true;
         }();
         (void)lutInit;
+        return lut;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2")))
+    static int s19Fc0NonzeroGroupsAVX2(const uint8_t* x, uint8_t* groups) {
+        const uint64_t* lut = s19Fc0GroupLut();
         const __m256i zero = _mm256_setzero_si256();
         uint8_t tmp[S19_FC0_GROUPS + 8];
         int n = 0;
@@ -2792,11 +2835,36 @@ namespace NNUE {
         return n;
     }
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static int s19Fc0NonzeroGroupsNeon(const uint8_t* x, uint8_t* groups) {
+        const uint64_t* lut = s19Fc0GroupLut();
+        static const uint32_t kBits0[4] = {1u, 2u, 4u, 8u};
+        static const uint32_t kBits1[4] = {16u, 32u, 64u, 128u};
+        const uint32x4_t bits0 = vld1q_u32(kBits0);
+        const uint32x4_t bits1 = vld1q_u32(kBits1);
+        uint8_t tmp[S19_FC0_GROUPS + 8];
+        int n = 0;
+        for (int b = 0; b < S19_FC0_GROUPS; b += 8) {
+            const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(x + b * 4));
+            const uint32x4_t v1 = vreinterpretq_u32_u8(vld1q_u8(x + b * 4 + 16));
+            const uint32x4_t nz0 = vtstq_u32(v0, v0);
+            const uint32x4_t nz1 = vtstq_u32(v1, v1);
+            const unsigned m = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bits0), vandq_u32(nz1, bits1)));
+            const uint64_t packed = lut[m] + (uint64_t)b * 0x0101010101010101ULL;
+            memcpy(tmp + n, &packed, sizeof(packed));
+            n += __builtin_popcount(m);
+        }
+        memcpy(groups, tmp, (size_t)n);
+        return n;
+    }
+#endif
     // Scan once, then share the nonzero group list across all 32 outputs. The branchless store
     // keeps the 36.8%-zero search distribution from turning into 256 unpredictable branches.
     static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (s19HasAvx2()) return s19Fc0NonzeroGroupsAVX2(x, groups);
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) return s19Fc0NonzeroGroupsNeon(x, groups);
 #endif
         int n = 0;
         for (int g = 0; g < S19_FC0_GROUPS; ++g) {
@@ -2863,15 +2931,57 @@ namespace NNUE {
                                     int32_t* out, const uint8_t* groups, int n) {
         int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
         int32x4_t a4 = vdupq_n_s32(0), a5 = vdupq_n_s32(0), a6 = vdupq_n_s32(0), a7 = vdupq_n_s32(0);
-        for (int i = 0; i < n; ++i) {
+        int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
+        int32x4_t b4 = vdupq_n_s32(0), b5 = vdupq_n_s32(0), b6 = vdupq_n_s32(0), b7 = vdupq_n_s32(0);
+        if (n > 0) {
+            const int8_t* pf0 = packed + (int)groups[0] * S19_FC0_PACKED_GROUP;
+            __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
+        }
+        if (n > 1) {
+            const int8_t* pf1 = packed + (int)groups[1] * S19_FC0_PACKED_GROUP;
+            __builtin_prefetch(pf1, 0, 3); __builtin_prefetch(pf1 + 64, 0, 3);
+        }
+        int i = 0;
+        for (; i + 2 <= n; i += 2) {
+            if (i + 3 < n) {
+                const int8_t* pf0 = packed + (int)groups[i + 2] * S19_FC0_PACKED_GROUP;
+                const int8_t* pf1 = packed + (int)groups[i + 3] * S19_FC0_PACKED_GROUP;
+                __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
+                __builtin_prefetch(pf1, 0, 3); __builtin_prefetch(pf1 + 64, 0, 3);
+            } else if (i + 2 < n) {
+                const int8_t* pf0 = packed + (int)groups[i + 2] * S19_FC0_PACKED_GROUP;
+                __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
+            }
+            const int g0 = groups[i], g1 = groups[i + 1];
+            uint32_t v0, v1;
+            memcpy(&v0, x + g0 * 4, sizeof(v0));
+            memcpy(&v1, x + g1 * 4, sizeof(v1));
+            const int8x16_t xv0 = vreinterpretq_s8_u32(vdupq_n_u32(v0));
+            const int8x16_t xv1 = vreinterpretq_s8_u32(vdupq_n_u32(v1));
+            const int8_t* w0 = packed + g0 * S19_FC0_PACKED_GROUP;
+            const int8_t* w1 = packed + g1 * S19_FC0_PACKED_GROUP;
+            a0 = vdotq_s32(a0, vld1q_s8(w0),       xv0); b0 = vdotq_s32(b0, vld1q_s8(w1),       xv1);
+            a1 = vdotq_s32(a1, vld1q_s8(w0 + 16),  xv0); b1 = vdotq_s32(b1, vld1q_s8(w1 + 16),  xv1);
+            a2 = vdotq_s32(a2, vld1q_s8(w0 + 32),  xv0); b2 = vdotq_s32(b2, vld1q_s8(w1 + 32),  xv1);
+            a3 = vdotq_s32(a3, vld1q_s8(w0 + 48),  xv0); b3 = vdotq_s32(b3, vld1q_s8(w1 + 48),  xv1);
+            a4 = vdotq_s32(a4, vld1q_s8(w0 + 64),  xv0); b4 = vdotq_s32(b4, vld1q_s8(w1 + 64),  xv1);
+            a5 = vdotq_s32(a5, vld1q_s8(w0 + 80),  xv0); b5 = vdotq_s32(b5, vld1q_s8(w1 + 80),  xv1);
+            a6 = vdotq_s32(a6, vld1q_s8(w0 + 96),  xv0); b6 = vdotq_s32(b6, vld1q_s8(w1 + 96),  xv1);
+            a7 = vdotq_s32(a7, vld1q_s8(w0 + 112), xv0); b7 = vdotq_s32(b7, vld1q_s8(w1 + 112), xv1);
+        }
+        if (i < n) {
             const int g = groups[i]; uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
             const int8x16_t xv = vreinterpretq_s8_u32(vdupq_n_u32(v));
             const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
-            a0 = vdotq_s32(a0, vld1q_s8(w), xv);       a1 = vdotq_s32(a1, vld1q_s8(w + 16), xv);
-            a2 = vdotq_s32(a2, vld1q_s8(w + 32), xv);  a3 = vdotq_s32(a3, vld1q_s8(w + 48), xv);
-            a4 = vdotq_s32(a4, vld1q_s8(w + 64), xv);  a5 = vdotq_s32(a5, vld1q_s8(w + 80), xv);
-            a6 = vdotq_s32(a6, vld1q_s8(w + 96), xv);  a7 = vdotq_s32(a7, vld1q_s8(w + 112), xv);
+            a0 = vdotq_s32(a0, vld1q_s8(w),       xv); a1 = vdotq_s32(a1, vld1q_s8(w + 16),  xv);
+            a2 = vdotq_s32(a2, vld1q_s8(w + 32),  xv); a3 = vdotq_s32(a3, vld1q_s8(w + 48),  xv);
+            a4 = vdotq_s32(a4, vld1q_s8(w + 64),  xv); a5 = vdotq_s32(a5, vld1q_s8(w + 80),  xv);
+            a6 = vdotq_s32(a6, vld1q_s8(w + 96),  xv); a7 = vdotq_s32(a7, vld1q_s8(w + 112), xv);
         }
+        a0 = vaddq_s32(a0, b0); a1 = vaddq_s32(a1, b1);
+        a2 = vaddq_s32(a2, b2); a3 = vaddq_s32(a3, b3);
+        a4 = vaddq_s32(a4, b4); a5 = vaddq_s32(a5, b5);
+        a6 = vaddq_s32(a6, b6); a7 = vaddq_s32(a7, b7);
         vst1q_s32(out,      vaddq_s32(a0, vld1q_s32(bias)));
         vst1q_s32(out + 4,  vaddq_s32(a1, vld1q_s32(bias + 4)));
         vst1q_s32(out + 8,  vaddq_s32(a2, vld1q_s32(bias + 8)));
