@@ -2841,7 +2841,102 @@ namespace NNUE {
             out[o] = bias[o] + _mm512_reduce_add_epi32(acc);
         }
     }
+    // Specialized fixed-shape fc1 (32x64): load the 64-byte input vector once.
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static void s19Fc1FixedVNNI(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in,
+                                const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        static_assert(S19_L2 == 32 && S19_L3 == 32, "fixed fc1 shape");
+        const __m512i xv = _mm512_loadu_si512((const void*)in);
+        const __m512i zero = _mm512_setzero_si512();
+        for (int o = 0; o < 32; o += 4) {
+            const __m512i a0 = _mm512_dpbusd_epi32(zero, xv, _mm512_loadu_si512((const void*)(w + (o + 0) * 64)));
+            const __m512i a1 = _mm512_dpbusd_epi32(zero, xv, _mm512_loadu_si512((const void*)(w + (o + 1) * 64)));
+            const __m512i a2 = _mm512_dpbusd_epi32(zero, xv, _mm512_loadu_si512((const void*)(w + (o + 2) * 64)));
+            const __m512i a3 = _mm512_dpbusd_epi32(zero, xv, _mm512_loadu_si512((const void*)(w + (o + 3) * 64)));
+            out[o + 0] = bias[o + 0] + _mm512_reduce_add_epi32(a0);
+            out[o + 1] = bias[o + 1] + _mm512_reduce_add_epi32(a1);
+            out[o + 2] = bias[o + 2] + _mm512_reduce_add_epi32(a2);
+            out[o + 3] = bias[o + 3] + _mm512_reduce_add_epi32(a3);
+        }
+    }
+    // Specialized fixed-shape fc2 (1x128): two VPDPBUSD instructions, no loop or temp bias ptr.
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static int32_t s19Fc2FixedVNNI(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in, int32_t bias) {
+        static_assert(2 * S19_L2 + 2 * S19_L3 == 128, "fixed fc2 shape");
+        const __m512i zero = _mm512_setzero_si512();
+        const __m512i a0 = _mm512_dpbusd_epi32(zero, _mm512_loadu_si512((const void*)in),
+                                               _mm512_loadu_si512((const void*)w));
+        const __m512i a1 = _mm512_dpbusd_epi32(zero, _mm512_loadu_si512((const void*)(in + 64)),
+                                               _mm512_loadu_si512((const void*)(w + 64)));
+        return bias + _mm512_reduce_add_epi32(_mm512_add_epi32(a0, a1));
+    }
 #pragma GCC diagnostic pop
+    // Vectorized clipped-ReLU + squared-clipped-ReLU for 32 int32 inputs (Shift = 7 or 6).
+    // Clamping |v| to (1<<(Shift+7))-1 keeps |v|^2 < 2^28 (exact in int32, including INT32_MIN via
+    // unsigned min) and puts (|v|^2) >> (2*Shift+7) strictly inside [0, 127].
+    template<int Shift>
+    __attribute__((target("avx2")))
+    static void s19Activate32AVX2(const int32_t* NN_RESTRICT in, uint8_t* NN_RESTRICT out) {
+        static_assert(Shift == 6 || Shift == 7, "supported activation shift");
+        constexpr uint32_t limit = (1u << (Shift + 7)) - 1u;
+        constexpr int shift2 = 2 * Shift + 7;
+        const __m256i vlim = _mm256_set1_epi32((int32_t)limit);
+        const __m256i zero = _mm256_setzero_si256();
+        const __m256i c127 = _mm256_set1_epi32(127);
+        const __m256i v0 = _mm256_loadu_si256((const __m256i*)(in + 0));
+        const __m256i v1 = _mm256_loadu_si256((const __m256i*)(in + 8));
+        const __m256i v2 = _mm256_loadu_si256((const __m256i*)(in + 16));
+        const __m256i v3 = _mm256_loadu_si256((const __m256i*)(in + 24));
+        auto sqOf = [&](__m256i v) {
+            const __m256i a = _mm256_min_epu32(_mm256_abs_epi32(v), vlim);
+            return _mm256_srli_epi32(_mm256_mullo_epi32(a, a), shift2);
+        };
+        auto clOf = [&](__m256i v) {
+            return _mm256_max_epi32(zero, _mm256_min_epi32(c127, _mm256_srai_epi32(v, Shift)));
+        };
+        const __m256i s01 = _mm256_permute4x64_epi64(_mm256_packus_epi32(sqOf(v0), sqOf(v1)), 0xD8);
+        const __m256i s23 = _mm256_permute4x64_epi64(_mm256_packus_epi32(sqOf(v2), sqOf(v3)), 0xD8);
+        _mm256_storeu_si256((__m256i*)out, _mm256_permute4x64_epi64(_mm256_packus_epi16(s01, s23), 0xD8));
+        const __m256i c01 = _mm256_permute4x64_epi64(_mm256_packus_epi32(clOf(v0), clOf(v1)), 0xD8);
+        const __m256i c23 = _mm256_permute4x64_epi64(_mm256_packus_epi32(clOf(v2), clOf(v3)), 0xD8);
+        _mm256_storeu_si256((__m256i*)(out + 32), _mm256_permute4x64_epi64(_mm256_packus_epi16(c01, c23), 0xD8));
+    }
+    __attribute__((target("avx2")))
+    static void s19Fc1FixedAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in,
+                                const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        static_assert(S19_L2 == 32 && S19_L3 == 32, "fixed fc1 shape");
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m256i x0 = _mm256_loadu_si256((const __m256i*)in);
+        const __m256i x1 = _mm256_loadu_si256((const __m256i*)(in + 32));
+        for (int o = 0; o < 32; ++o) {
+            const int8_t* row = w + (size_t)o * 64;
+            __m256i acc = _mm256_add_epi32(
+                _mm256_madd_epi16(_mm256_maddubs_epi16(x0, _mm256_loadu_si256((const __m256i*)row)), ones),
+                _mm256_madd_epi16(_mm256_maddubs_epi16(x1, _mm256_loadu_si256((const __m256i*)(row + 32))), ones));
+            __m128i r = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+            out[o] = bias[o] + _mm_cvtsi128_si32(r);
+        }
+    }
+    __attribute__((target("avx2")))
+    static int32_t s19Fc2FixedAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in, int32_t bias) {
+        static_assert(2 * S19_L2 + 2 * S19_L3 == 128, "fixed fc2 shape");
+        const __m256i ones = _mm256_set1_epi16(1);
+        const __m256i a0 = _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i*)in), _mm256_loadu_si256((const __m256i*)w)), ones);
+        const __m256i a1 = _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i*)(in + 32)), _mm256_loadu_si256((const __m256i*)(w + 32))), ones);
+        const __m256i a2 = _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i*)(in + 64)), _mm256_loadu_si256((const __m256i*)(w + 64))), ones);
+        const __m256i a3 = _mm256_madd_epi16(_mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i*)(in + 96)), _mm256_loadu_si256((const __m256i*)(w + 96))), ones);
+        const __m256i acc = _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3));
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        return bias + _mm_cvtsi128_si32(r);
+    }
     // All 32 rows in one call: the per-row version pays the (target-attributed, so not inlined)
     // call 32 times per evaluation, which is a few hundred cycles of pure overhead.
     __attribute__((target("avx2")))
@@ -2960,6 +3055,82 @@ namespace NNUE {
             int32_t sum = vaddvq_s32(vaddq_s32(acc0, acc1));
             for (; j < k; ++j) sum += (int32_t)row[j] * (int32_t)x[j];
             out[o] = bias[o] + sum;
+        }
+    }
+    // Specialized fixed-shape fc1 (32x64): load the 64-byte input once into four NEON registers.
+    __attribute__((target("+dotprod")))
+    static void s19Fc1Dotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        static_assert(S19_L2 == 32 && S19_L3 == 32, "fixed fc1 shape");
+        const int8x16_t x0 = vreinterpretq_s8_u8(vld1q_u8(x));
+        const int8x16_t x1 = vreinterpretq_s8_u8(vld1q_u8(x + 16));
+        const int8x16_t x2 = vreinterpretq_s8_u8(vld1q_u8(x + 32));
+        const int8x16_t x3 = vreinterpretq_s8_u8(vld1q_u8(x + 48));
+        for (int o = 0; o < 32; o += 4) {
+            const int8_t* r0 = w + (size_t)(o + 0) * 64;
+            const int8_t* r1 = w + (size_t)(o + 1) * 64;
+            const int8_t* r2 = w + (size_t)(o + 2) * 64;
+            const int8_t* r3 = w + (size_t)(o + 3) * 64;
+            int32x4_t a0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(r0), x0);
+            int32x4_t a1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(r1), x0);
+            int32x4_t a2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(r2), x0);
+            int32x4_t a3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(r3), x0);
+            a0 = vdotq_s32(a0, vld1q_s8(r0 + 16), x1); a1 = vdotq_s32(a1, vld1q_s8(r1 + 16), x1);
+            a2 = vdotq_s32(a2, vld1q_s8(r2 + 16), x1); a3 = vdotq_s32(a3, vld1q_s8(r3 + 16), x1);
+            a0 = vdotq_s32(a0, vld1q_s8(r0 + 32), x2); a1 = vdotq_s32(a1, vld1q_s8(r1 + 32), x2);
+            a2 = vdotq_s32(a2, vld1q_s8(r2 + 32), x2); a3 = vdotq_s32(a3, vld1q_s8(r3 + 32), x2);
+            a0 = vdotq_s32(a0, vld1q_s8(r0 + 48), x3); a1 = vdotq_s32(a1, vld1q_s8(r1 + 48), x3);
+            a2 = vdotq_s32(a2, vld1q_s8(r2 + 48), x3); a3 = vdotq_s32(a3, vld1q_s8(r3 + 48), x3);
+            const int32x4_t s01 = vpaddq_s32(a0, a1);
+            const int32x4_t s23 = vpaddq_s32(a2, a3);
+            vst1q_s32(out + o, vaddq_s32(vpaddq_s32(s01, s23), vld1q_s32(bias + o)));
+        }
+    }
+    // Specialized fixed-shape fc2 (1x128): eight unrolled SDOTs into four accumulators.
+    __attribute__((target("+dotprod")))
+    static int32_t s19Fc2Dotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x, int32_t bias) {
+        static_assert(2 * S19_L2 + 2 * S19_L3 == 128, "fixed fc2 shape");
+        int32x4_t a0 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w),      vreinterpretq_s8_u8(vld1q_u8(x)));
+        int32x4_t a1 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + 16), vreinterpretq_s8_u8(vld1q_u8(x + 16)));
+        int32x4_t a2 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + 32), vreinterpretq_s8_u8(vld1q_u8(x + 32)));
+        int32x4_t a3 = vdotq_s32(vdupq_n_s32(0), vld1q_s8(w + 48), vreinterpretq_s8_u8(vld1q_u8(x + 48)));
+        a0 = vdotq_s32(a0, vld1q_s8(w + 64),  vreinterpretq_s8_u8(vld1q_u8(x + 64)));
+        a1 = vdotq_s32(a1, vld1q_s8(w + 80),  vreinterpretq_s8_u8(vld1q_u8(x + 80)));
+        a2 = vdotq_s32(a2, vld1q_s8(w + 96),  vreinterpretq_s8_u8(vld1q_u8(x + 96)));
+        a3 = vdotq_s32(a3, vld1q_s8(w + 112), vreinterpretq_s8_u8(vld1q_u8(x + 112)));
+        return bias + vaddvq_s32(vaddq_s32(vaddq_s32(a0, a1), vaddq_s32(a2, a3)));
+    }
+    // Vectorized clipped-ReLU + squared-clipped-ReLU for 32 int32 inputs (Shift = 7 or 6).
+    template<int Shift>
+    static void s19Activate32Neon(const int32_t* NN_RESTRICT in, uint8_t* NN_RESTRICT out) {
+        static_assert(Shift == 6 || Shift == 7, "supported activation shift");
+        constexpr int32_t limit = (1 << (Shift + 7)) - 1;
+        constexpr int shift2 = 2 * Shift + 7;
+        const int32x4_t vlim = vdupq_n_s32(limit);
+        const int32x4_t zero = vdupq_n_s32(0);
+        const int32x4_t c127 = vdupq_n_s32(127);
+        for (int i = 0; i < 32; i += 16) {
+            const int32x4_t v0 = vld1q_s32(in + i);
+            const int32x4_t v1 = vld1q_s32(in + i + 4);
+            const int32x4_t v2 = vld1q_s32(in + i + 8);
+            const int32x4_t v3 = vld1q_s32(in + i + 12);
+            auto sqOf = [&](int32x4_t v) {
+                const int32x4_t a = vminq_s32(vqabsq_s32(v), vlim);
+                return vshrq_n_s32(vmulq_s32(a, a), shift2);
+            };
+            auto clOf = [&](int32x4_t v) {
+                return vminq_s32(vmaxq_s32(vshrq_n_s32(v, Shift), zero), c127);
+            };
+            const uint16x8_t sq01 = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(sqOf(v0))),
+                                                 vmovn_u32(vreinterpretq_u32_s32(sqOf(v1))));
+            const uint16x8_t sq23 = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(sqOf(v2))),
+                                                 vmovn_u32(vreinterpretq_u32_s32(sqOf(v3))));
+            vst1q_u8(out + i, vcombine_u8(vmovn_u16(sq01), vmovn_u16(sq23)));
+            const uint16x8_t cl01 = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(clOf(v0))),
+                                                 vmovn_u32(vreinterpretq_u32_s32(clOf(v1))));
+            const uint16x8_t cl23 = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(clOf(v2))),
+                                                 vmovn_u32(vreinterpretq_u32_s32(clOf(v3))));
+            vst1q_u8(out + 32 + i, vcombine_u8(vmovn_u16(cl01), vmovn_u16(cl23)));
         }
     }
     // Hardware only: safe to execute the kernel when this is true.
@@ -3878,6 +4049,15 @@ namespace NNUE {
             s19Fc0All(st->fc0w, packed, x, hst->fc0b, l0);
         }
         alignas(64) uint8_t in2[2 * S19_L2 + 2 * S19_L3];
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) {
+            s19Activate32AVX2<7>(l0, in2);
+        } else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) {
+            s19Activate32Neon<7>(l0, in2);
+        } else
+#endif
         for (int i = 0; i < S19_L2; ++i) {
             const int64_t s = ((int64_t)l0[i] * l0[i]) >> (2 * 7 + 7);    // squared clipped ReLU
             in2[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
@@ -3890,17 +4070,26 @@ namespace NNUE {
             Sf19Profile::Scope<Sf19Profile::Fc1> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (s19HasVNNI())
-                s19Fc1AllVNNI(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1FixedVNNI(hst->fc1w, in2, hst->fc1b, l1);
             else if (s19HasAvx2())
-                s19Fc1AllAVX2(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1FixedAVX2(hst->fc1w, in2, hst->fc1b, l1);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+            if (s19HasDotprod()) s19Fc1Dotprod(hst->fc1w, in2, hst->fc1b, l1);
             else if (s19UseNeon()) s19DotAllNeon(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #endif
             s19DotAllPortable(hst->fc1w, in2, hst->fc1b, l1, S19_L3, 2 * S19_L2);
         }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) {
+            s19Activate32AVX2<6>(l1, in2 + 2 * S19_L2);
+        } else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) {
+            s19Activate32Neon<6>(l1, in2 + 2 * S19_L2);
+        } else
+#endif
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
             in2[2 * S19_L2 + i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
@@ -3912,19 +4101,13 @@ namespace NNUE {
         {
             Sf19Profile::Scope<Sf19Profile::Fc2> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            if (s19HasVNNI()) {
-                const int32_t bias = 0;
-                int32_t out1 = 0;
-                s19Fc1AllVNNI(hst->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
-                fc2 = hst->fc2b + out1;
-            } else if (s19HasAvx2()) {
-                const int32_t bias = 0;
-                int32_t out1 = 0;
-                s19Fc1AllAVX2(hst->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
-                fc2 = hst->fc2b + out1;
-            } else
+            if (s19HasVNNI())
+                fc2 = s19Fc2FixedVNNI(hst->fc2w, in2, hst->fc2b);
+            else if (s19HasAvx2())
+                fc2 = s19Fc2FixedAVX2(hst->fc2w, in2, hst->fc2b);
+            else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(hst->fc2w, in2, &hst->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+            if (s19HasDotprod()) fc2 = s19Fc2Dotprod(hst->fc2w, in2, hst->fc2b);
             else if (s19UseNeon()) s19DotAllNeon(hst->fc2w, in2, &hst->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
             else
 #endif
