@@ -877,10 +877,11 @@ namespace NNUE {
     // split prefetches during feature discovery and only the remaining rows immediately before
     // applying; both also repeats the early rows (the old behavior), batch waits until application,
     // and off disables hints. ahead4/8/16 use chunked lookahead without discovery prefetching.
-    // ARM64 defaults to ahead4 (measured fastest on tablet with the fused 128-lane kernel,
-    // keeping 4 rows x 4 lines in flight without flooding the miss queue);
-    // other architectures default to split. The default helper has four explicit hints and one
-    // predictable branch for the optional extra lines, not a loop on the hot path.
+    // ARM64 defaults to ahead4 + 2-line (128B) prefetch (measured fastest on tablet with the fused
+    // 128-lane kernel: 437 vs 859 ns/row on cold 128-row refreshes and 6.76 vs 6.96-7.14 s bench 10,
+    // matching one exact 128-lane pass without holding unused lines in L1d);
+    // other architectures default to split with 4 lines. The default helper has four explicit hints
+    // and one predictable branch for the optional extra lines, not a loop on the hot path.
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
                            S19PrefetchAhead2, S19PrefetchAhead3, S19PrefetchAhead4,
@@ -888,11 +889,12 @@ namespace NNUE {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     static S19PrefetchMode s19PrefetchMode = S19PrefetchAhead4;
     static bool s19PrefetchEarly = false;
+    static int s19PrefetchLines = 2;
 #else
     static S19PrefetchMode s19PrefetchMode = S19PrefetchSplit;
     static bool s19PrefetchEarly = true;
-#endif
     static int s19PrefetchLines = 4;
+#endif
     static int s19RowChunk = 0;  // 0 = unchunked (one group per accumulator); >0 caps rows/pass for L1d
     // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
     // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
