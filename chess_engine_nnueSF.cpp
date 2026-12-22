@@ -350,6 +350,8 @@ void buildLMRTable(){
     }
 }
 
+static void initMagics(bool isRook);
+
 void initTables(){
     // Attacks
     int kdr[8]={1,1,-1,-1,2,2,-2,-2};
@@ -395,6 +397,10 @@ void initTables(){
         BLACK_PASSED_MASK[sq]=bm;
     }
     
+    // Magic bitboards (uses RAY, initialized above).
+    initMagics(false);
+    initMagics(true);
+
     // LMR Table (built from optLMRDiv100; rebuilt when LMRDivisor changes)
     buildLMRTable();
 }
@@ -408,11 +414,112 @@ inline Bitboard slideAttack(int d, int sq, Bitboard occ){
     }
     return ray;
 }
+
+// Fancy magic bitboards (861 KB total: 42 KB bishop + 819 KB rook).
+struct Magic {
+    Bitboard* attacks;
+    Bitboard mask;
+    Bitboard magic;
+    int shift;
+};
+static Bitboard BISHOP_TABLE[5248];
+static Bitboard ROOK_TABLE[102400];
+static Magic BISHOP_MAGICS[64];
+static Magic ROOK_MAGICS[64];
+
+static const Bitboard BISHOP_MAGIC_NUMS[64] = {
+    0x0002200125020088ULL, 0x1020124200610400ULL, 0x4004410409030201ULL, 0x8018160042002100ULL,
+    0x8711114011450020ULL, 0x0800822022000402ULL, 0x04264208600a0480ULL, 0x0040240208010880ULL,
+    0x120120021002008aULL, 0x0000901122040c40ULL, 0x1020040802084604ULL, 0x0800482080201002ULL,
+    0x2080020211800881ULL, 0x2004111002900000ULL, 0x0081112082202048ULL, 0x0004022108223022ULL,
+    0x0041940408080126ULL, 0x1208402401142400ULL, 0x0044023220240300ULL, 0x4004000840132000ULL,
+    0x0012001012100516ULL, 0x0101000200424200ULL, 0xc10450008a082014ULL, 0x1342408204440409ULL,
+    0x0110100008608100ULL, 0x8122100408012830ULL, 0x01284800a1080102ULL, 0x1114080004a02040ULL,
+    0x000d001011004002ULL, 0x0004820054880400ULL, 0x0201020100421080ULL, 0x001200208c440240ULL,
+    0x20042220128a2000ULL, 0x000a1a4300200800ULL, 0x0040105000880080ULL, 0x0080510800040040ULL,
+    0x0008042440440100ULL, 0x9110100880811041ULL, 0x0028084900284120ULL, 0x8401040480843200ULL,
+    0x0004420210004020ULL, 0x0004020802100400ULL, 0x0008082088001020ULL, 0x2804442204200800ULL,
+    0x1200404092000100ULL, 0x0040180800400820ULL, 0x4005100401014042ULL, 0xc028085903422020ULL,
+    0x1010841120108000ULL, 0x0200208828484000ULL, 0x2004221084040003ULL, 0x03090100c20a0000ULL,
+    0x400000200b440004ULL, 0x2000a88318020444ULL, 0x101022082814800dULL, 0x0802080825204090ULL,
+    0x0000803101104012ULL, 0x0420408048080528ULL, 0x21000040440a2100ULL, 0x2280102040840400ULL,
+    0x0004000020204100ULL, 0x4000002224900080ULL, 0x0000041002080108ULL, 0x0008221004011093ULL
+};
+static const Bitboard ROOK_MAGIC_NUMS[64] = {
+    0x2180108000204002ULL, 0x0240002000100448ULL, 0x0880100080082005ULL, 0x2080060800100080ULL,
+    0xb200020110042008ULL, 0x2100010002080400ULL, 0x0080010002000080ULL, 0x01000284a0420900ULL,
+    0x2000800080400030ULL, 0x0011400140201001ULL, 0x1002001422008040ULL, 0x8022804802801000ULL,
+    0x1105000800050010ULL, 0x0088800400800201ULL, 0x4004000148100244ULL, 0x200180007c800100ULL,
+    0x0080004000402008ULL, 0x0020084010004022ULL, 0x8008410017002001ULL, 0x04a0808008001000ULL,
+    0x0800828004000800ULL, 0x400081800c000a00ULL, 0x00475c0008100229ULL, 0x11809a0004008041ULL,
+    0x01c4400480012180ULL, 0x0000400180200080ULL, 0x2000410100200010ULL, 0x0010010100102408ULL,
+    0x0201000500100800ULL, 0x0430020080800400ULL, 0x0040420400080110ULL, 0x0022c40a000280c5ULL,
+    0x2100400020800098ULL, 0x02e0100044400020ULL, 0x0090002400e00800ULL, 0x4000400822001200ULL,
+    0x8002080005001100ULL, 0x0001000401000208ULL, 0x1010821004000108ULL, 0x00288100a2000044ULL,
+    0x0001008000410020ULL, 0x0040402010004000ULL, 0x8152008040220012ULL, 0x0428008010008008ULL,
+    0x8001000800110004ULL, 0x0002001020040400ULL, 0x8000211082040008ULL, 0x0800024904820024ULL,
+    0x1280084000201040ULL, 0x0220400020810900ULL, 0x0000100080200880ULL, 0x00001000200d0100ULL,
+    0x4108020040040040ULL, 0x8148040002008080ULL, 0x0010800200010080ULL, 0x0446040100608200ULL,
+    0x0208c01021048001ULL, 0x0401c00058802501ULL, 0x1000200040090011ULL, 0x4061002010010409ULL,
+    0x0116000c10282026ULL, 0x000100020400080bULL, 0x00000702300800c4ULL, 0x14240040240c8102ULL
+};
+
+static Bitboard magicMask(int sq, bool isRook) {
+    Bitboard m = 0;
+    int r = rankOf(sq), f = fileOf(sq);
+    if (isRook) {
+        for (int rr = r + 1; rr < 7; ++rr) m |= sqBB(rr * 8 + f);
+        for (int rr = r - 1; rr > 0; --rr) m |= sqBB(rr * 8 + f);
+        for (int ff = f + 1; ff < 7; ++ff) m |= sqBB(r * 8 + ff);
+        for (int ff = f - 1; ff > 0; --ff) m |= sqBB(r * 8 + ff);
+    } else {
+        for (int rr = r + 1, ff = f + 1; rr < 7 && ff < 7; ++rr, ++ff) m |= sqBB(rr * 8 + ff);
+        for (int rr = r + 1, ff = f - 1; rr < 7 && ff > 0; ++rr, --ff) m |= sqBB(rr * 8 + ff);
+        for (int rr = r - 1, ff = f + 1; rr > 0 && ff < 7; --rr, ++ff) m |= sqBB(rr * 8 + ff);
+        for (int rr = r - 1, ff = f - 1; rr > 0 && ff > 0; --rr, --ff) m |= sqBB(rr * 8 + ff);
+    }
+    return m;
+}
+
+static void initMagics(bool isRook) {
+    Magic* magics = isRook ? ROOK_MAGICS : BISHOP_MAGICS;
+    const Bitboard* nums = isRook ? ROOK_MAGIC_NUMS : BISHOP_MAGIC_NUMS;
+    Bitboard* table = isRook ? ROOK_TABLE : BISHOP_TABLE;
+    size_t offset = 0;
+    for (int sq = 0; sq < 64; ++sq) {
+        Bitboard mask = magicMask(sq, isRook);
+        int bits = popcount(mask);
+        int size = 1 << bits;
+        Magic& mg = magics[sq];
+        mg.attacks = table + offset;
+        mg.mask = mask;
+        mg.magic = nums[sq];
+        mg.shift = 64 - bits;
+        offset += (size_t)size;
+#ifndef NDEBUG
+        for (int i = 0; i < size; ++i) mg.attacks[i] = ~0ULL;
+#endif
+        Bitboard sub = 0;
+        do {
+            Bitboard att = isRook
+                ? (slideAttack(0,sq,sub)|slideAttack(1,sq,sub)|slideAttack(2,sq,sub)|slideAttack(3,sq,sub))
+                : (slideAttack(4,sq,sub)|slideAttack(5,sq,sub)|slideAttack(6,sq,sub)|slideAttack(7,sq,sub));
+            size_t idx = (size_t)((sub * mg.magic) >> mg.shift);
+            assert(mg.attacks[idx] == ~0ULL || mg.attacks[idx] == att);
+            mg.attacks[idx] = att;
+            sub = (sub - mask) & mask;
+        } while (sub);
+    }
+    assert(offset == (isRook ? 102400u : 5248u));
+}
+
 inline Bitboard getRookAttacks(int sq, Bitboard occ){
-    return slideAttack(0,sq,occ)|slideAttack(1,sq,occ)|slideAttack(2,sq,occ)|slideAttack(3,sq,occ);
+    const Magic& mg = ROOK_MAGICS[sq];
+    return mg.attacks[((occ & mg.mask) * mg.magic) >> mg.shift];
 }
 inline Bitboard getBishopAttacks(int sq, Bitboard occ){
-    return slideAttack(4,sq,occ)|slideAttack(5,sq,occ)|slideAttack(6,sq,occ)|slideAttack(7,sq,occ);
+    const Magic& mg = BISHOP_MAGICS[sq];
+    return mg.attacks[((occ & mg.mask) * mg.magic) >> mg.shift];
 }
 inline Bitboard getQueenAttacks(int sq, Bitboard occ){
     return getRookAttacks(sq,occ)|getBishopAttacks(sq,occ);
@@ -1293,42 +1400,56 @@ namespace NNUE {
         }
         return p;
     }
-    static inline void s19PosTargets(S19Pos& p) {
-        p.occ = 0;
-        for (int i = 0; i < 12; ++i) p.occ |= p.bb[i];
+    static inline void s19PosTargets(S19Pos& p, Bitboard knownOcc = ~Bitboard(0)) {
+        if (knownOcc == ~Bitboard(0)) {
+            p.occ = 0;
+            for (int i = 0; i < 12; ++i) p.occ |= p.bb[i];
+        } else {
+            p.occ = knownOcc;
+#ifndef NDEBUG
+            Bitboard check = 0;
+            for (int i = 0; i < 12; ++i) check |= p.bb[i];
+            assert(p.occ == check);
+#endif
+        }
         p.pawnTargets = p.bb[WN] | p.bb[WR] | p.bb[BN] | p.bb[BR];
         p.minorSliderTargets = p.occ & ~(p.bb[WQ] | p.bb[BQ] | p.bb[WK] | p.bb[BK]);
         p.queenTargets = p.occ & ~(p.bb[WK] | p.bb[BK]);
     }
     // The same position, but taken from the piece bitboards the board already keeps up to date
     // instead of walking the mailbox.
-    static S19Pos s19MakePosFrom(const Bitboard* pbb) {
+    static S19Pos s19MakePosFrom(const Bitboard* pbb, Bitboard knownOcc = ~Bitboard(0)) {
         S19Pos p;
         memcpy(p.bb, pbb, sizeof(p.bb));
-        s19PosTargets(p);
+        s19PosTargets(p, knownOcc);
         return p;
     }
     static Bitboard s19AttackersOf(const S19Pos& p, Bitboard squares) {
         Bitboard r = 0, s = squares;
+        const Bitboard bq = p.bb[WB] | p.bb[BB] | p.bb[WQ] | p.bb[BQ];
+        const Bitboard rq = p.bb[WR] | p.bb[BR] | p.bb[WQ] | p.bb[BQ];
+        const Bitboard nn = p.bb[WN] | p.bb[BN];
         while (s) {
             const int sq = pop_lsb(s);
             // a white pawn attacks `sq` from the squares a black pawn on `sq` would attack, and back
             r |= (PAWN_ATT[BLACK][sq] & p.bb[WP]) | (PAWN_ATT[WHITE][sq] & p.bb[BP]);
-            r |= KNIGHT_ATT[sq] & (p.bb[WN] | p.bb[BN]);
-            r |= KING_ATT[sq] & (p.bb[WK] | p.bb[BK]);
-            r |= getBishopAttacks(sq, p.occ) & (p.bb[WB] | p.bb[BB] | p.bb[WQ] | p.bb[BQ]);
-            r |= getRookAttacks(sq, p.occ) & (p.bb[WR] | p.bb[BR] | p.bb[WQ] | p.bb[BQ]);
+            r |= KNIGHT_ATT[sq] & nn;
+            r |= getBishopAttacks(sq, p.occ) & bq;
+            r |= getRookAttacks(sq, p.occ) & rq;
         }
         return r;
     }
-    // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
-    // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting. `truncated` reports a list that did not fit;
-    // a truncated list is not a superset of the real one, so the caller must not use it.
+    // Threat tuples whose attacker stands on a square in `src` (callers pass either ~0 for a full
+    // enumeration, or `dirty | s19AttackersOf(pos, dirty)` which already covers every attacker of
+    // `dst`). No two pieces share a square, and intersecting each piece bitboard with `src` keeps
+    // the emitted tuples sorted in ascending (attacker, from, to) order without touching uninvolved
+    // pieces.
     static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap,
                                bool* truncated = nullptr) {
         int n = 0;
         if (truncated) *truncated = false;
+        assert(src == ~Bitboard(0) || dst == 0 || (s19AttackersOf(pos, dst) & ~src) == 0);
+        (void)dst;
         auto emit = [&](int attacker, int from, int to) {
             if (n >= cap) { if (truncated) *truncated = true; return; }
             out[n].attacker = (uint8_t)attacker;
@@ -1336,25 +1457,21 @@ namespace NNUE {
             out[n].to = (uint8_t)to;
             ++n;
         };
-        // A piece standing off the interesting squares only matters if it attacks one of them, so
-        // its attack set is trimmed to `dst` first and is usually empty -- this is what keeps the
-        // per-move cost to a few dozen tuples instead of a full enumeration.
         for (int c = 0; c < 2; ++c) {
-            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)];
+            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)] & src;
             while (pawns) {
                 const int from = pop_lsb(pawns);
                 Bitboard att = PAWN_ATT[c][from] & pos.pawnTargets;
-                if (!(sqBB(from) & src)) att &= dst;
                 while (att) emit(c * 8 + 1, from, pop_lsb(att));
             }
             for (int pt = PT_KNIGHT; pt <= PT_QUEEN; ++pt) {
+                Bitboard pcs = pos.bb[makePiece(c, pt)] & src;
+                if (!pcs) continue;
                 const int sfType = pt + 1;
                 const Bitboard targets = (sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets;
-                Bitboard pcs = pos.bb[makePiece(c, pt)];
                 while (pcs) {
                     const int from = pop_lsb(pcs);
                     Bitboard att = s19Attacks(sfType, from, pos.occ, c) & targets;
-                    if (!(sqBB(from) & src)) att &= dst;
                     while (att) emit(c * 8 + sfType, from, pop_lsb(att));
                 }
             }
@@ -1405,6 +1522,36 @@ namespace NNUE {
             }
         }
         return n;
+    }
+    // Emit only pawn-pair weight rows involving squares in `pawnDirty` (whose pawn occupancy or
+    // colour differs between the two positions). Because every emitted pair touches a changed
+    // pawn square, no pair can match across before/after, so callers push directly without sorting
+    // or merging.
+    template<class Push>
+    static bool s19EmitChangedPairs(const S19Pos& pos, Bitboard pawnDirty, int p, int ksq, bool isAdd, Push&& push) {
+        const Bitboard allPawns = pos.bb[WP] | pos.bb[BP];
+        const Bitboard dirtyHere = pawnDirty & allPawns;
+        Bitboard d = dirtyHere;
+        while (d) {
+            const int u = pop_lsb(d);
+            const int cu = ((pos.bb[WP] >> u) & 1) ? WHITE : BLACK;
+            const int fu = fileOf(u);
+            Bitboard nbrs = allPawns & (FILE_MASKS[fu] | ADJ_FILE_MASKS[fu]);
+            while (nbrs) {
+                const int v = pop_lsb(nbrs);
+                if (v == u) continue;
+                if ((sqBB(v) & dirtyHere) && v < u) continue;
+                const int a = u < v ? u : v;
+                const int b = u < v ? v : u;
+                const int cv = ((pos.bb[WP] >> v) & 1) ? WHITE : BLACK;
+                const int ca = u < v ? cu : cv;
+                const int cb = u < v ? cv : cu;
+                const int8_t* w = s19->pairW +
+                    (size_t)(s19PairIndex(p, ksq, a, ca, b, cb) - S19_PAIR_BASE) * S19_L;
+                if (!push(w, isAdd)) return false;
+            }
+        }
+        return true;
     }
     // Every active pawn-pair index for one perspective, sorted and unique.
     static int s19PairIndices(const S19Pos& pos, int persp, int ksq, int* out, int cap) {
@@ -1814,23 +1961,8 @@ namespace NNUE {
         }
         const Bitboard pawnDirty = (e.pos.bb[WP] ^ pos.bb[WP]) | (e.pos.bb[BP] ^ pos.bb[BP]);
         if (pawnDirty) {
-            S19Pair before[S19_MAX_LOCAL], after[S19_MAX_LOCAL]; bool truncBefore = false, truncAfter = false;
-            const int bn = s19PairTuples(e.pos, before, S19_MAX_LOCAL, &truncBefore);
-            const int an = s19PairTuples(pos, after, S19_MAX_LOCAL, &truncAfter);
-            if (truncBefore || truncAfter) return -1;
-            auto pairRow = [&](const S19Pair& q) {
-                return s19->pairW + (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
-            };
-            int i = 0, j = 0;
-            while (i < bn || j < an) {
-                int cmp;
-                if (i >= bn) cmp = 1;
-                else if (j >= an) cmp = -1;
-                else cmp = (int)s19PairKey(before[i]) - (int)s19PairKey(after[j]);
-                if (cmp < 0) { if (!push(pairRow(before[i++]), false)) return -1; }
-                else if (cmp > 0) { if (!push(pairRow(after[j++]), true)) return -1; }
-                else { ++i; ++j; }
-            }
+            if (!s19EmitChangedPairs(e.pos, pawnDirty, p, ksq, false, push)) return -1;
+            if (!s19EmitChangedPairs(pos,   pawnDirty, p, ksq, true,  push)) return -1;
         }
         if (dirty) {
             S19Tuple tuples[S19_MAX_LOCAL]; uint32_t before[S19_MAX_LOCAL], after[S19_MAX_LOCAL];
@@ -1873,7 +2005,7 @@ namespace NNUE {
             s19RefreshFullInto(b, p, acc);
         } else {
             const int ksq = kingSquare(b, p), block = s19Block(b.pieceBB, p);
-            const S19Pos pos = s19MakePosFrom(b.pieceBB);
+            const S19Pos pos = s19MakePosFrom(b.pieceBB, b.allBB);
             const uint64_t generation = s19FinnyGeneration.load(std::memory_order_relaxed);
             S19FinnyEntry& e = s19FinnyCache[s19FinnyIndex(p, ksq, block)];
             if (e.generation != generation) {
@@ -1950,17 +2082,25 @@ namespace NNUE {
     static S19Pos s19PosBefore(const Board& b, const Move& m) {
         S19Pos p;
         memcpy(p.bb, b.pieceBB, sizeof(p.bb));
+        Bitboard occ = b.allBB;
         const int finalPiece = (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) ? m.promo : m.piece;
         p.bb[finalPiece] &= ~sqBB(m.to);
+        occ &= ~sqBB(m.to);
         p.bb[m.piece] |= sqBB(m.from);
-        if (m.captured != EMPTY) p.bb[m.captured] |= sqBB(s19CaptureSquare(m));
+        occ |= sqBB(m.from);
+        if (m.captured != EMPTY) {
+            const Bitboard capBB = sqBB(s19CaptureSquare(m));
+            p.bb[m.captured] |= capBB;
+            occ |= capBB;
+        }
         if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {
             int rookFrom, rookTo; s19CastleSquares(m, rookFrom, rookTo);
             const int rookPiece = makePiece(colorOf(m.piece), PT_ROOK);
             p.bb[rookPiece] &= ~sqBB(rookTo);
             p.bb[rookPiece] |= sqBB(rookFrom);
+            occ = (occ & ~sqBB(rookTo)) | sqBB(rookFrom);
         }
-        s19PosTargets(p);
+        s19PosTargets(p, occ);
         return p;
     }
     // The board's mailbox is already post-move. Only the squares touched by the move differ from
@@ -1989,7 +2129,7 @@ namespace NNUE {
         s19MoveSquares(m, side, dirty, pawnMoved);
 
         const S19Pos posBefore = s19PosBefore(b, m);
-        const S19Pos posAfter = s19MakePosFrom(b.pieceBB);
+        const S19Pos posAfter = s19MakePosFrom(b.pieceBB, b.allBB);
         const int ksqBefore[2] = {__builtin_ctzll(posBefore.bb[WK]), __builtin_ctzll(posBefore.bb[BK])};
         const int ksqAfter[2] = {__builtin_ctzll(b.pieceBB[WK]), __builtin_ctzll(b.pieceBB[BK])};
 
@@ -2004,32 +2144,26 @@ namespace NNUE {
         // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
         // exactly what a threat index is made of) in one sort per side, and only the keys that
         // really changed are turned into feature indices, once per perspective.
-        S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
-        int pairBeforeN = 0, pairAfterN = 0;
-        // One flag per enumeration: each of them reports its own overflow, and any of the four makes
-        // the whole diff unusable.
-        bool trunc[4] = {false, false, false, false};
-        if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL, &trunc[0]);
-            pairAfterN  = s19PairTuples(posAfter,  pairAfter,  S19_MAX_LOCAL, &trunc[1]);
-        }
+        bool truncBefore = false, truncAfter = false;
         uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
         int keyBeforeN = 0, keyAfterN = 0;
         if (!full[0] || !full[1]) {
             S19Tuple tuples[S19_MAX_LOCAL];
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
+            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
             for (int i = 0; i < k; ++i)
                 keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
+            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
         }
         // A list that did not fit is not a superset of the true one, so a diff built from it would
         // leave rows behind and the accumulator would drift away from the position for the rest of
         // the search. Rebuild both perspectives from scratch instead: slower, always exact.
-        if (trunc[0] || trunc[1] || trunc[2] || trunc[3]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+        if (truncBefore || truncAfter) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+
+        const Bitboard pawnDirty = pawnMoved ? ((posBefore.bb[WP] ^ posAfter.bb[WP]) | (posBefore.bb[BP] ^ posAfter.bb[BP])) : 0;
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
         // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
@@ -2054,6 +2188,7 @@ namespace NNUE {
                 if (s19PrefetchEarly) s19PrefetchRow(w);
                 accs[n] = acc; rows[n] = w; add[n] = (uint8_t)isAdd; ++n;
             };
+            auto pushBool = [&](const int8_t* w, bool isAdd) { push(w, isAdd ? 1 : 0); return !overfull; };
             push(psqRow(m.piece, m.from), 0);
             if (m.captured != EMPTY) push(psqRow(m.captured, capSq), 0);
             push(psqRow(finalPiece, m.to), 1);
@@ -2064,21 +2199,9 @@ namespace NNUE {
                 push(psqRow(rookPiece, rookFrom), 0);
                 push(psqRow(rookPiece, rookTo), 1);
             }
-            if (pawnMoved) {
-                auto pairRow = [&](const S19Pair& q) {
-                    return s19->pairW +
-                           (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
-                };
-                int i = 0, j = 0;
-                while (i < pairBeforeN || j < pairAfterN) {
-                    int cmp;
-                    if (i >= pairBeforeN) cmp = 1;
-                    else if (j >= pairAfterN) cmp = -1;
-                    else cmp = (int)s19PairKey(pairBefore[i]) - (int)s19PairKey(pairAfter[j]);
-                    if (cmp < 0)      { push(pairRow(pairBefore[i++]), 0); }
-                    else if (cmp > 0) { push(pairRow(pairAfter[j++]), 1); }
-                    else { ++i; ++j; }
-                }
+            if (pawnDirty) {
+                s19EmitChangedPairs(posBefore, pawnDirty, p, ksq, false, pushBool);
+                s19EmitChangedPairs(posAfter,  pawnDirty, p, ksq, true,  pushBool);
             }
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
             auto threatRow = [&](uint32_t key) {
@@ -2350,6 +2473,27 @@ namespace NNUE {
     // All 32 rows in one call: the per-row version pays the (target-attributed, so not inlined)
     // call 32 times per evaluation, which is a few hundred cycles of pure overhead.
     __attribute__((target("avx2")))
+    static void s19Fc1AllAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT in,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n, int k) {
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (int o = 0; o < n; ++o) {
+            const int8_t* row = w + (size_t)o * k;
+            __m256i acc = _mm256_setzero_si256();
+            int j = 0;
+            for (; j + 32 <= k; j += 32) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i*)(row + j));
+                const __m256i xv = _mm256_loadu_si256((const __m256i*)(in + j));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, wv), ones));
+            }
+            __m128i r = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+            r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+            int32_t sum = _mm_cvtsi128_si32(r);
+            for (; j < k; ++j) sum += (int32_t)row[j] * (int32_t)in[j];
+            out[o] = bias[o] + sum;
+        }
+    }
+    __attribute__((target("avx2")))
     static void s19Fc0AllAVX2(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
                               const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out, int n) {
         const __m256i ones = _mm256_set1_epi16(1);
@@ -2429,9 +2573,40 @@ namespace NNUE {
         return ok;
     }
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2")))
+    static int s19Fc0NonzeroGroupsAVX2(const uint8_t* x, uint8_t* groups) {
+        static uint64_t lut[256];
+        static bool lutInit = []() {
+            for (int m = 0; m < 256; ++m) {
+                uint64_t v = 0; int k = 0;
+                for (int bit = 0; bit < 8; ++bit)
+                    if ((m >> bit) & 1) v |= (uint64_t)bit << (8 * k++);
+                lut[m] = v;
+            }
+            return true;
+        }();
+        (void)lutInit;
+        const __m256i zero = _mm256_setzero_si256();
+        uint8_t tmp[S19_FC0_GROUPS + 8];
+        int n = 0;
+        for (int b = 0; b < S19_FC0_GROUPS; b += 8) {
+            const __m256i v = _mm256_loadu_si256((const __m256i*)(x + b * 4));
+            const unsigned m = (unsigned)(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) & 0xFF);
+            const uint64_t packed = lut[m] + (uint64_t)b * 0x0101010101010101ULL;
+            memcpy(tmp + n, &packed, sizeof(packed));
+            n += __builtin_popcount(m);
+        }
+        memcpy(groups, tmp, (size_t)n);
+        return n;
+    }
+#endif
     // Scan once, then share the nonzero group list across all 32 outputs. The branchless store
     // keeps the 36.8%-zero search distribution from turning into 256 unpredictable branches.
     static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) return s19Fc0NonzeroGroupsAVX2(x, groups);
+#endif
         int n = 0;
         for (int g = 0; g < S19_FC0_GROUPS; ++g) {
             uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
@@ -2516,6 +2691,121 @@ namespace NNUE {
         vst1q_s32(out + 28, vaddq_s32(a7, vld1q_s32(bias + 28)));
     }
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static void s19Fc0SparseVNNI(const int8_t* NN_RESTRICT packed, const uint8_t* NN_RESTRICT x,
+                                 const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out,
+                                 const uint8_t* NN_RESTRICT groups, int n) {
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+        __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+        __m256i b2 = _mm256_setzero_si256(), b3 = _mm256_setzero_si256();
+        int i = 0;
+        for (; i + 2 <= n; i += 2) {
+            uint32_t v0, v1;
+            memcpy(&v0, x + groups[i] * 4, sizeof(v0));
+            memcpy(&v1, x + groups[i + 1] * 4, sizeof(v1));
+            const int8_t* w0 = packed + groups[i] * S19_FC0_PACKED_GROUP;
+            const int8_t* w1 = packed + groups[i + 1] * S19_FC0_PACKED_GROUP;
+            const __m256i x0 = _mm256_set1_epi32((int32_t)v0);
+            const __m256i x1 = _mm256_set1_epi32((int32_t)v1);
+            a0 = _mm256_dpbusd_epi32(a0, x0, _mm256_loadu_si256((const __m256i*)(w0 + 0)));
+            a1 = _mm256_dpbusd_epi32(a1, x0, _mm256_loadu_si256((const __m256i*)(w0 + 32)));
+            a2 = _mm256_dpbusd_epi32(a2, x0, _mm256_loadu_si256((const __m256i*)(w0 + 64)));
+            a3 = _mm256_dpbusd_epi32(a3, x0, _mm256_loadu_si256((const __m256i*)(w0 + 96)));
+            b0 = _mm256_dpbusd_epi32(b0, x1, _mm256_loadu_si256((const __m256i*)(w1 + 0)));
+            b1 = _mm256_dpbusd_epi32(b1, x1, _mm256_loadu_si256((const __m256i*)(w1 + 32)));
+            b2 = _mm256_dpbusd_epi32(b2, x1, _mm256_loadu_si256((const __m256i*)(w1 + 64)));
+            b3 = _mm256_dpbusd_epi32(b3, x1, _mm256_loadu_si256((const __m256i*)(w1 + 96)));
+        }
+        if (i < n) {
+            uint32_t v0; memcpy(&v0, x + groups[i] * 4, sizeof(v0));
+            const int8_t* w0 = packed + groups[i] * S19_FC0_PACKED_GROUP;
+            const __m256i x0 = _mm256_set1_epi32((int32_t)v0);
+            a0 = _mm256_dpbusd_epi32(a0, x0, _mm256_loadu_si256((const __m256i*)(w0 + 0)));
+            a1 = _mm256_dpbusd_epi32(a1, x0, _mm256_loadu_si256((const __m256i*)(w0 + 32)));
+            a2 = _mm256_dpbusd_epi32(a2, x0, _mm256_loadu_si256((const __m256i*)(w0 + 64)));
+            a3 = _mm256_dpbusd_epi32(a3, x0, _mm256_loadu_si256((const __m256i*)(w0 + 96)));
+        }
+        _mm256_storeu_si256((__m256i*)(out + 0),  _mm256_add_epi32(_mm256_add_epi32(a0, b0), _mm256_loadu_si256((const __m256i*)(bias + 0))));
+        _mm256_storeu_si256((__m256i*)(out + 8),  _mm256_add_epi32(_mm256_add_epi32(a1, b1), _mm256_loadu_si256((const __m256i*)(bias + 8))));
+        _mm256_storeu_si256((__m256i*)(out + 16), _mm256_add_epi32(_mm256_add_epi32(a2, b2), _mm256_loadu_si256((const __m256i*)(bias + 16))));
+        _mm256_storeu_si256((__m256i*)(out + 24), _mm256_add_epi32(_mm256_add_epi32(a3, b3), _mm256_loadu_si256((const __m256i*)(bias + 24))));
+    }
+    // 256-bit VNNI (AVX-512VL) directly scanning packed weights in sequential order: avoids both
+    // the separate group-list scan and 512-bit port/frequency limits, using two independent
+    // 4-YMM accumulator chains across 4 groups per loop step.
+    __attribute__((target("avx512vnni,avx512bw,avx512vl")))
+    static void s19Fc0SparseVNNIDirect(const int8_t* NN_RESTRICT packed, const uint8_t* NN_RESTRICT x,
+                                       const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+        __m256i b0 = _mm256_setzero_si256(), b1 = _mm256_setzero_si256();
+        __m256i b2 = _mm256_setzero_si256(), b3 = _mm256_setzero_si256();
+        for (int g = 0; g < S19_FC0_GROUPS; g += 4) {
+            uint32_t v0, v1, v2, v3;
+            memcpy(&v0, x + g * 4 + 0,  sizeof(v0));
+            memcpy(&v1, x + g * 4 + 4,  sizeof(v1));
+            memcpy(&v2, x + g * 4 + 8,  sizeof(v2));
+            memcpy(&v3, x + g * 4 + 12, sizeof(v3));
+            const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
+            if (v0) {
+                const __m256i xv = _mm256_set1_epi32((int32_t)v0);
+                a0 = _mm256_dpbusd_epi32(a0, xv, _mm256_loadu_si256((const __m256i*)(w + 0)));
+                a1 = _mm256_dpbusd_epi32(a1, xv, _mm256_loadu_si256((const __m256i*)(w + 32)));
+                a2 = _mm256_dpbusd_epi32(a2, xv, _mm256_loadu_si256((const __m256i*)(w + 64)));
+                a3 = _mm256_dpbusd_epi32(a3, xv, _mm256_loadu_si256((const __m256i*)(w + 96)));
+            }
+            if (v1) {
+                const __m256i xv = _mm256_set1_epi32((int32_t)v1);
+                b0 = _mm256_dpbusd_epi32(b0, xv, _mm256_loadu_si256((const __m256i*)(w + 128)));
+                b1 = _mm256_dpbusd_epi32(b1, xv, _mm256_loadu_si256((const __m256i*)(w + 160)));
+                b2 = _mm256_dpbusd_epi32(b2, xv, _mm256_loadu_si256((const __m256i*)(w + 192)));
+                b3 = _mm256_dpbusd_epi32(b3, xv, _mm256_loadu_si256((const __m256i*)(w + 224)));
+            }
+            if (v2) {
+                const __m256i xv = _mm256_set1_epi32((int32_t)v2);
+                a0 = _mm256_dpbusd_epi32(a0, xv, _mm256_loadu_si256((const __m256i*)(w + 256)));
+                a1 = _mm256_dpbusd_epi32(a1, xv, _mm256_loadu_si256((const __m256i*)(w + 288)));
+                a2 = _mm256_dpbusd_epi32(a2, xv, _mm256_loadu_si256((const __m256i*)(w + 320)));
+                a3 = _mm256_dpbusd_epi32(a3, xv, _mm256_loadu_si256((const __m256i*)(w + 352)));
+            }
+            if (v3) {
+                const __m256i xv = _mm256_set1_epi32((int32_t)v3);
+                b0 = _mm256_dpbusd_epi32(b0, xv, _mm256_loadu_si256((const __m256i*)(w + 384)));
+                b1 = _mm256_dpbusd_epi32(b1, xv, _mm256_loadu_si256((const __m256i*)(w + 416)));
+                b2 = _mm256_dpbusd_epi32(b2, xv, _mm256_loadu_si256((const __m256i*)(w + 448)));
+                b3 = _mm256_dpbusd_epi32(b3, xv, _mm256_loadu_si256((const __m256i*)(w + 480)));
+            }
+        }
+        _mm256_storeu_si256((__m256i*)(out + 0),  _mm256_add_epi32(_mm256_add_epi32(a0, b0), _mm256_loadu_si256((const __m256i*)(bias + 0))));
+        _mm256_storeu_si256((__m256i*)(out + 8),  _mm256_add_epi32(_mm256_add_epi32(a1, b1), _mm256_loadu_si256((const __m256i*)(bias + 8))));
+        _mm256_storeu_si256((__m256i*)(out + 16), _mm256_add_epi32(_mm256_add_epi32(a2, b2), _mm256_loadu_si256((const __m256i*)(bias + 16))));
+        _mm256_storeu_si256((__m256i*)(out + 24), _mm256_add_epi32(_mm256_add_epi32(a3, b3), _mm256_loadu_si256((const __m256i*)(bias + 24))));
+    }
+    __attribute__((target("avx2")))
+    static void s19Fc0SparseAVX2(const int8_t* NN_RESTRICT packed, const uint8_t* NN_RESTRICT x,
+                                 const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out,
+                                 const uint8_t* NN_RESTRICT groups, int n) {
+        const __m256i ones = _mm256_set1_epi16(1);
+        __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256();
+        __m256i a2 = _mm256_setzero_si256(), a3 = _mm256_setzero_si256();
+        for (int i = 0; i < n; ++i) {
+            const int g = groups[i];
+            uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
+            const __m256i xv = _mm256_set1_epi32((int32_t)v);
+            const int8_t* w = packed + g * S19_FC0_PACKED_GROUP;
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)w)), ones));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)(w + 32))), ones));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)(w + 64))), ones));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)(w + 96))), ones));
+        }
+        _mm256_storeu_si256((__m256i*)out,        _mm256_add_epi32(a0, _mm256_loadu_si256((const __m256i*)bias)));
+        _mm256_storeu_si256((__m256i*)(out + 8),  _mm256_add_epi32(a1, _mm256_loadu_si256((const __m256i*)(bias + 8))));
+        _mm256_storeu_si256((__m256i*)(out + 16), _mm256_add_epi32(a2, _mm256_loadu_si256((const __m256i*)(bias + 16))));
+        _mm256_storeu_si256((__m256i*)(out + 24), _mm256_add_epi32(a3, _mm256_loadu_si256((const __m256i*)(bias + 24))));
+    }
+#endif
     static void s19Fc0Dense(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         const int v = s19Fc0Variant();
@@ -2535,7 +2825,10 @@ namespace NNUE {
     }
     static void s19Fc0SparsePacked(const int8_t* packed, const uint8_t* x, const int32_t* bias,
                                     int32_t* out, const uint8_t* groups, int n) {
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasVNNI()) { s19Fc0SparseVNNI(packed, x, bias, out, groups, n); return; }
+        if (s19HasAvx2()) { s19Fc0SparseAVX2(packed, x, bias, out, groups, n); return; }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
         if (s19HasDotprod()) { s19Fc0SparseDotprod(packed, x, bias, out, groups, n); return; }
         if (s19UseNeon()) { s19Fc0SparseNeon(packed, x, bias, out, groups, n); return; }
 #endif
@@ -2544,7 +2837,13 @@ namespace NNUE {
     static void s19Fc0All(const int8_t* rowMajor, const int8_t* packed, const uint8_t* x,
                           const int32_t* bias, int32_t* out) {
         bool trySparse = s19Fc0SparseMode == S19Fc0SparseOn;
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        // On AVX2 (without VNNI), branchless sparse packing is ~1.85x faster than dense.
+        // On AVX-512 VNNI, dense sequential vpdpbusd beats sparse in real search (branchy direct
+        // scanning hurts branch prediction across diverse positions; indirect group gathers lose
+        // sequential prefetching). NN_FC0_SPARSE=1 still forces branchless sparse VNNI for testing.
+        if (s19Fc0SparseMode == S19Fc0SparseAuto && !s19HasVNNI() && s19HasAvx2()) trySparse = true;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
         if (s19Fc0SparseMode == S19Fc0SparseAuto && s19UseNeon()) trySparse = true;
 #endif
         if (trySparse && packed) {
@@ -2570,7 +2869,7 @@ namespace NNUE {
     }
     static const char* s19DenseInUse() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        return s19HasVNNI() ? "vnni" : "portable";
+        return s19HasVNNI() ? "vnni" : (s19HasAvx2() ? "avx2" : "portable");
 #elif defined(__aarch64__) && defined(__ARM_NEON)
         return s19HasDotprod() ? "dotprod" : (s19UseNeon() ? "neon" : "portable");
 #else
@@ -2804,10 +3103,22 @@ namespace NNUE {
     }
 
     struct S19SparseTest { const char* name; void (*fn)(const int8_t*, const uint8_t*, const int32_t*, int32_t*, const uint8_t*, int); };
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static void s19Fc0SparseVNNIDirectTest(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                           int32_t* out, const uint8_t*, int) {
+        s19Fc0SparseVNNIDirect(packed, x, bias, out);
+    }
+#endif
     static int s19Fc0SparseSelfTest(int iters) {
-        S19SparseTest tests[4]; int nt = 0;
+        S19SparseTest tests[5]; int nt = 0;
         tests[nt++] = {"portable packed", s19Fc0SparsePortable};
-#if defined(__aarch64__) && defined(__ARM_NEON)
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (s19HasAvx2()) tests[nt++] = {"avx2", s19Fc0SparseAVX2};
+        if (s19HasVNNI()) {
+            tests[nt++] = {"vnni", s19Fc0SparseVNNI};
+            tests[nt++] = {"vnni-direct", s19Fc0SparseVNNIDirectTest};
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
         tests[nt++] = {"neon", s19Fc0SparseNeon};
         if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19Fc0SparseDotprod};
 #endif
@@ -2816,7 +3127,7 @@ namespace NNUE {
         vector<uint8_t> x(S19_L + 1);
         int32_t bias[S19_L2 + 1], ref[S19_L2 + 1], rowRef[S19_L2 + 1], got[S19_L2 + 1];
         uint8_t groups[S19_FC0_GROUPS];
-        int64_t mismatch[4]{}, worst[4]{}; int64_t refMismatch = 0, refWorst = 0, groupMismatch = 0;
+        int64_t mismatch[5]{}, worst[5]{}; int64_t refMismatch = 0, refWorst = 0, groupMismatch = 0;
         uint64_t rng = 0xD1B54A32D192ED03ULL;
         for (int pat = 0; pat < cases; ++pat) {
             for (int j = 0; j < S19_L2 * S19_L; ++j)
@@ -3002,7 +3313,10 @@ namespace NNUE {
             if (layer == 0) {
                 if (s19HasAvx2()) tests[nt++] = {"avx2", s19Fc0AllAVX2Test};
                 if (s19HasVNNI()) tests[nt++] = {"vnni", s19Fc0AllVNNITest};
-            } else if (s19HasVNNI()) tests[nt++] = {"vnni", s19Fc1AllVNNI};
+            } else {
+                if (s19HasAvx2()) tests[nt++] = {"avx2", s19Fc1AllAVX2};
+                if (s19HasVNNI()) tests[nt++] = {"vnni", s19Fc1AllVNNI};
+            }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
             tests[nt++] = {"neon", s19DotAllNeon};
             if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19DotAllDotprod};
@@ -3092,6 +3406,8 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (s19HasVNNI())
                 s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            else if (s19HasAvx2())
+                s19Fc1AllAVX2(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
             if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
@@ -3119,6 +3435,11 @@ namespace NNUE {
                 const int32_t bias = 0;
                 int32_t out1 = 0;
                 s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+                fc2 = st->fc2b + out1;
+            } else if (s19HasAvx2()) {
+                const int32_t bias = 0;
+                int32_t out1 = 0;
+                s19Fc1AllAVX2(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
                 fc2 = st->fc2b + out1;
             } else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
@@ -4515,30 +4836,71 @@ bool seeGE(const Board& b, const Move& m, int threshold){
     return res != 0;
 }
 
-void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
+// Lazy, stable move picker: avoids sorting the tail on cutoffs and defers seeGE(0) on non-promo
+// captures until they actually reach the front of the queue. Preserves exact tie-breaking order of
+// the original stable insertion sort (strict '>' pick + stable shift-extract) and caches seeState
+// (0 = unknown, 1 = SEE>=0, 2 = SEE<0, 3 = deferred capture awaiting lazy SEE>=0).
+struct MovePicker {
+    const Board& b;
+    MoveList& list;
     int scores[MAX_MOVES];
-    for (int i=0;i<list.count;i++){
-        Move& m = list.moves[i];
-        if (m == ttMove) scores[i]=2000000;
-        else if (m.flag==PROMOTION||m.flag==PROMO_CAPTURE) scores[i]=900000+baseValue[typeOf(m.promo)];
-        else if (m.captured!=EMPTY) {
-            int mvvlva = baseValue[typeOf(m.captured)]*16 - baseValue[typeOf(m.piece)];
-            // Winning/equal captures first; losing captures are tried after quiet moves.
-            int chScore = capHist[(int)m.piece][(int)m.to][typeOf(m.captured)] / 16;
-            scores[i] = seeGE(b, m, 0) ? 1000000 + mvvlva + chScore : -200000 + mvvlva + chScore;
+    uint8_t seeState[MAX_MOVES];
+    int idx = 0;
+
+    MovePicker(const Board& board, MoveList& ml, Move ttMove, Move counter,
+               int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr) : b(board), list(ml) {
+        for (int i = 0; i < list.count; ++i) {
+            const Move& m = list.moves[i];
+            seeState[i] = 0;
+            if (m == ttMove) scores[i] = 2000000;
+            else if (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) scores[i] = 900000 + baseValue[typeOf(m.promo)];
+            else if (m.captured != EMPTY) {
+                int mvvlva = baseValue[typeOf(m.captured)] * 16 - baseValue[typeOf(m.piece)];
+                int chScore = capHist[(int)m.piece][(int)m.to][typeOf(m.captured)] / 16;
+                scores[i] = 1000000 + mvvlva + chScore;
+                seeState[i] = 3; // verified lazily only if this capture becomes the top candidate
+            }
+            else if (m == killers[ply][0]) scores[i] = 800000;
+            else if (m == killers[ply][1]) scores[i] = 790000;
+            else if (counter.from != -1 && m == counter) scores[i] = 780000;
+            else scores[i] = history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
         }
-        else if (m == killers[ply][0]) scores[i]=800000;
-        else if (m == killers[ply][1]) scores[i]=790000;
-        else if (counter.from != -1 && m == counter) scores[i]=780000;
-        else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
     }
-    for (int i=1;i<list.count;i++){
-        int sc=scores[i]; Move mv=list.moves[i];
-        int j=i-1;
-        while (j>=0 && scores[j]<sc) { scores[j+1]=scores[j]; list.moves[j+1]=list.moves[j]; j--; }
-        scores[j+1]=sc; list.moves[j+1]=mv;
+
+    inline Move next(uint8_t& outSee) {
+        while (idx < list.count) {
+            int best = idx, bestScore = scores[idx];
+            for (int j = idx + 1; j < list.count; ++j)
+                if (scores[j] > bestScore) { bestScore = scores[j]; best = j; }
+            if (seeState[best] == 3) {
+                if (seeGE(b, list.moves[best], 0)) {
+                    seeState[best] = 1;
+                } else {
+                    seeState[best] = 2;
+                    scores[best] -= 1200000;
+                    continue;
+                }
+            }
+            Move mv = list.moves[best];
+            int sc = scores[best];
+            uint8_t ss = seeState[best];
+            if (best != idx) {
+                for (int j = best; j > idx; --j) {
+                    list.moves[j] = list.moves[j - 1];
+                    scores[j] = scores[j - 1];
+                    seeState[j] = seeState[j - 1];
+                }
+                list.moves[idx] = mv;
+                scores[idx] = sc;
+                seeState[idx] = ss;
+            }
+            outSee = ss;
+            ++idx;
+            return mv;
+        }
+        return NO_MOVE;
     }
-}
+};
 
 #ifdef USE_SYZYGY
 // ---------------------------------------------------------------------------
@@ -4743,16 +5105,20 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     MoveList list; 
     generateMoves(b, list, !inCheck);
     Move qTTMove = (tte.key == key) ? tte.best : NO_MOVE;   // best move found by the main search at this position
-    orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
+    MovePicker picker(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
 
     int legalCount = 0;
-    for (int i=0;i<list.count;i++){
-        Move m = list.moves[i];
+    uint8_t mSee = 0;
+    Move m;
+    while ((m = picker.next(mSee)).from != -1) {
         if (!inCheck && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) {
             int captValue = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
             if (standPat + captValue + 200 < alpha) continue;
-            // SEE pruning: don't search captures that lose material
-            if (m.captured!=EMPTY && !seeGE(b, m, 0)) continue;
+            // SEE pruning: don't search captures that lose material (reuse cached seeState)
+            if (m.captured!=EMPTY) {
+                if (mSee == 2) continue;
+                if (mSee == 0 && !seeGE(b, m, 0)) continue;
+            }
         }
         Undo& u = undoStack[ply]; makeMove(b,m,u);
         prefetchTT(ttKey(b));
@@ -4913,11 +5279,14 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         if (!(ttHit && ttDepthV >= depth-3 && ttScoreV < probCutBeta)) {
             MoveList& pl = pcLists[ply];
             generateMoves(b, pl, true);
-            orderMoves(b, pl, ttMove, NO_MOVE, nullptr, ply);
-            for (int i=0;i<pl.count;i++){
-                Move m = pl.moves[i];
+            MovePicker pcPicker(b, pl, ttMove, NO_MOVE, nullptr, ply);
+            const int pcThresh = probCutBeta - staticEval;
+            uint8_t pcSee = 0;
+            Move m;
+            while ((m = pcPicker.next(pcSee)).from != -1) {
                 if (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) continue;
-                if (!seeGE(b, m, probCutBeta - staticEval)) continue;
+                if (pcSee == 2 && pcThresh >= 0) continue;
+                if (!(pcSee == 1 && pcThresh <= 0) && !seeGE(b, m, pcThresh)) continue;
                 Undo& pu = pcUndo[ply];
                 makeMove(b, m, pu);
                 prefetchTT(ttKey(b));
@@ -4955,7 +5324,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     if (ply > 1 && moveStack[ply-2].from != -1)
         ch2 = contHist2[(int)moveStack[ply-2].piece][(int)moveStack[ply-2].to];
 
-    orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
+    MovePicker picker(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
 
     int bestScore = -INF_SCORE;
     Move bestMove = NO_MOVE;
@@ -4966,8 +5335,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     Move capturesTried[16];
     int captureCount = 0;
 
-    for (int idx=0; idx<list.count; idx++){
-        Move m = list.moves[idx];
+    uint8_t mSee = 0;
+    Move m;
+    while ((m = picker.next(mSee)).from != -1) {
         if (ply == 0 && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
@@ -4980,7 +5350,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
+            legalCount>0 && bestScore > -MATE_THRESHOLD) {
+            const int seeThresh = -optSeePruneCoeff * depth;
+            if (mSee == 2 && seeThresh == 0) continue;
+            if (!(mSee == 1 && seeThresh <= 0) && !seeGE(b, m, seeThresh)) continue;
+        }
 
         // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
         if (!pvNode && !inCheck && depth<=6 && isQuiet &&
@@ -5009,8 +5383,12 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             if (hs < -optHistPruneCoeff*depth) continue;
         }
 
-        // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
-        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && !seeGE(b, m, 0));
+        // Losing captures (SEE < 0) are searched late; reuse cached seeState from MovePicker.
+        bool badCapture = false;
+        if (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0) {
+            if (mSee == 2) badCapture = true;
+            else if (mSee == 0) badCapture = !seeGE(b, m, 0);
+        }
 
         Undo& u = undoStack[ply]; makeMove(b, m, u);
         prefetchTT(ttKey(b));
@@ -6904,6 +7282,22 @@ static void s19Fc0BenchPortableSparse(const int8_t*, const int8_t* packed, const
     uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
     NNUE::s19Fc0SparsePortable(packed, x, bias, out, groups, n);
 }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static void s19Fc0BenchAvx2Dense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19Fc0AllAVX2(w, x, bias, out, NNUE::S19_L2);
+}
+static void s19Fc0BenchAvx2Sparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseAVX2(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchVnniSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseVNNI(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchVnniDirect(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    NNUE::s19Fc0SparseVNNIDirect(packed, x, bias, out);
+}
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
 static void s19Fc0BenchNeonDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
     NNUE::s19DotAllNeon(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
@@ -6965,6 +7359,16 @@ int s19Fc0BenchMain(int argc, char* argv[]) {
     kernels[nk++] = {"portable-dense", s19Fc0BenchPortableDense};
     kernels[nk++] = {"active-dense", s19Fc0BenchActiveDense};
     kernels[nk++] = {"portable-sparse", s19Fc0BenchPortableSparse};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (NNUE::s19HasAvx2()) {
+        kernels[nk++] = {"avx2-dense", s19Fc0BenchAvx2Dense};
+        kernels[nk++] = {"avx2-sparse", s19Fc0BenchAvx2Sparse};
+    }
+    if (NNUE::s19HasVNNI()) {
+        kernels[nk++] = {"vnni-sparse", s19Fc0BenchVnniSparse};
+        kernels[nk++] = {"vnni-direct", s19Fc0BenchVnniDirect};
+    }
+#endif
 #if defined(__aarch64__) && defined(__ARM_NEON)
     kernels[nk++] = {"neon-dense", s19Fc0BenchNeonDense};
     kernels[nk++] = {"neon-sparse", s19Fc0BenchNeonSparse};
