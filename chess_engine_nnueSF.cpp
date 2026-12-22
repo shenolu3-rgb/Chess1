@@ -834,6 +834,7 @@ namespace NNUE {
     enum S19Fc0SparseMode { S19Fc0SparseAuto, S19Fc0SparseOn, S19Fc0SparseOff };
     static S19Fc0SparseMode s19Fc0SparseMode = S19Fc0SparseAuto;
     static int s19Fc0SparseMin = 64;  // 25% zero groups; dense fallback below this threshold
+    static int s19Fc0PfMode = 2;      // ARM64 sparse fc0 prefetch: 0=off, 1=1-line d2, 2=2-line d2, 4=2-line d4
     static void s19InitFc0Sparse() {
         const char* v = getenv("NN_FC0_SPARSE");
         if (v && *v) {
@@ -847,6 +848,12 @@ namespace NNUE {
             const int n = atoi(v);
             if (n >= 0 && n <= S19_FC0_GROUPS) s19Fc0SparseMin = n;
             else cerr << "info string NN_FC0_SPARSE_MIN=" << v << " ignored (0..256)" << endl;
+        }
+        v = getenv("NN_FC0_PF");
+        if (v && *v) {
+            const int n = atoi(v);
+            if (n == 0 || n == 1 || n == 2 || n == 4) s19Fc0PfMode = n;
+            else cerr << "info string NN_FC0_PF=" << v << " ignored (0, 1, 2 or 4)" << endl;
         }
     }
 
@@ -2996,16 +3003,15 @@ namespace NNUE {
     static int s19Fc0NonzeroGroupsAVX2(const uint8_t* x, uint8_t* groups) {
         const uint64_t* lut = s19Fc0GroupLut();
         const __m256i zero = _mm256_setzero_si256();
-        uint8_t tmp[S19_FC0_GROUPS + 8];
         int n = 0;
         for (int b = 0; b < S19_FC0_GROUPS; b += 8) {
             const __m256i v = _mm256_loadu_si256((const __m256i*)(x + b * 4));
             const unsigned m = (unsigned)(~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v, zero))) & 0xFF);
             const uint64_t packed = lut[m] + (uint64_t)b * 0x0101010101010101ULL;
-            memcpy(tmp + n, &packed, sizeof(packed));
+            // Caller provides S19_FC0_GROUPS + 8 bytes (and n <= b <= 248, so [n, n+8) <= 256).
+            memcpy(groups + n, &packed, sizeof(packed));
             n += __builtin_popcount(m);
         }
-        memcpy(groups, tmp, (size_t)n);
         return n;
     }
 #endif
@@ -3016,7 +3022,6 @@ namespace NNUE {
         static const uint32_t kBits1[4] = {16u, 32u, 64u, 128u};
         const uint32x4_t bits0 = vld1q_u32(kBits0);
         const uint32x4_t bits1 = vld1q_u32(kBits1);
-        uint8_t tmp[S19_FC0_GROUPS + 8];
         int n = 0;
         for (int b = 0; b < S19_FC0_GROUPS; b += 8) {
             const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(x + b * 4));
@@ -3025,10 +3030,9 @@ namespace NNUE {
             const uint32x4_t nz1 = vtstq_u32(v1, v1);
             const unsigned m = vaddvq_u32(vorrq_u32(vandq_u32(nz0, bits0), vandq_u32(nz1, bits1)));
             const uint64_t packed = lut[m] + (uint64_t)b * 0x0101010101010101ULL;
-            memcpy(tmp + n, &packed, sizeof(packed));
+            memcpy(groups + n, &packed, sizeof(packed));
             n += __builtin_popcount(m);
         }
-        memcpy(groups, tmp, (size_t)n);
         return n;
     }
 #endif
@@ -3100,31 +3104,31 @@ namespace NNUE {
         vst1q_s32(out + 24, vaddq_s32(a6, vld1q_s32(bias + 24)));
         vst1q_s32(out + 28, vaddq_s32(a7, vld1q_s32(bias + 28)));
     }
+    // PfMode: 0=no prefetch, 1=1 line (64B) at +2, 2=2 lines (128B) at +2, 4=2 lines (128B) at +4.
+    template<int PfMode>
     __attribute__((target("+dotprod")))
-    static void s19Fc0SparseDotprod(const int8_t* packed, const uint8_t* x, const int32_t* bias,
-                                    int32_t* out, const uint8_t* groups, int n) {
+    static void s19Fc0SparseDotprodImpl(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                        int32_t* out, const uint8_t* groups, int n) {
         int32x4_t a0 = vdupq_n_s32(0), a1 = vdupq_n_s32(0), a2 = vdupq_n_s32(0), a3 = vdupq_n_s32(0);
         int32x4_t a4 = vdupq_n_s32(0), a5 = vdupq_n_s32(0), a6 = vdupq_n_s32(0), a7 = vdupq_n_s32(0);
         int32x4_t b0 = vdupq_n_s32(0), b1 = vdupq_n_s32(0), b2 = vdupq_n_s32(0), b3 = vdupq_n_s32(0);
         int32x4_t b4 = vdupq_n_s32(0), b5 = vdupq_n_s32(0), b6 = vdupq_n_s32(0), b7 = vdupq_n_s32(0);
-        if (n > 0) {
-            const int8_t* pf0 = packed + (int)groups[0] * S19_FC0_PACKED_GROUP;
-            __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
-        }
-        if (n > 1) {
-            const int8_t* pf1 = packed + (int)groups[1] * S19_FC0_PACKED_GROUP;
-            __builtin_prefetch(pf1, 0, 3); __builtin_prefetch(pf1 + 64, 0, 3);
+        auto pfGroup = [&](int idx) {
+            const int8_t* pf = packed + (int)groups[idx] * S19_FC0_PACKED_GROUP;
+            __builtin_prefetch(pf, 0, 3);
+            if constexpr (PfMode >= 2) __builtin_prefetch(pf + 64, 0, 3);
+        };
+        if constexpr (PfMode > 0) {
+            constexpr int prime = PfMode == 4 ? 4 : 2;
+            const int pEnd = n < prime ? n : prime;
+            for (int p = 0; p < pEnd; ++p) pfGroup(p);
         }
         int i = 0;
         for (; i + 2 <= n; i += 2) {
-            if (i + 3 < n) {
-                const int8_t* pf0 = packed + (int)groups[i + 2] * S19_FC0_PACKED_GROUP;
-                const int8_t* pf1 = packed + (int)groups[i + 3] * S19_FC0_PACKED_GROUP;
-                __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
-                __builtin_prefetch(pf1, 0, 3); __builtin_prefetch(pf1 + 64, 0, 3);
-            } else if (i + 2 < n) {
-                const int8_t* pf0 = packed + (int)groups[i + 2] * S19_FC0_PACKED_GROUP;
-                __builtin_prefetch(pf0, 0, 3); __builtin_prefetch(pf0 + 64, 0, 3);
+            if constexpr (PfMode > 0) {
+                constexpr int dist = PfMode == 4 ? 4 : 2;
+                if (i + dist + 1 < n) { pfGroup(i + dist); pfGroup(i + dist + 1); }
+                else if (i + dist < n) pfGroup(i + dist);
             }
             const int g0 = groups[i], g1 = groups[i + 1];
             uint32_t v0, v1;
@@ -3164,6 +3168,13 @@ namespace NNUE {
         vst1q_s32(out + 20, vaddq_s32(a5, vld1q_s32(bias + 20)));
         vst1q_s32(out + 24, vaddq_s32(a6, vld1q_s32(bias + 24)));
         vst1q_s32(out + 28, vaddq_s32(a7, vld1q_s32(bias + 28)));
+    }
+    static void s19Fc0SparseDotprod(const int8_t* packed, const uint8_t* x, const int32_t* bias,
+                                    int32_t* out, const uint8_t* groups, int n) {
+        if (__builtin_expect(s19Fc0PfMode == 2, 1)) s19Fc0SparseDotprodImpl<2>(packed, x, bias, out, groups, n);
+        else if (s19Fc0PfMode == 0) s19Fc0SparseDotprodImpl<0>(packed, x, bias, out, groups, n);
+        else if (s19Fc0PfMode == 1) s19Fc0SparseDotprodImpl<1>(packed, x, bias, out, groups, n);
+        else s19Fc0SparseDotprodImpl<4>(packed, x, bias, out, groups, n);
     }
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -3322,7 +3333,7 @@ namespace NNUE {
         if (s19Fc0SparseMode == S19Fc0SparseAuto && s19UseNeon()) trySparse = true;
 #endif
         if (trySparse && packed) {
-            uint8_t groups[S19_FC0_GROUPS];
+            uint8_t groups[S19_FC0_GROUPS + 8];
             const int n = s19Fc0NonzeroGroups(x, groups);
             if (s19Fc0SparseMode == S19Fc0SparseOn || S19_FC0_GROUPS - n >= s19Fc0SparseMin) {
                 s19Fc0SparsePacked(packed, x, bias, out, groups, n); return;
@@ -3601,7 +3612,7 @@ namespace NNUE {
         vector<int8_t> w((size_t)S19_L2 * S19_L + 1), packed((size_t)S19_L2 * S19_L + 1);
         vector<uint8_t> x(S19_L + 1);
         int32_t bias[S19_L2 + 1], ref[S19_L2 + 1], rowRef[S19_L2 + 1], got[S19_L2 + 1];
-        uint8_t groups[S19_FC0_GROUPS];
+        uint8_t groups[S19_FC0_GROUPS + 8];
         int64_t mismatch[5]{}, worst[5]{}; int64_t refMismatch = 0, refWorst = 0, groupMismatch = 0;
         uint64_t rng = 0xD1B54A32D192ED03ULL;
         for (int pat = 0; pat < cases; ++pat) {
@@ -7759,7 +7770,7 @@ static void s19Fc0BenchActiveDense(const int8_t* w, const int8_t*, const uint8_t
     NNUE::s19Fc0Dense(w, x, bias, out);
 }
 static void s19Fc0BenchPortableSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
-    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
     NNUE::s19Fc0SparsePortable(packed, x, bias, out, groups, n);
 }
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -7767,11 +7778,11 @@ static void s19Fc0BenchAvx2Dense(const int8_t* w, const int8_t*, const uint8_t* 
     NNUE::s19Fc0AllAVX2(w, x, bias, out, NNUE::S19_L2);
 }
 static void s19Fc0BenchAvx2Sparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
-    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
     NNUE::s19Fc0SparseAVX2(packed, x, bias, out, groups, n);
 }
 static void s19Fc0BenchVnniSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
-    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
     NNUE::s19Fc0SparseVNNI(packed, x, bias, out, groups, n);
 }
 static void s19Fc0BenchVnniDirect(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
@@ -7783,15 +7794,27 @@ static void s19Fc0BenchNeonDense(const int8_t* w, const int8_t*, const uint8_t* 
     NNUE::s19DotAllNeon(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
 }
 static void s19Fc0BenchNeonSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
-    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
     NNUE::s19Fc0SparseNeon(packed, x, bias, out, groups, n);
 }
 static void s19Fc0BenchDotprodDense(const int8_t* w, const int8_t*, const uint8_t* x, const int32_t* bias, int32_t* out) {
     NNUE::s19DotAllDotprod(w, x, bias, out, NNUE::S19_L2, NNUE::S19_L);
 }
 static void s19Fc0BenchDotprodSparse(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
-    uint8_t groups[NNUE::S19_FC0_GROUPS]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
-    NNUE::s19Fc0SparseDotprod(packed, x, bias, out, groups, n);
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseDotprodImpl<2>(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchDotprodSparsePf0(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseDotprodImpl<0>(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchDotprodSparsePf1(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseDotprodImpl<1>(packed, x, bias, out, groups, n);
+}
+static void s19Fc0BenchDotprodSparsePf4(const int8_t*, const int8_t* packed, const uint8_t* x, const int32_t* bias, int32_t* out) {
+    uint8_t groups[NNUE::S19_FC0_GROUPS + 8]; const int n = NNUE::s19Fc0NonzeroGroups(x, groups);
+    NNUE::s19Fc0SparseDotprodImpl<4>(packed, x, bias, out, groups, n);
 }
 #endif
 int s19Fc0BenchMain(int argc, char* argv[]) {
@@ -7835,7 +7858,7 @@ int s19Fc0BenchMain(int argc, char* argv[]) {
         NNUE::s19TransformPortable(a0, s.x); NNUE::s19TransformPortable(a1, s.x + NNUE::S19_HALF);
         real.push_back(s);
     }
-    S19Fc0BenchKernel kernels[8]; int nk = 0;
+    S19Fc0BenchKernel kernels[12]; int nk = 0;
     kernels[nk++] = {"portable-dense", s19Fc0BenchPortableDense};
     kernels[nk++] = {"active-dense", s19Fc0BenchActiveDense};
     kernels[nk++] = {"portable-sparse", s19Fc0BenchPortableSparse};
@@ -7855,6 +7878,9 @@ int s19Fc0BenchMain(int argc, char* argv[]) {
     if (NNUE::s19CpuHasDotprod()) {
         kernels[nk++] = {"dotprod-dense", s19Fc0BenchDotprodDense};
         kernels[nk++] = {"dotprod-sparse", s19Fc0BenchDotprodSparse};
+        kernels[nk++] = {"dp-sparse-pf0", s19Fc0BenchDotprodSparsePf0};
+        kernels[nk++] = {"dp-sparse-pf1", s19Fc0BenchDotprodSparsePf1};
+        kernels[nk++] = {"dp-sparse-pf4", s19Fc0BenchDotprodSparsePf4};
     }
 #endif
     struct Pattern { const char* name; const vector<S19Fc0BenchSample>* samples; };
@@ -7866,12 +7892,12 @@ int s19Fc0BenchMain(int argc, char* argv[]) {
     for (const Pattern& p : patterns) {
         int zeros = 0;
         for (const auto& s : *p.samples) {
-            uint8_t groups[NNUE::S19_FC0_GROUPS];
+            uint8_t groups[NNUE::S19_FC0_GROUPS + 8];
             zeros += NNUE::S19_FC0_GROUPS - NNUE::s19Fc0NonzeroGroups(s.x, groups);
         }
         cout << p.name << " zero 4-byte groups: " << fixed << setprecision(2) << (double)zeros / p.samples->size()
              << " / " << NNUE::S19_FC0_GROUPS << " (" << p.samples->size() << " samples)\n";
-        double runs[8][3]{};
+        double runs[12][3]{};
         for (int r = 0; r < 3; ++r) for (int q = 0; q < nk; ++q) {
             const int k = (q + r) % nk;
             int32_t out[NNUE::S19_L2];
