@@ -1,15 +1,19 @@
 # GCC/Clang or MinGW-w64. Fathom includes tbchess.c; do not link it separately.
 # Release defaults to -O3 -DNDEBUG. Use DEBUG=1 for -O0 -g with assertions, or
-# ASSERTS=1 to keep -O3 with assertions. PROFILE=1 enables sf19profile; run make clean
-# when switching configurations.
+# ASSERTS=1 to keep -O3 with assertions. PROFILE=1 enables sf19profile; LTO=1 enables
+# link-time optimization (-flto). Run make clean when switching configurations.
 BUILD_MAKEFILE := $(firstword $(MAKEFILE_LIST))
 FATHOM := third_party/fathom
 ARCH ?= -march=native
 DEBUG ?= 0
 ASSERTS ?= $(DEBUG)
 PROFILE ?= 0
+LTO ?= 0
 ifeq ($(PROFILE),1)
 PROFILE_FLAGS := -DSF19_PROFILE
+endif
+ifeq ($(LTO),1)
+LTO_FLAGS := -flto
 endif
 ifeq ($(DEBUG),1)
 CFLAGS ?= -O0 -g
@@ -29,16 +33,16 @@ EXE := .exe
 endif
 
 engine$(EXE): chess_engine_nnueSF.cpp tbprobe.o $(BUILD_MAKEFILE)
-	$(CXX) $(CXXFLAGS) $(ARCH) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY chess_engine_nnueSF.cpp tbprobe.o -o $@
+	$(CXX) $(CXXFLAGS) $(ARCH) $(LTO_FLAGS) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY chess_engine_nnueSF.cpp tbprobe.o -o $@
 
 tbprobe.o: $(FATHOM)/tbprobe.c $(FATHOM)/tbchess.c $(FATHOM)/tbprobe.h $(FATHOM)/tbconfig.h $(FATHOM)/stdendian.h $(BUILD_MAKEFILE)
-	$(CC) $(CFLAGS) $(ARCH) -std=gnu11 -pthread $(TBFLAGS) $(ASSERT_FLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(ARCH) $(LTO_FLAGS) -std=gnu11 -pthread $(TBFLAGS) $(ASSERT_FLAGS) -c $< -o $@
 
 # --- Profile-guided optimization (PGO) experiment ---------------------------
 # `make pgo` builds an instrumented binary, trains it on the bench workload,
 # then rebuilds with the collected profile as `engine_pgo`. PGO only changes
 # code layout/inlining decisions: bench node counts must stay EXACTLY the
-# same as the non-PGO build (bench 6 = 23352, bench 10 = 386904 here).
+# same as the non-PGO build (bench 6 = 26078, bench 10 = 520859 here).
 # GCC and Clang (including Termux's clang drivers) use different profile
 # flows, detected from the compiler's --version banner:
 #   GCC:   -fprofile-generate / -fprofile-use
@@ -69,8 +73,8 @@ PGO_OBJ := $(PGO_DIR)/chess_engine_nnueSF.o
 .PHONY: pgo-gen
 pgo-gen: tbprobe.o $(BUILD_MAKEFILE)
 	@mkdir -p $(PGO_DIR)
-	$(CXX) $(CXXFLAGS) $(ARCH) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_GENFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
-	$(CXX) -pthread $(PGO_GENFLAGS) $(PGO_OBJ) tbprobe.o -o engine_pgo_gen$(EXE)
+	$(CXX) $(CXXFLAGS) $(ARCH) $(LTO_FLAGS) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_GENFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
+	$(CXX) $(LTO_FLAGS) -pthread $(PGO_GENFLAGS) $(PGO_OBJ) tbprobe.o -o engine_pgo_gen$(EXE)
 
 # Phase 2: train. Stale profile data is cleared first so it cannot
 # contaminate the build. Workload: bench 10 + bench 6 (the 8-position suite
@@ -90,8 +94,8 @@ pgo-train: pgo-gen
 engine_pgo$(EXE): tbprobe.o $(BUILD_MAKEFILE) pgo-train
 	$(PGO_MERGE)
 	@mkdir -p $(PGO_DIR)
-	$(CXX) $(CXXFLAGS) $(ARCH) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_USEFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
-	$(CXX) -pthread $(PGO_USEFLAGS) $(PGO_OBJ) tbprobe.o -o $@
+	$(CXX) $(CXXFLAGS) $(ARCH) $(LTO_FLAGS) -std=c++17 -pthread $(TBFLAGS) $(ASSERT_FLAGS) $(PROFILE_FLAGS) -DUSE_SYZYGY $(PGO_USEFLAGS) -c chess_engine_nnueSF.cpp -o $(PGO_OBJ)
+	$(CXX) $(LTO_FLAGS) -pthread $(PGO_USEFLAGS) $(PGO_OBJ) tbprobe.o -o $@
 
 .PHONY: pgo
 pgo: engine_pgo$(EXE)
