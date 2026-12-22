@@ -5533,6 +5533,9 @@ public:
 SearchWorker workers[MAX_THREADS];
 
 bool softScalingActive = false;          // current search scales the soft time limit (clock games)
+// Set by 'go' in a clock game with only one possible move: there is nothing to choose, so the search
+// stops after depth 1 (enough for a score), or right at 'ponderhit' if it was pondering.
+bool instantReply = false;
 inline uint64_t totalSearchNodes() {
     uint64_t n = nodeCount;
     for (int i = 0; i < searchThreads; ++i)
@@ -5682,6 +5685,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         // above is being written) restarts the clock and then clears the flag, so a clear flag
         // guarantees the new start time here.
         const bool pondering = ponderFlag;
+        if (instantReply && !pondering) break;
         elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
 
         if (softScalingActive) {
@@ -6445,6 +6449,7 @@ void uciLoop(string pending = "") {
             perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+            if (instantReply) stopFlag = true;   // only one move: don't finish the iteration first
             ponderFlag = false;
         } else if (token == "go") {
             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
@@ -6513,6 +6518,11 @@ void uciLoop(string pending = "") {
                 timeLimit = (hasDepth || nodeLimit || isInfinite || isPonder) ? 1000000000LL : 5000;
             }
             if (hasMoveTime) { nextHardLimitMs = 0; nextSoftScaling = false; }
+            instantReply = false;
+            if (hasClock && !hasMoveTime && !hasDepth && !nodeLimit && !isInfinite) {
+                generateLegalMoves(board, legal);
+                instantReply = (restrictRootMoves ? rootSearchMoves.size() : legal.size()) == 1;
+            }
             
             ttEnsure();
             stopFlag = false;
