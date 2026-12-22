@@ -876,7 +876,8 @@ namespace NNUE {
     // predictable branch for the optional extra lines, not a loop on the hot path.
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
-                           S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
+                           S19PrefetchAhead2, S19PrefetchAhead3, S19PrefetchAhead4,
+                           S19PrefetchAhead6, S19PrefetchAhead8, S19PrefetchAhead16 };
 #if defined(__aarch64__) && defined(__ARM_NEON)
     static S19PrefetchMode s19PrefetchMode = S19PrefetchAhead4;
     static bool s19PrefetchEarly = false;
@@ -885,6 +886,7 @@ namespace NNUE {
     static bool s19PrefetchEarly = true;
 #endif
     static int s19PrefetchLines = 4;
+    static int s19RowChunk = 0;  // 0 = unchunked (one group per accumulator); >0 caps rows/pass for L1d
     // The rare path is a separate, out-of-line function: with the loop inside the inline helper the
     // compiler stopped inlining it, and 109 M calls per `bench 13` made that measurable (about 10 %).
     // Kept this way the default is four inlined prefetches and one predictable branch.
@@ -902,8 +904,14 @@ namespace NNUE {
         const char* v = getenv("NN_PREFETCH_LINES");
         if (v && *v) {
             const int n = atoi(v);
-            if (n == 4 || n == 8 || n == 16) s19PrefetchLines = n;
-            else cerr << "info string NN_PREFETCH_LINES=" << v << " ignored (4, 8 or 16)" << endl;
+            if (n == 2 || n == 4 || n == 8 || n == 16) s19PrefetchLines = n;
+            else cerr << "info string NN_PREFETCH_LINES=" << v << " ignored (2, 4, 8 or 16)" << endl;
+        }
+        v = getenv("NN_ROW_CHUNK");
+        if (v && *v) {
+            const int n = atoi(v);
+            if (n >= 0 && n <= 2048) s19RowChunk = n;
+            else cerr << "info string NN_ROW_CHUNK=" << v << " ignored (0..2048)" << endl;
         }
         v = getenv("NN_PREFETCH_MODE");
         if (!v || !*v) return;
@@ -911,10 +919,13 @@ namespace NNUE {
         else if (strcmp(v, "both") == 0) s19PrefetchMode = S19PrefetchBoth;
         else if (strcmp(v, "batch") == 0) s19PrefetchMode = S19PrefetchBatch;
         else if (strcmp(v, "off") == 0) s19PrefetchMode = S19PrefetchOff;
+        else if (strcmp(v, "ahead2") == 0) s19PrefetchMode = S19PrefetchAhead2;
+        else if (strcmp(v, "ahead3") == 0) s19PrefetchMode = S19PrefetchAhead3;
         else if (strcmp(v, "ahead4") == 0) s19PrefetchMode = S19PrefetchAhead4;
+        else if (strcmp(v, "ahead6") == 0) s19PrefetchMode = S19PrefetchAhead6;
         else if (strcmp(v, "ahead8") == 0) s19PrefetchMode = S19PrefetchAhead8;
         else if (strcmp(v, "ahead16") == 0) s19PrefetchMode = S19PrefetchAhead16;
-        else { cerr << "info string NN_PREFETCH_MODE=" << v << " ignored (split, both, batch, off, ahead4, ahead8 or ahead16)" << endl; return; }
+        else { cerr << "info string NN_PREFETCH_MODE=" << v << " ignored (split, both, batch, off, ahead2, ahead3, ahead4, ahead6, ahead8 or ahead16)" << endl; return; }
         s19PrefetchEarly = s19PrefetchMode == S19PrefetchSplit || s19PrefetchMode == S19PrefetchBoth;
     }
     static void s19BuildCpScale();     // defined with the output code, needed by the loader
@@ -1798,7 +1809,7 @@ namespace NNUE {
         }
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    template<bool UsePrefetch>
+    template<bool UsePrefetch, bool TwoLine = false>
     __attribute__((noinline)) static void s19ApplyRowsNeonImpl(int16_t** NN_RESTRICT accs,
                                                               const int8_t* const* NN_RESTRICT rows,
                                                               const uint8_t* NN_RESTRICT add, int n, int dist) {
@@ -1818,6 +1829,10 @@ namespace NNUE {
             S19_NEON_PAIR(op, r8,  r9,   64); S19_NEON_PAIR(op, r10, r11,  80); \
             S19_NEON_PAIR(op, r12, r13,  96); S19_NEON_PAIR(op, r14, r15, 112); \
         } while (0)
+        auto pf2 = [](const int8_t* p) {
+            __builtin_prefetch(p + 0,  0, 3);
+            __builtin_prefetch(p + 64, 0, 3);
+        };
         auto pf4 = [](const int8_t* p) {
             __builtin_prefetch(p + 0,   0, 3);
             __builtin_prefetch(p + 64,  0, 3);
@@ -1829,11 +1844,17 @@ namespace NNUE {
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            if (__builtin_expect(s19RowChunk > 0, 0) && k - i + 1 > s19RowChunk)
+                k = i + s19RowChunk - 1;
             if (k == i) {
                 if constexpr (UsePrefetch) {
-                    if (i == 0) s19PrefetchRow(rows[0]);
+                    if (i == 0) {
+                        if constexpr (TwoLine) pf2(rows[0]); else s19PrefetchRow(rows[0]);
+                    }
                     const int pfEnd = min(i + 1 + dist, n);
-                    for (int j = i + 1; j < pfEnd; ++j) s19PrefetchRow(rows[j]);
+                    for (int j = i + 1; j < pfEnd; ++j) {
+                        if constexpr (TwoLine) pf2(rows[j]); else s19PrefetchRow(rows[j]);
+                    }
                 }
                 if (add[i]) s19RowAddNeon(accs[i], rows[i]);
                 else        s19RowSubNeon(accs[i], rows[i]);
@@ -1862,7 +1883,9 @@ namespace NNUE {
             const int pfFirst = UsePrefetch ? min(dist, cnt) : 0;
             const int tail = cnt - pfFirst;
             if constexpr (UsePrefetch) {
-                for (int j = 0; j < pfFirst; ++j) s19PrefetchRow(curRows[j]);
+                for (int j = 0; j < pfFirst; ++j) {
+                    if constexpr (TwoLine) pf2(curRows[j]); else s19PrefetchRow(curRows[j]);
+                }
             }
             for (int base = 0; base < S19_L; base += 128) {
                 int16_t* acc = accs[i] + base;
@@ -1874,15 +1897,25 @@ namespace NNUE {
                 int16x8_t r10 = vld1q_s16(acc + 80),  r11 = vld1q_s16(acc + 88);
                 int16x8_t r12 = vld1q_s16(acc + 96),  r13 = vld1q_s16(acc + 104);
                 int16x8_t r14 = vld1q_s16(acc + 112), r15 = vld1q_s16(acc + 120);
-                // Each 4-line prefetch (256 bytes) covers two consecutive 128-lane passes:
-                // even passes (0, 256, 512, 768) prefetch t+dist for the current 256-byte slab,
-                // odd passes (128, 384, 640) prime the first dist rows of the next slab, and the
-                // final pass (896) primes the first dist rows of the next perspective group.
+                // TwoLine mode prefetches exactly 2 lines (128 B) per row pass, halving in-flight
+                // cache-line hints. Default 4-line mode covers two consecutive 128-lane passes per
+                // 256-byte slab: even passes prefetch t+dist for the current slab, odd passes prime
+                // the next slab, and the final pass primes the next perspective group / chunk.
                 const bool evenPass = (base & 255) == 0;
-                const bool hasMore = (base == 0 && s19PrefetchLines > 4);
+                const bool hasMore = (!TwoLine && base == 0 && s19PrefetchLines > 4);
                 const bool nextSlab = (base + 128 < S19_L);
                 auto pfAt = [&](int t) {
-                    if (evenPass) {
+                    if constexpr (TwoLine) {
+                        if (t + dist < cnt) {
+                            pf2(curRows[t + dist] + base);
+                        } else {
+                            const int pfIdx = t - tail;
+                            if (pfIdx >= 0) {
+                                if (nextSlab) pf2(curRows[pfIdx] + base + 128);
+                                else if (k + 1 + pfIdx < n) pf2(rows[k + 1 + pfIdx]);
+                            }
+                        }
+                    } else if (evenPass) {
                         if (t + dist < cnt) {
                             pf4(curRows[t + dist] + base);
                             if (__builtin_expect(hasMore, 0))
@@ -1931,11 +1964,18 @@ namespace NNUE {
     }
     static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                  const uint8_t* NN_RESTRICT add, int n) {
-        s19ApplyRowsNeonImpl<false>(accs, rows, add, n, 0);
+        s19ApplyRowsNeonImpl<false, false>(accs, rows, add, n, 0);
     }
     static void s19ApplyRowsNeonPrefetch(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
                                          const uint8_t* NN_RESTRICT add, int n, int dist) {
-        s19ApplyRowsNeonImpl<true>(accs, rows, add, n, dist);
+        if (__builtin_expect(s19PrefetchLines == 2, 0))
+            s19ApplyRowsNeonImpl<true, true>(accs, rows, add, n, dist);
+        else
+            s19ApplyRowsNeonImpl<true, false>(accs, rows, add, n, dist);
+    }
+    static void s19ApplyRowsNeonPrefetch2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
+                                          const uint8_t* NN_RESTRICT add, int n, int dist) {
+        s19ApplyRowsNeonImpl<true, true>(accs, rows, add, n, dist);
     }
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -2035,8 +2075,12 @@ namespace NNUE {
         s19StatRows += (uint64_t)(logical >= 0 ? logical : n);
         s19StatRowsRead += (uint64_t)n;
         if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
-        if (s19PrefetchMode >= S19PrefetchAhead4) {
-            const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
+        if (s19PrefetchMode >= S19PrefetchAhead2) {
+            const int distance = s19PrefetchMode == S19PrefetchAhead2 ? 2
+                               : (s19PrefetchMode == S19PrefetchAhead3 ? 3
+                               : (s19PrefetchMode == S19PrefetchAhead4 ? 4
+                               : (s19PrefetchMode == S19PrefetchAhead6 ? 6
+                               : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16))));
 #if defined(__aarch64__) && defined(__ARM_NEON)
             if (s19UseNeon()) { s19ApplyRowsNeonPrefetch(accs, rows, add, n, distance); return; }
 #endif
@@ -2076,8 +2120,9 @@ namespace NNUE {
     }
     template<int Lines> static inline void s19RowBenchPrefetch(const int8_t* p) {
         if constexpr (Lines >= 1) __builtin_prefetch(p, 0, 3);
+        if constexpr (Lines >= 2) __builtin_prefetch(p + 64, 0, 3);
         if constexpr (Lines >= 4) {
-            __builtin_prefetch(p + 64, 0, 3); __builtin_prefetch(p + 128, 0, 3);
+            __builtin_prefetch(p + 128, 0, 3);
             __builtin_prefetch(p + 192, 0, 3);
         }
         if constexpr (Lines >= 8) {
@@ -2110,6 +2155,11 @@ namespace NNUE {
                             s19ApplyRowsNeonPrefetch(accs, rows + i, add, group, distance);
                             continue;
                         }
+                    } else if constexpr (Lines == 2) {
+                        if (s19UseNeon()) {
+                            s19ApplyRowsNeonPrefetch2(accs, rows + i, add, group, distance);
+                            continue;
+                        }
                     }
 #endif
                     const int first = min(distance, group);
@@ -2129,6 +2179,7 @@ namespace NNUE {
                                     int n, int group, int lines, int distance) {
         switch (lines) {
             case 1: s19RowBenchRun<1>(accs, rows, add, n, group, distance); break;
+            case 2: s19RowBenchRun<2>(accs, rows, add, n, group, distance); break;
             case 4: s19RowBenchRun<4>(accs, rows, add, n, group, distance); break;
             case 8: s19RowBenchRun<8>(accs, rows, add, n, group, distance); break;
             case 16: s19RowBenchRun<16>(accs, rows, add, n, group, distance); break;
@@ -2144,7 +2195,9 @@ namespace NNUE {
     static int s19RowBench(int iterations) {
         struct Case { const char* name; int lines, distance; };
         static const Case cases[] = {{"none",0,0}, {"all-1",1,0}, {"all-4",4,0}, {"all-8",8,0},
-                                     {"all-16",16,0}, {"ahead-4",4,4}, {"ahead-8",4,8}, {"ahead-16",4,16},
+                                     {"all-16",16,0}, {"ahead-2x2",2,2}, {"ahead-2x4",2,4},
+                                     {"ahead-2",4,2}, {"ahead-3",4,3}, {"ahead-4",4,4},
+                                     {"ahead-8",4,8}, {"ahead-16",4,16},
                                      {"ahead-8x8",8,8}, {"ahead-8x16",16,8}};
         const int n = ((min(max(iterations, 128), 131072) + 127) / 128) * 128;
         vector<uint64_t> eviction(16 * 1024 * 1024, 0);  // 128 MiB, one volatile read per 64 B
