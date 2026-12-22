@@ -870,14 +870,15 @@ namespace NNUE {
     // split prefetches during feature discovery and only the remaining rows immediately before
     // applying; both also repeats the early rows (the old behavior), batch waits until application,
     // and off disables hints. ahead4/8/16 use chunked lookahead without discovery prefetching.
-    // ARM64 defaults to ahead8 (measured fastest on tablet without flooding the miss queue);
+    // ARM64 defaults to ahead4 (measured fastest on tablet with the fused 128-lane kernel,
+    // keeping 4 rows x 4 lines in flight without flooding the miss queue);
     // other architectures default to split. The default helper has four explicit hints and one
     // predictable branch for the optional extra lines, not a loop on the hot path.
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
                            S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
 #if defined(__aarch64__) && defined(__ARM_NEON)
-    static S19PrefetchMode s19PrefetchMode = S19PrefetchAhead8;
+    static S19PrefetchMode s19PrefetchMode = S19PrefetchAhead4;
     static bool s19PrefetchEarly = false;
 #else
     static S19PrefetchMode s19PrefetchMode = S19PrefetchSplit;
