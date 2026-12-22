@@ -1321,11 +1321,11 @@ namespace NNUE {
         }
         return r;
     }
-    // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
-    // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting. `truncated` reports a list that did not fit;
-    // a truncated list is not a superset of the real one, so the caller must not use it.
-    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap,
+    // Threat tuples of the attackers standing on a square in `src` (pass ~Bitboard(0) to get
+    // everything). No two pieces share a square, so the tuples are unique by construction and need
+    // no sorting. `truncated` reports a list that did not fit; a truncated list is not a superset of
+    // the real one, so the caller must not use it.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, S19Tuple* out, int cap,
                                bool* truncated = nullptr) {
         int n = 0;
         if (truncated) *truncated = false;
@@ -1336,25 +1336,24 @@ namespace NNUE {
             out[n].to = (uint8_t)to;
             ++n;
         };
-        // A piece standing off the interesting squares only matters if it attacks one of them, so
-        // its attack set is trimmed to `dst` first and is usually empty -- this is what keeps the
-        // per-move cost to a few dozen tuples instead of a full enumeration.
+        // To diff two positions, callers pass `dirty | s19AttackersOf(dirty)`: the pieces on the changed
+        // squares plus those that attack one. No other piece's tuples can change (a target that
+        // appears, disappears or changes is a changed square, and a slider whose line opens or
+        // closes attacks the changed square), so the rest are skipped before computing any attacks.
         for (int c = 0; c < 2; ++c) {
-            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)];
+            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)] & src;
             while (pawns) {
                 const int from = pop_lsb(pawns);
                 Bitboard att = PAWN_ATT[c][from] & pos.pawnTargets;
-                if (!(sqBB(from) & src)) att &= dst;
                 while (att) emit(c * 8 + 1, from, pop_lsb(att));
             }
             for (int pt = PT_KNIGHT; pt <= PT_QUEEN; ++pt) {
                 const int sfType = pt + 1;
                 const Bitboard targets = (sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets;
-                Bitboard pcs = pos.bb[makePiece(c, pt)];
+                Bitboard pcs = pos.bb[makePiece(c, pt)] & src;
                 while (pcs) {
                     const int from = pop_lsb(pcs);
                     Bitboard att = s19Attacks(sfType, from, pos.occ, c) & targets;
-                    if (!(sqBB(from) & src)) att &= dst;
                     while (att) emit(c * 8 + sfType, from, pop_lsb(att));
                 }
             }
@@ -1765,7 +1764,7 @@ namespace NNUE {
         for (int i = 0; i < prefetched; ++i) s19PrefetchRow(rows[i]);
         S19Tuple tuples[512];
         bool truncated = false;
-        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), tuples, 512, &truncated);
         // A truncated enumeration cannot be repaired by the caller: this IS the from-scratch rebuild,
         // so there is nothing to fall back to. The bound is structural (a tuple is one (attacker,
         // target) pair and a piece has at most 15 enemy targets, so 16 * 15 = 240 < 512), which is
@@ -1837,10 +1836,10 @@ namespace NNUE {
             bool truncBefore = false, truncAfter = false;
             const Bitboard srcBefore = dirty | s19AttackersOf(e.pos, dirty);
             const Bitboard srcAfter = dirty | s19AttackersOf(pos, dirty);
-            int k = s19ThreatTuples(e.pos, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
+            int k = s19ThreatTuples(e.pos, srcBefore, tuples, S19_MAX_LOCAL, &truncBefore);
             int bn = 0, an = 0;
             for (int i = 0; i < k; ++i) before[bn++] = s19ThreatKey(tuples[i], s19Piece(e.mailbox[tuples[i].to]));
-            k = s19ThreatTuples(pos, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
+            k = s19ThreatTuples(pos, srcAfter, tuples, S19_MAX_LOCAL, &truncAfter);
             for (int i = 0; i < k; ++i) after[an++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
             if (truncBefore || truncAfter) return -1;
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
@@ -2019,10 +2018,10 @@ namespace NNUE {
             S19Tuple tuples[S19_MAX_LOCAL];
             const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
             const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
+            int k = s19ThreatTuples(posBefore, srcBefore, tuples, S19_MAX_LOCAL, &trunc[2]);
             for (int i = 0; i < k; ++i)
                 keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
+            k = s19ThreatTuples(posAfter, srcAfter, tuples, S19_MAX_LOCAL, &trunc[3]);
             for (int i = 0; i < k; ++i)
                 keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
         }
@@ -6870,7 +6869,7 @@ int s19SpeedMain(int argc, char* argv[]) {
     }
     auto t4 = chrono::steady_clock::now();
     S19Tuple tuples[512];
-    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, dirty, tuples, 512);
+    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, tuples, 512);
     auto t5 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) rows += NNUE::s19PairIndices(pos, 0, 60, idx, 512);
     auto t6 = chrono::steady_clock::now();
