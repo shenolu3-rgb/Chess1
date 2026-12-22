@@ -1558,6 +1558,134 @@ namespace NNUE {
         }
         return n;
     }
+    // Emit only the symmetric difference of threat tuples between posBefore and posAfter where
+    // `dirty` holds every square whose piece differs. Pawns/knights outside `dirty` only change
+    // attacks landing on `dirty`; sliders outside `dirty` whose rays change must attack at least
+    // one square of `dirty` in posBefore (the closest changed square along that ray).
+    template<class OldPiece, class NewPiece, class Emit>
+    static bool s19EmitThreatDiff(const S19Pos& posBefore, const S19Pos& posAfter, Bitboard dirty,
+                                  OldPiece&& oldPieceAt, NewPiece&& newPieceAt, Emit&& emit) {
+        // 1. Attackers on dirty squares: piece moved, left, arrived, or changed.
+        for (int c = 0; c < 2; ++c) {
+            Bitboard pawnsB = posBefore.bb[makePiece(c, PT_PAWN)] & dirty;
+            while (pawnsB) {
+                const int from = pop_lsb(pawnsB);
+                Bitboard att = PAWN_ATT[c][from] & posBefore.pawnTargets;
+                while (att) {
+                    const int to = pop_lsb(att);
+                    if (!emit(c * 8 + 1, from, to, s19Piece(oldPieceAt(to)), false)) return false;
+                }
+            }
+            Bitboard pawnsA = posAfter.bb[makePiece(c, PT_PAWN)] & dirty;
+            while (pawnsA) {
+                const int from = pop_lsb(pawnsA);
+                Bitboard att = PAWN_ATT[c][from] & posAfter.pawnTargets;
+                while (att) {
+                    const int to = pop_lsb(att);
+                    if (!emit(c * 8 + 1, from, to, s19Piece(newPieceAt(to)), true)) return false;
+                }
+            }
+            for (int pt = PT_KNIGHT; pt <= PT_QUEEN; ++pt) {
+                const int pc = makePiece(c, pt);
+                const int sfType = pt + 1;
+                Bitboard pcsB = posBefore.bb[pc] & dirty;
+                if (pcsB) {
+                    const Bitboard targets = (sfType == 2 || sfType == 5) ? posBefore.queenTargets : posBefore.minorSliderTargets;
+                    while (pcsB) {
+                        const int from = pop_lsb(pcsB);
+                        Bitboard att = s19Attacks(sfType, from, posBefore.occ, c) & targets;
+                        while (att) {
+                            const int to = pop_lsb(att);
+                            if (!emit(c * 8 + sfType, from, to, s19Piece(oldPieceAt(to)), false)) return false;
+                        }
+                    }
+                }
+                Bitboard pcsA = posAfter.bb[pc] & dirty;
+                if (pcsA) {
+                    const Bitboard targets = (sfType == 2 || sfType == 5) ? posAfter.queenTargets : posAfter.minorSliderTargets;
+                    while (pcsA) {
+                        const int from = pop_lsb(pcsA);
+                        Bitboard att = s19Attacks(sfType, from, posAfter.occ, c) & targets;
+                        while (att) {
+                            const int to = pop_lsb(att);
+                            if (!emit(c * 8 + sfType, from, to, s19Piece(newPieceAt(to)), true)) return false;
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Non-dirty pawns/knights attacking dirty squares, plus discovering non-dirty sliders
+        //    whose rays touch dirty squares (single pass over dirty using posBefore.occ).
+        const Bitboard wpKeep = posAfter.bb[WP] & ~dirty;
+        const Bitboard bpKeep = posAfter.bb[BP] & ~dirty;
+        const Bitboard wnKeep = posAfter.bb[WN] & ~dirty;
+        const Bitboard bnKeep = posAfter.bb[BN] & ~dirty;
+        const Bitboard bqKeep = (posAfter.bb[WB] | posAfter.bb[BB] | posAfter.bb[WQ] | posAfter.bb[BQ]) & ~dirty;
+        const Bitboard rqKeep = (posAfter.bb[WR] | posAfter.bb[BR] | posAfter.bb[WQ] | posAfter.bb[BQ]) & ~dirty;
+        Bitboard sliderSrc = 0;
+        Bitboard d = dirty;
+        while (d) {
+            const int to = pop_lsb(d);
+            const Bitboard toBB = sqBB(to);
+            if (toBB & posBefore.queenTargets) {
+                const int attB = s19Piece(oldPieceAt(to));
+                if (toBB & posBefore.pawnTargets) {
+                    Bitboard wp = PAWN_ATT[BLACK][to] & wpKeep;
+                    while (wp) if (!emit(1, pop_lsb(wp), to, attB, false)) return false;
+                    Bitboard bp = PAWN_ATT[WHITE][to] & bpKeep;
+                    while (bp) if (!emit(9, pop_lsb(bp), to, attB, false)) return false;
+                }
+                Bitboard wn = KNIGHT_ATT[to] & wnKeep;
+                while (wn) if (!emit(2, pop_lsb(wn), to, attB, false)) return false;
+                Bitboard bn = KNIGHT_ATT[to] & bnKeep;
+                while (bn) if (!emit(10, pop_lsb(bn), to, attB, false)) return false;
+            }
+            if (toBB & posAfter.queenTargets) {
+                const int attA = s19Piece(newPieceAt(to));
+                if (toBB & posAfter.pawnTargets) {
+                    Bitboard wp = PAWN_ATT[BLACK][to] & wpKeep;
+                    while (wp) if (!emit(1, pop_lsb(wp), to, attA, true)) return false;
+                    Bitboard bp = PAWN_ATT[WHITE][to] & bpKeep;
+                    while (bp) if (!emit(9, pop_lsb(bp), to, attA, true)) return false;
+                }
+                Bitboard wn = KNIGHT_ATT[to] & wnKeep;
+                while (wn) if (!emit(2, pop_lsb(wn), to, attA, true)) return false;
+                Bitboard bn = KNIGHT_ATT[to] & bnKeep;
+                while (bn) if (!emit(10, pop_lsb(bn), to, attA, true)) return false;
+            }
+            if (bqKeep) sliderSrc |= getBishopAttacks(to, posBefore.occ) & bqKeep;
+            if (rqKeep) sliderSrc |= getRookAttacks(to, posBefore.occ) & rqKeep;
+        }
+        // 3. Non-dirty sliders whose rays intersect dirty: emit only gained/lost or dirty targets.
+        if (sliderSrc) {
+            for (int c = 0; c < 2; ++c) {
+                for (int pt = PT_BISHOP; pt <= PT_QUEEN; ++pt) {
+                    Bitboard pcs = posAfter.bb[makePiece(c, pt)] & sliderSrc;
+                    if (!pcs) continue;
+                    const int sfType = pt + 1;
+                    const Bitboard targetsB = sfType == 5 ? posBefore.queenTargets : posBefore.minorSliderTargets;
+                    const Bitboard targetsA = sfType == 5 ? posAfter.queenTargets  : posAfter.minorSliderTargets;
+                    while (pcs) {
+                        const int from = pop_lsb(pcs);
+                        const Bitboard attB = s19Attacks(sfType, from, posBefore.occ, c);
+                        const Bitboard attA = s19Attacks(sfType, from, posAfter.occ, c);
+                        Bitboard rem = (attB & (~attA | dirty)) & targetsB;
+                        Bitboard add = (attA & (~attB | dirty)) & targetsA;
+                        while (rem) {
+                            const int to = pop_lsb(rem);
+                            const int pc = (sqBB(to) & dirty) ? oldPieceAt(to) : newPieceAt(to);
+                            if (!emit(c * 8 + sfType, from, to, s19Piece(pc), false)) return false;
+                        }
+                        while (add) {
+                            const int to = pop_lsb(add);
+                            if (!emit(c * 8 + sfType, from, to, s19Piece(newPieceAt(to)), true)) return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
     // Feature indices for one perspective, sorted and unique.
     static int s19TupleIndices(const S19Tuple* tuples, int n, const int* mb, int persp, int ksq, int* out) {
         const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * persp);
@@ -1639,14 +1767,13 @@ namespace NNUE {
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
-            Bitboard rest = pawns;
+            const int fa = fileOf(a);
+            const int ca = (pos.bb[WP] >> a) & 1 ? WHITE : BLACK;
+            Bitboard rest = pawns & (FILE_MASKS[fa] | ADJ_FILE_MASKS[fa]);
             while (rest) {
                 const int k = pop_lsb(rest);
-                const int df = fileOf(k) - fileOf(a);
-                if (df < -1 || df > 1) continue;
                 if (n >= cap) break;
-                out[n++] = s19PairIndex(persp, ksq, a, (pos.bb[WP] >> a) & 1 ? WHITE : BLACK,
-                                        k, (pos.bb[WP] >> k) & 1 ? WHITE : BLACK);
+                out[n++] = s19PairIndex(persp, ksq, a, ca, k, (pos.bb[WP] >> k) & 1 ? WHITE : BLACK);
             }
         }
         std::sort(out, out + n);
@@ -2150,30 +2277,16 @@ namespace NNUE {
             if (!s19EmitChangedPairs(pos,   pawnDirty, p, ksq, true,  push)) return -1;
         }
         if (dirty) {
-            S19Tuple tuples[S19_MAX_LOCAL]; uint32_t before[S19_MAX_LOCAL], after[S19_MAX_LOCAL];
-            bool truncBefore = false, truncAfter = false;
-            const Bitboard srcBefore = dirty | s19AttackersOf(e.pos, dirty);
-            const Bitboard srcAfter = dirty | s19AttackersOf(pos, dirty);
-            int k = s19ThreatTuples(e.pos, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
-            int bn = 0, an = 0;
-            for (int i = 0; i < k; ++i) before[bn++] = s19ThreatKey(tuples[i], s19Piece(e.mailbox[tuples[i].to]));
-            k = s19ThreatTuples(pos, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
-            for (int i = 0; i < k; ++i) after[an++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
-            if (truncBefore || truncAfter) return -1;
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
-            auto threatRow = [&](uint32_t key) {
-                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
-                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
-                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
+            auto emit = [&](int attacker, int from, int to, int attacked, bool isAdd) {
+                const int index = s19ThreatIndex(p, attacker, from, to, attacked, orient);
+                if (index < S19_THREATS) return push(s19->threatW + (size_t)index * S19_L, isAdd);
+                return true;
             };
-            int i = 0, j = 0;
-            while (i < bn || j < an) {
-                if (j < an && (i >= bn || after[j] < before[i])) {
-                    if (const int8_t* w = threatRow(after[j++])) { if (!push(w, true)) return -1; }
-                } else if (i < bn && (j >= an || before[i] < after[j])) {
-                    if (const int8_t* w = threatRow(before[i++])) { if (!push(w, false)) return -1; }
-                } else { ++i; ++j; }
-            }
+            if (!s19EmitThreatDiff(e.pos, pos, dirty,
+                                   [&](int sq) { return (int)e.mailbox[sq]; },
+                                   [&](int sq) { return b.mailbox[sq]; }, emit))
+                return -1;
         }
         const int features = e.featureCount - removed + added;
         if (features < 0 || features > S19_MAX_ROWS || n >= features) return -1;
@@ -2332,27 +2445,31 @@ namespace NNUE {
             }
         }
 
-        // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
-        // exactly what a threat index is made of) in one sort per side, and only the keys that
-        // really changed are turned into feature indices, once per perspective.
-        bool truncBefore = false, truncAfter = false;
-        uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
-        int keyBeforeN = 0, keyAfterN = 0;
+        // Threat delta: enumerate only changed tuples once (no key buffers, sort, or merge loop).
+        struct S19ThreatDelta { uint8_t attacker, from, to, attacked; };
+        S19ThreatDelta addThreats[S19_MAX_LOCAL], remThreats[S19_MAX_LOCAL];
+        int addThreatN = 0, remThreatN = 0;
+        bool threatOverflow = false;
         if (!full[0] || !full[1]) {
-            S19Tuple tuples[S19_MAX_LOCAL];
-            const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
-            const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
-            for (int i = 0; i < k; ++i)
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
-            for (int i = 0; i < k; ++i)
-                keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
+            auto emit = [&](int attacker, int from, int to, int attacked, bool isAdd) {
+                if (isAdd) {
+                    if (addThreatN >= S19_MAX_LOCAL) return false;
+                    addThreats[addThreatN++] = {(uint8_t)attacker, (uint8_t)from, (uint8_t)to, (uint8_t)attacked};
+                } else {
+                    if (remThreatN >= S19_MAX_LOCAL) return false;
+                    remThreats[remThreatN++] = {(uint8_t)attacker, (uint8_t)from, (uint8_t)to, (uint8_t)attacked};
+                }
+                return true;
+            };
+            if (!s19EmitThreatDiff(posBefore, posAfter, dirty,
+                                   [&](int sq) { return s19PieceBefore(b, m, sq); },
+                                   [&](int sq) { return b.mailbox[sq]; }, emit))
+                threatOverflow = true;
         }
         // A list that did not fit is not a superset of the true one, so a diff built from it would
         // leave rows behind and the accumulator would drift away from the position for the rest of
         // the search. Rebuild both perspectives from scratch instead: slower, always exact.
-        if (truncBefore || truncAfter) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+        if (threatOverflow) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
 
         const Bitboard pawnDirty = pawnMoved ? ((posBefore.bb[WP] ^ posAfter.bb[WP]) | (posBefore.bb[BP] ^ posAfter.bb[BP])) : 0;
 
@@ -2395,18 +2512,15 @@ namespace NNUE {
                 s19EmitChangedPairs(posAfter,  pawnDirty, p, ksq, true,  pushBool);
             }
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
-            auto threatRow = [&](uint32_t key) {
-                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
-                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
-                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
-            };
-            int i = 0, j = 0;
-            while (i < keyBeforeN || j < keyAfterN) {
-                if (j < keyAfterN && (i >= keyBeforeN || keysAfter[j] < keysBefore[i])) {
-                    if (const int8_t* w = threatRow(keysAfter[j++])) push(w, 1);
-                } else if (i < keyBeforeN && (j >= keyAfterN || keysBefore[i] < keysAfter[j])) {
-                    if (const int8_t* w = threatRow(keysBefore[i++])) push(w, 0);
-                } else { ++i; ++j; }
+            for (int i = 0; i < addThreatN; ++i) {
+                const auto& t = addThreats[i];
+                const int index = s19ThreatIndex(p, t.attacker, t.from, t.to, t.attacked, orient);
+                if (index < S19_THREATS) push(s19->threatW + (size_t)index * S19_L, 1);
+            }
+            for (int i = 0; i < remThreatN; ++i) {
+                const auto& t = remThreats[i];
+                const int index = s19ThreatIndex(p, t.attacker, t.from, t.to, t.attacked, orient);
+                if (index < S19_THREATS) push(s19->threatW + (size_t)index * S19_L, 0);
             }
         }
         // Dropping rows would silently corrupt both accumulators, so if the batch ever did not fit,
