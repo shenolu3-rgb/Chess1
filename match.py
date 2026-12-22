@@ -502,6 +502,8 @@ def insufficient_material(b):
 # Opening book
 # ---------------------------------------------------------------------------
 
+A8_MIRROR = 0x0E38   # XOR flips the rank of both squares in a Polyglot move
+
 def load_book(path):
     """Return dict: polyglot key -> list of (encoded_move, weight), weight > 0 only."""
     with open(path, 'rb') as f:
@@ -514,20 +516,32 @@ def load_book(path):
         key, mv, weight = struct.unpack_from('>QHH', data, off)
         if weight > 0:
             book.setdefault(key, []).append((mv, weight))
+
+    # Polyglot numbers squares a1=0. Some converted books count from a8 instead, which mirrors
+    # the ranks of every move (keys unchanged). The start position tells the two apart, so
+    # normalise such a book to standard numbering here.
+    start = Board.startpos()
+    legal = {uci_of(m): m for m in legal_moves(start)}
+    entries = book.get(polyglot_key(start), [])
+    def fits(mask):
+        return sum(book_move_to_legal(start, legal, mv ^ mask) is not None for mv, _ in entries)
+    if fits(A8_MIRROR) > fits(0):
+        book = {k: [(mv ^ A8_MIRROR, w) for mv, w in v] for k, v in book.items()}
     return book
 
 
 def book_move_to_legal(b, legal_by_uci, pg_move):
-    """Decode a Polyglot move (a8=0 squares) and return the matching legal
-    move tuple of this board, or None if it is not legal here."""
+    """Decode a standard Polyglot move (a1=0 squares) and return the matching
+    legal move tuple of this board, or None if it is not legal here."""
     promo_code = pg_move >> 12
     promo = {0: '', 1: 'n', 2: 'b', 3: 'r', 4: 'q'}.get(promo_code, '')
-    frm = ((pg_move >> 6) & 63) ^ 56
-    to = (pg_move & 63) ^ 56
+    frm = (pg_move >> 6) & 63
+    to = pg_move & 63
     # Polyglot encodes castling as a king move to its own rook's square (e1h1, e1a1, e8h8,
-    # e8a8); translate to this board's king-destination squares (g1, c1, g8, c8).
+    # e8a8); translate to this board's king-destination squares (g1, c1, g8, c8). A queen or
+    # rook can make the same from/to move, so this applies only when a king is moving.
     castle_to = {(4, 7): 6, (4, 0): 2, (60, 63): 62, (60, 56): 58}.get((frm, to))
-    if castle_to is not None:
+    if castle_to is not None and b.sq[frm] in ('K', 'k'):
         to = castle_to
     return legal_by_uci.get(sq_name(frm) + sq_name(to) + promo)
 

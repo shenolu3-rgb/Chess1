@@ -38,7 +38,7 @@ tbprobe.o: $(FATHOM)/tbprobe.c $(FATHOM)/tbchess.c $(FATHOM)/tbprobe.h $(FATHOM)
 # `make pgo` builds an instrumented binary, trains it on the bench workload,
 # then rebuilds with the collected profile as `engine_pgo`. PGO only changes
 # code layout/inlining decisions: bench node counts must stay EXACTLY the
-# same as the non-PGO build (bench 6 = 23352, bench 10 = 386904 here).
+# same as the non-PGO build (bench 6 = 26078, bench 10 = 520859 here).
 # GCC and Clang (including Termux's clang drivers) use different profile
 # flows, detected from the compiler's --version banner:
 #   GCC:   -fprofile-generate / -fprofile-use

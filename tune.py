@@ -138,20 +138,22 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def load_state(path):
+def load_state(path, default_avg_start):
     with open(path) as f:
         state = json.load(f)
     # Tolerate hand-edited/partial state files by filling any gaps.
     theta = {name: float(default) for name, default, _, _, _ in PARAMS}
     theta.update({k: float(v) for k, v in state.get("theta", {}).items() if k in theta})
     state["theta"] = {name: clamp_float(name, theta[name]) for name in theta}
-    avg = state.get("avg")
-    if avg is not None:
-        state["avg"] = {name: clamp_float(name, float(avg[name]))
-                        for name in theta if name in avg}
-        if len(state["avg"]) != len(theta):
-            state["avg"] = None
-            state["avg_n"] = 0
+    for key, default in (("k", 0), ("skipped", 0), ("avg_n", 0),
+                         ("avg_start", default_avg_start)):
+        state[key] = int(state.get(key, default))
+    # An average is usable only if it covers every parameter and has a sample count.
+    avg = state.get("avg") or {}
+    if state["avg_n"] > 0 and all(name in avg for name in theta):
+        state["avg"] = {name: clamp_float(name, float(avg[name])) for name in theta}
+    else:
+        state["avg"], state["avg_n"] = None, 0
     return state
 
 
@@ -236,18 +238,18 @@ def main():
         os.remove(state_path)
         print(f"Reset: removed {state_path}")
 
+    avg_start = args.avg_start
+    if avg_start is None:
+        avg_start = max(10, int(0.3 * args.iterations))
     if os.path.exists(state_path):
         try:
-            state = load_state(state_path)
+            state = load_state(state_path, avg_start)
         except Exception as e:
             print(f"ERROR: could not load state file {state_path}: {e}\n"
                   f"Use --reset to start over.", file=sys.stderr)
             return 1
         print(f"Resuming from {state_path} at iteration {state['k']}.")
     else:
-        avg_start = args.avg_start
-        if avg_start is None:
-            avg_start = max(10, int(0.3 * args.iterations))
         state = {
             "k": 0,
             "theta": {name: float(default) for name, default, _, _, _ in PARAMS},
@@ -275,6 +277,10 @@ def main():
 
     config = {"kind": "movetime", "movetime_ms": args.movetime}
     rng = random.Random(args.seed)
+    # On a resume, skip the draws the completed iterations used, so that a --seed run
+    # carries on with its sequence instead of repeating it from the start.
+    for _ in range(state["k"] * len(PARAMS)):
+        rng.choice((-1, 1))
 
     try:
         eng_plus, eng_minus = make_engine_pair(engine_path, args.hash)

@@ -5218,34 +5218,20 @@ uint16_t getPolyglotMove(const Move& m) {
         if (m.piece == WK) { from = 4; to = 0; }
         else { from = 60; to = 56; }
     }
-    // Polyglot numbers squares a8=0..h1=63; this engine uses a1=0..h8=63, so flip the rank (^56).
-    // Without this, no move from a standard Polyglot book ever matches a legal move.
-    return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
+    // Polyglot numbers squares a1=0..h8=63, exactly like this engine (e2e4 is 0x031C).
+    return to | (from << 6) | (promo << 12);
 }
 
-Move probeBook(Board& b) {
-    // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
-    // then fall back to the current directory.
-    FILE* f = nullptr;
-    if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
-    if (!f) f = fopen("book.bin", "rb");
-    if (!f) return NO_MOVE;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    long numEntries = size / sizeof(PolyglotEntry);
-    if (numEntries == 0) { fclose(f); return NO_MOVE; }
-    
-    uint64_t target = computePolyglotHash(b);
-    
+// Index of the first entry for `target`, or -1.
+static long findBookKey(FILE* f, long numEntries, uint64_t target) {
     long low = 0, high = numEntries - 1;
     long firstMatch = -1;
     
     while (low <= high) {
         long mid = low + (high - low) / 2;
-        fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET);
         PolyglotEntry entry;
-        if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
+        if (fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET) != 0 ||
+            fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
         uint64_t key = BSWAP64(entry.key);
         if (key < target) {
             low = mid + 1;
@@ -5256,16 +5242,48 @@ Move probeBook(Board& b) {
             high = mid - 1;
         }
     }
+    return firstMatch;
+}
+
+// Polyglot numbers squares a1=0. Some converted books count from a8 instead, which mirrors the
+// ranks of every move (the position keys are unchanged). A book uses one numbering throughout, and
+// the start position tells which: White moves from ranks 1-2 there. Returns 0 for standard, 1 for
+// a8 numbering, -1 if the book has no start position.
+static int bookNumbering(FILE* f, long numEntries) {
+    const uint64_t startKey = 0x463B96181691FC9CULL;
+    const long first = findBookKey(f, numEntries, startKey);
+    if (first < 0 || fseek(f, first * sizeof(PolyglotEntry), SEEK_SET) != 0) return -1;
+    PolyglotEntry entry;
+    while (fread(&entry, sizeof(PolyglotEntry), 1, f) == 1 && BSWAP64(entry.key) == startKey)
+        if (((BSWAP16(entry.move) >> 6) & 63) >= 32) return 1;
+    return 0;
+}
+
+Move probeBook(Board& b) {
+    // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
+    // then fall back to the current directory.
+    FILE* f = nullptr;
+    if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
+    if (!f) f = fopen("book.bin", "rb");
+    if (!f) return NO_MOVE;
+
+    // Seeking fails on an unseekable "book.bin" such as a pipe, and ftell() then returns -1, which
+    // divided by the unsigned entry size would pass for about 1.15e18 entries.
+    const long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    const long numEntries = size > 0 ? size / (long)sizeof(PolyglotEntry) : 0;
+    if (numEntries == 0) { fclose(f); return NO_MOVE; }
     
-    if (firstMatch == -1) {
+    const int numbering = bookNumbering(f, numEntries);
+    uint64_t target = computePolyglotHash(b);
+    const long firstMatch = findBookKey(f, numEntries, target);
+    
+    if (firstMatch == -1 || fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET) != 0) {
         fclose(f);
         return NO_MOVE;
     }
     
-    std::vector<std::pair<Move, int>> candidates;
-    int totalWeight = 0;
+    std::vector<std::pair<Move, int>> found[2];   // [0] standard a1=0, [1] a8=0
     
-    fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET);
     std::vector<Move> legal;
     generateLegalMoves(b, legal);
     
@@ -5278,17 +5296,23 @@ Move probeBook(Board& b) {
         uint16_t pgMove = BSWAP16(entry.move);
         uint16_t weight = BSWAP16(entry.weight);
         
-        for (const Move& m : legal) {
-            if (getPolyglotMove(m) == pgMove) {
-                candidates.push_back({m, weight});
-                totalWeight += weight;
-                break;
+        for (int a8 = 0; a8 < 2; ++a8) {
+            const uint16_t want = a8 ? pgMove ^ 0x0E38 : pgMove;   // 0x0E38: rank bits of from and to
+            for (const Move& m : legal) {
+                if (getPolyglotMove(m) == want) {
+                    found[a8].push_back({m, weight});
+                    break;
+                }
             }
         }
     }
     fclose(f);
     
+    // Without a start position in the book, take the reading that makes more entries legal here.
+    const auto& candidates = found[numbering >= 0 ? numbering : found[1].size() > found[0].size()];
     if (candidates.empty()) return NO_MOVE;
+    int totalWeight = 0;
+    for (const auto& c : candidates) totalWeight += c.second;
     
     if (totalWeight > 0) {
         std::mt19937 rng(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -5563,6 +5587,12 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
                  << " nodes " << nodes << " time " << elapsed << "ms" << endl;
         }
 
+        // Time to stop? Read ponderFlag before the clock: 'ponderhit' (which can arrive while the line
+        // above is being written) restarts the clock and then clears the flag, so a clear flag
+        // guarantees the new start time here.
+        const bool pondering = ponderFlag;
+        elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+
         if (softScalingActive) {
             // Clock game: stop earlier when the best move has been stable, later when it just changed or the score dropped.
             if (lastIterBest.from != -1 && globalBestMove == lastIterBest) stableCount++; else stableCount = 0;
@@ -5577,9 +5607,9 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             long long optimum = (long long)(timeLimitMs * f);
             long long cap = hardLimitMs * 9 / 10;
             if (optimum > cap) optimum = cap;
-            if (!ponderFlag && elapsed >= optimum) break;
-        } else if (!ponderFlag && elapsed >= timeLimitMs) break;
-        if (!ponderFlag && abs(score) >= MATE_THRESHOLD) break;
+            if (!pondering && elapsed >= optimum) break;
+        } else if (!pondering && elapsed >= timeLimitMs) break;
+        if (!pondering && abs(score) >= MATE_THRESHOLD) break;
     }
 
     auto now = chrono::steady_clock::now();
@@ -5595,14 +5625,18 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     if (globalBestMove.from < 0 && rootBestValid) globalBestMove = rootBestMove;
 
     // No root move completed either (stop raced the very start of the search): use the table's
-    // best move for this position from an earlier search, if it is legal here.
+    // best move for this position from an earlier search, if it is legal here and allowed by
+    // 'searchmoves' or the tablebase filter (that earlier search may have had neither).
     if (globalBestMove.from < 0) {
         const uint64_t key = ttKey(board);
         const TTEntry e = probeTT(key);
         if (e.key == key && e.best.from != -1) {
             vector<Move> legal;
             generateLegalMoves(board, legal);
-            for (const Move& lm : legal) if (lm == e.best) { globalBestMove = lm; break; }
+            for (const Move& lm : legal) {
+                if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), lm) == rootSearchMoves.end()) continue;
+                if (lm == e.best) { globalBestMove = lm; break; }
+            }
         }
     }
 
@@ -5943,7 +5977,7 @@ bool parseUserMove(Board& b, const vector<Move>& legal, const string& input, Mov
     int from = strToSq(input.substr(0,2));
     int to = strToSq(input.substr(2,2));
     char promoChar = 0;
-    if (input.size()>=5) promoChar = tolower(input[4]);
+    if (input.size()>=5) promoChar = tolower((unsigned char)input[4]);
     for (const Move& m : legal) {
         if (m.from!=from || m.to!=to) continue;
         bool isPromo = (m.flag==PROMOTION || m.flag==PROMO_CAPTURE);
@@ -6250,7 +6284,7 @@ void uciLoop(string pending = "") {
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
-                string v = value; for (auto& ch : v) ch = tolower(ch);
+                string v = value; for (auto& ch : v) ch = tolower((unsigned char)ch);
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
@@ -6438,7 +6472,7 @@ int interactiveMain() {
         cout << "Play as White or Black? (w/b): ";
         if (!getline(cin, line)) return 0;
         if (line.empty()) continue;
-        char c = tolower(line[0]);
+        char c = tolower((unsigned char)line[0]);
         if (c=='w') { userColor = WHITE; break; }
         if (c=='b') { userColor = BLACK; break; }
         cout << "Please enter 'w' or 'b'.\n";
@@ -6487,7 +6521,7 @@ int interactiveMain() {
                 if (!getline(cin, line)) return 0;
                 if (line.empty()) continue;
                 string trimmed;
-                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower(ch);
+                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower((unsigned char)ch);
                 if (trimmed=="quit" || trimmed=="exit") { cout << "Goodbye!\n"; return 0; }
                 if (trimmed=="moves") {
                     cout << "Legal moves:";
