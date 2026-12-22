@@ -36,7 +36,11 @@
 #include <thread>
 #include <mutex>
 #include <memory>
+#include <new>
 #include <condition_variable>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <functional>
 #include <iterator>
 #if defined(__linux__)
@@ -736,6 +740,25 @@ namespace NNUE {
     static constexpr uint32_t S19_VERSION = 0x6A448AFAu, S19_ARCH = 0x9A4FCB66u;
     static constexpr int S19_FT_MAX = 255, S19_HIDDEN_ONE = 128;
 
+    static inline void* s19AllocAligned(size_t bytes, size_t align = 64) {
+#if defined(_WIN32)
+        void* p = _aligned_malloc(bytes, align);
+        if (!p) throw std::bad_alloc();
+        return p;
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, align, bytes) != 0 || !p) throw std::bad_alloc();
+        return p;
+#endif
+    }
+    static inline void s19FreeAligned(void* p) {
+#if defined(_WIN32)
+        _aligned_free(p);
+#else
+        free(p);
+#endif
+    }
+
     struct S19Stack {                                   // 35,204 bytes once the stack hash is skipped
         int32_t fc0b[S19_L2];
         int8_t  fc0w[S19_L2 * S19_L];
@@ -746,6 +769,18 @@ namespace NNUE {
     };
     static_assert(sizeof(S19Stack) == 35204, "unexpected Stockfish 19 stack size");
 
+    // Compact, 64-byte-aligned hot fields separated from the 32 KB fc0w matrix so active fc1/fc2
+    // weights and biases share a tight 2.4 KB stride (instead of striding across 35 KB stacks).
+    struct alignas(64) S19HotStack {
+        int32_t fc0b[S19_L2];
+        int32_t fc1b[S19_L3];
+        int8_t  fc1w[S19_L3 * 2 * S19_L2];
+        int8_t  fc2w[2 * S19_L2 + 2 * S19_L3];
+        int32_t fc2b;
+    };
+    static_assert(alignof(S19HotStack) == 64, "S19HotStack must be 64-byte aligned");
+    static_assert(sizeof(S19HotStack) % 64 == 0, "S19HotStack stride must be a multiple of 64 bytes");
+
     struct S19Net {
         int16_t ftBias[S19_L];
         int8_t* threatW = nullptr;                    // [59808][1024], already ordered as the feature index
@@ -755,17 +790,19 @@ namespace NNUE {
         int layerStack[S19_RAW_STACKS];     // raw stack -> stored stack
         int storedStacks;
         S19Stack* stacks = nullptr;
+        S19HotStack* hotStacks = nullptr;
         int8_t* fc0SparseW = nullptr;  // [stored stack][256 groups][32 outputs][4 bytes], for ARM sparse
 
         S19Net() = default;
         S19Net(const S19Net&) = delete;
         S19Net& operator=(const S19Net&) = delete;
         ~S19Net() {
-            delete[] threatW;
-            delete[] pairW;
-            delete[] psqW;
+            s19FreeAligned(threatW);
+            s19FreeAligned(pairW);
+            s19FreeAligned(psqW);
             delete[] stacks;
-            delete[] fc0SparseW;
+            s19FreeAligned(hotStacks);
+            s19FreeAligned(fc0SparseW);
         }
     };
     static unique_ptr<S19Net> s19;
@@ -1090,9 +1127,9 @@ namespace NNUE {
         if (!readBytes(&ignoredB, 4) || !readBytes(n->ftBias, sizeof(n->ftBias))) {
             err = "truncated feature-transformer bias"; return false;
         }
-        n->threatW = new int8_t[(size_t)S19_THREATS * S19_L];
-        n->pairW   = new int8_t[(size_t)S19_PAIRS * S19_L];
-        n->psqW    = new int8_t[(size_t)S19_PSQ * S19_L];
+        n->threatW = static_cast<int8_t*>(s19AllocAligned((size_t)S19_THREATS * S19_L));
+        n->pairW   = static_cast<int8_t*>(s19AllocAligned((size_t)S19_PAIRS * S19_L));
+        n->psqW    = static_cast<int8_t*>(s19AllocAligned((size_t)S19_PSQ * S19_L));
         // These three tables are 138 MB together and are read as one random 1 KB row at a time, so
         // with 4 KB pages a row costs a TLB miss as well as a cache miss. Asking for huge pages and
         // touching one byte per 2 MB makes the kernel back the whole thing with 2 MB pages up front.
@@ -1107,14 +1144,23 @@ namespace NNUE {
             return false;
         }
         n->stacks = new S19Stack[(size_t)n->storedStacks];
+        n->hotStacks = static_cast<S19HotStack*>(s19AllocAligned((size_t)n->storedStacks * sizeof(S19HotStack)));
         for (int s = 0; s < n->storedStacks; ++s) {
             uint32_t stackHash = 0;                         // identifies the layer set; not checked
             if (!readBytes(&stackHash, 4) || !readBytes(&n->stacks[s], sizeof(S19Stack))) {
                 err = "truncated layer stack " + to_string(s);
                 return false;
             }
+            S19HotStack& hs = n->hotStacks[s];
+            memcpy(hs.fc0b, n->stacks[s].fc0b, sizeof(hs.fc0b));
+            memcpy(hs.fc1b, n->stacks[s].fc1b, sizeof(hs.fc1b));
+            memcpy(hs.fc1w, n->stacks[s].fc1w, sizeof(hs.fc1w));
+            memcpy(hs.fc2w, n->stacks[s].fc2w, sizeof(hs.fc2w));
+            hs.fc2b = n->stacks[s].fc2b;
         }
-        n->fc0SparseW = new int8_t[(size_t)n->storedStacks * S19_L2 * S19_L];
+        const size_t fc0SparseBytes = (size_t)n->storedStacks * S19_L2 * S19_L;
+        n->fc0SparseW = static_cast<int8_t*>(s19AllocAligned(fc0SparseBytes));
+        hintHugePages(n->fc0SparseW, fc0SparseBytes);
         for (int s = 0; s < n->storedStacks; ++s)
             s19PackFc0(n->stacks[s].fc0w, n->fc0SparseW + (size_t)s * S19_L2 * S19_L);
         if (fgetc(f) != EOF || ferror(f) || second) {
@@ -3527,13 +3573,14 @@ namespace NNUE {
         }
         const int stack = s19->layerStack[s19RawStack(b)];
         const S19Stack* st = &s19->stacks[stack];
+        const S19HotStack* hst = &s19->hotStacks[stack];
         const int8_t* packed = s19->fc0SparseW ? s19->fc0SparseW + (size_t)stack * S19_L2 * S19_L : nullptr;
         if (s19Fc0StatsEnabled) s19Fc0StatsRecord(x);
 
         int32_t l0[S19_L2];
         {
             Sf19Profile::Scope<Sf19Profile::Fc0> profile;
-            s19Fc0All(st->fc0w, packed, x, st->fc0b, l0);
+            s19Fc0All(st->fc0w, packed, x, hst->fc0b, l0);
         }
         uint8_t sq0[S19_L2], cl0[S19_L2];
         for (int i = 0; i < S19_L2; ++i) {
@@ -3550,16 +3597,16 @@ namespace NNUE {
             Sf19Profile::Scope<Sf19Profile::Fc1> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (s19HasVNNI())
-                s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1AllVNNI(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else if (s19HasAvx2())
-                s19Fc1AllAVX2(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+                s19Fc1AllAVX2(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
-            else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            if (s19HasDotprod()) s19DotAllDotprod(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
+            else if (s19UseNeon()) s19DotAllNeon(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #endif
-            s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            s19DotAllPortable(hst->fc1w, in1, hst->fc1b, l1, S19_L3, 2 * S19_L2);
         }
         uint8_t sq1[S19_L3], cl1[S19_L3];
         for (int i = 0; i < S19_L3; ++i) {
@@ -3572,27 +3619,27 @@ namespace NNUE {
         for (int i = 0; i < S19_L2; ++i) { in2[i] = sq0[i]; in2[S19_L2 + i] = cl0[i]; }
         for (int i = 0; i < S19_L3; ++i) { in2[2 * S19_L2 + i] = sq1[i]; in2[2 * S19_L2 + S19_L3 + i] = cl1[i]; }
 
-        int32_t fc2 = st->fc2b;
+        int32_t fc2 = hst->fc2b;
         {
             Sf19Profile::Scope<Sf19Profile::Fc2> profile;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
             if (s19HasVNNI()) {
                 const int32_t bias = 0;
                 int32_t out1 = 0;
-                s19Fc1AllVNNI(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
-                fc2 = st->fc2b + out1;
+                s19Fc1AllVNNI(hst->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+                fc2 = hst->fc2b + out1;
             } else if (s19HasAvx2()) {
                 const int32_t bias = 0;
                 int32_t out1 = 0;
-                s19Fc1AllAVX2(st->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
-                fc2 = st->fc2b + out1;
+                s19Fc1AllAVX2(hst->fc2w, in2, &bias, &out1, 1, 2 * S19_L2 + 2 * S19_L3);
+                fc2 = hst->fc2b + out1;
             } else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
-            else if (s19UseNeon()) s19DotAllNeon(st->fc2w, in2, &st->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+            if (s19HasDotprod()) s19DotAllDotprod(hst->fc2w, in2, &hst->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
+            else if (s19UseNeon()) s19DotAllNeon(hst->fc2w, in2, &hst->fc2b, &fc2, 1, 2 * S19_L2 + 2 * S19_L3);
             else
 #endif
-            fc2 += s19DotPortable(st->fc2w, in2, 2 * S19_L2 + 2 * S19_L3);
+            fc2 += s19DotPortable(hst->fc2w, in2, 2 * S19_L2 + 2 * S19_L3);
         }
         const int32_t fwdOut = fc2 + (l0[S19_L2 - 2] - l0[S19_L2 - 1]);   // skip term
         constexpr int64_t multiplier = 600;
