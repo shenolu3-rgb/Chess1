@@ -138,12 +138,29 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def load_state(path):
+def encode_rng_state(rng_state):
+    version, internal, gauss_next = rng_state
+    return [version, list(internal), gauss_next]
+
+
+def decode_rng_state(data):
+    version, internal, gauss_next = data
+    return (version, tuple(internal), gauss_next)
+
+
+def load_state(path, default_avg_start=None):
     with open(path) as f:
         state = json.load(f)
     # Tolerate hand-edited/partial state files by filling any gaps.
+    state["k"] = max(0, int(state.get("k", 0) or 0))
+    state["skipped"] = max(0, int(state.get("skipped", 0) or 0))
+    if state.get("avg_start") is None:
+        state["avg_start"] = 10 if default_avg_start is None else int(default_avg_start)
+    else:
+        state["avg_start"] = int(state["avg_start"])
     theta = {name: float(default) for name, default, _, _, _ in PARAMS}
-    theta.update({k: float(v) for k, v in state.get("theta", {}).items() if k in theta})
+    raw_theta = {} if state.get("theta") is None else state.get("theta", {})
+    theta.update({k: float(v) for k, v in raw_theta.items() if k in theta})
     state["theta"] = {name: clamp_float(name, theta[name]) for name in theta}
     avg = state.get("avg")
     if avg is not None:
@@ -152,6 +169,17 @@ def load_state(path):
         if len(state["avg"]) != len(theta):
             state["avg"] = None
             state["avg_n"] = 0
+        else:
+            raw_avg_n = state.get("avg_n")
+            avg_n = 1 if raw_avg_n is None else int(raw_avg_n)
+            if avg_n <= 0:
+                state["avg"] = None
+                state["avg_n"] = 0
+            else:
+                state["avg_n"] = avg_n
+    else:
+        state["avg"] = None
+        state["avg_n"] = 0
     return state
 
 
@@ -236,24 +264,24 @@ def main():
         os.remove(state_path)
         print(f"Reset: removed {state_path}")
 
+    default_avg_start = args.avg_start
+    if default_avg_start is None:
+        default_avg_start = max(10, int(0.3 * args.iterations))
     if os.path.exists(state_path):
         try:
-            state = load_state(state_path)
+            state = load_state(state_path, default_avg_start)
         except Exception as e:
             print(f"ERROR: could not load state file {state_path}: {e}\n"
                   f"Use --reset to start over.", file=sys.stderr)
             return 1
         print(f"Resuming from {state_path} at iteration {state['k']}.")
     else:
-        avg_start = args.avg_start
-        if avg_start is None:
-            avg_start = max(10, int(0.3 * args.iterations))
         state = {
             "k": 0,
             "theta": {name: float(default) for name, default, _, _, _ in PARAMS},
             "avg": None,
             "avg_n": 0,
-            "avg_start": avg_start,
+            "avg_start": default_avg_start,
             "skipped": 0,
         }
     state["_path"] = state_path
@@ -275,6 +303,20 @@ def main():
 
     config = {"kind": "movetime", "movetime_ms": args.movetime}
     rng = random.Random(args.seed)
+    if state.get("rng_state") is not None:
+        try:
+            rng.setstate(decode_rng_state(state["rng_state"]))
+        except Exception as e:
+            print(f"ERROR: invalid rng_state in {state_path}: {e}\n"
+                  f"Use --reset to start over.", file=sys.stderr)
+            return 1
+    elif args.seed is not None and state["k"] > 0:
+        # Advance older checkpoints that predate saved RNG state.
+        for _ in range(state["k"]):
+            for _ in PARAMS:
+                rng.choice((-1, 1))
+    if state.get("rng_state") is None:
+        state["rng_state"] = encode_rng_state(rng.getstate())
 
     try:
         eng_plus, eng_minus = make_engine_pair(engine_path, args.hash)
@@ -311,6 +353,7 @@ def main():
                 consecutive_aborts += 1
                 state["k"] = n
                 state["skipped"] = state.get("skipped", 0) + 1
+                state["rng_state"] = encode_rng_state(rng.getstate())
                 print(f"iter {n:>4}: SKIPPED ({e}); "
                       f"{state['skipped']} skipped total, {consecutive_aborts} in a row",
                       flush=True)
@@ -332,6 +375,7 @@ def main():
             for name, _, _, _, c in PARAMS:
                 theta[name] = clamp_float(name, theta[name] + step * diff * delta[name] * c)
             state["k"] = n
+            state["rng_state"] = encode_rng_state(rng.getstate())
             if n >= state["avg_start"]:
                 if state["avg"] is None:
                     state["avg"] = dict(theta)

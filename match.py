@@ -526,9 +526,11 @@ def book_move_to_legal(b, legal_by_uci, pg_move):
     to = (pg_move & 63) ^ 56
     # Polyglot encodes castling as a king move to its own rook's square (e1h1, e1a1, e8h8,
     # e8a8); translate to this board's king-destination squares (g1, c1, g8, c8).
-    castle_to = {(4, 7): 6, (4, 0): 2, (60, 63): 62, (60, 56): 58}.get((frm, to))
-    if castle_to is not None:
-        to = castle_to
+    expected_king = 'K' if b.turn == 'w' else 'k'
+    if b.sq[frm] == expected_king:
+        castle_to = {(4, 7): 6, (4, 0): 2, (60, 63): 62, (60, 56): 58}.get((frm, to))
+        if castle_to is not None:
+            to = castle_to
     return legal_by_uci.get(sq_name(frm) + sq_name(to) + promo)
 
 

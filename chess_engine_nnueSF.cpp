@@ -4973,7 +4973,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
 
         // Futility Pruning
-        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
+        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD && bestScore>-MATE_THRESHOLD) {
             if (eval + optFutilityMargin * depth <= alpha) continue;
         }
 
@@ -5230,10 +5230,10 @@ Move probeBook(Board& b) {
     if (!f) f = fopen("book.bin", "rb");
     if (!f) return NO_MOVE;
 
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NO_MOVE; }
     long size = ftell(f);
-    long numEntries = size / sizeof(PolyglotEntry);
-    if (numEntries == 0) { fclose(f); return NO_MOVE; }
+    if (size < (long)sizeof(PolyglotEntry)) { fclose(f); return NO_MOVE; }
+    long numEntries = size / (long)sizeof(PolyglotEntry);
     
     uint64_t target = computePolyglotHash(b);
     
@@ -5540,8 +5540,9 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
 
         if (!isMain) continue;
         const uint64_t nodes = totalSearchNodes();
+        const bool wasPondering = ponderFlag.load();
         auto now = chrono::steady_clock::now();
-        long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
+        long long elapsed = max(0LL, chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load());
         if (uciMode) {
             vector<Move> pv;
             extractPV(board, globalBestMove, pv, 32);
@@ -5576,8 +5577,8 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             long long optimum = (long long)(timeLimitMs * f);
             long long cap = hardLimitMs * 9 / 10;
             if (optimum > cap) optimum = cap;
-            if (!ponderFlag && elapsed >= optimum) break;
-        } else if (!ponderFlag && elapsed >= timeLimitMs) break;
+            if (!wasPondering && elapsed >= optimum) break;
+        } else if (!wasPondering && elapsed >= timeLimitMs) break;
         if (!ponderFlag && abs(score) >= MATE_THRESHOLD) break;
     }
 
@@ -5601,7 +5602,10 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (e.key == key && e.best.from != -1) {
             vector<Move> legal;
             generateLegalMoves(board, legal);
-            for (const Move& lm : legal) if (lm == e.best) { globalBestMove = lm; break; }
+            for (const Move& lm : legal) {
+                if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), lm) == rootSearchMoves.end()) continue;
+                if (lm == e.best) { globalBestMove = lm; break; }
+            }
         }
     }
 
@@ -5942,7 +5946,7 @@ bool parseUserMove(Board& b, const vector<Move>& legal, const string& input, Mov
     int from = strToSq(input.substr(0,2));
     int to = strToSq(input.substr(2,2));
     char promoChar = 0;
-    if (input.size()>=5) promoChar = tolower(input[4]);
+    if (input.size()>=5) promoChar = tolower((unsigned char)input[4]);
     for (const Move& m : legal) {
         if (m.from!=from || m.to!=to) continue;
         bool isPromo = (m.flag==PROMOTION || m.flag==PROMO_CAPTURE);
@@ -6249,7 +6253,7 @@ void uciLoop(string pending = "") {
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
-                string v = value; for (auto& ch : v) ch = tolower(ch);
+                string v = value; for (auto& ch : v) ch = tolower((unsigned char)ch);
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
@@ -6437,7 +6441,7 @@ int interactiveMain() {
         cout << "Play as White or Black? (w/b): ";
         if (!getline(cin, line)) return 0;
         if (line.empty()) continue;
-        char c = tolower(line[0]);
+        char c = tolower((unsigned char)line[0]);
         if (c=='w') { userColor = WHITE; break; }
         if (c=='b') { userColor = BLACK; break; }
         cout << "Please enter 'w' or 'b'.\n";
@@ -6486,7 +6490,7 @@ int interactiveMain() {
                 if (!getline(cin, line)) return 0;
                 if (line.empty()) continue;
                 string trimmed;
-                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower(ch);
+                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower((unsigned char)ch);
                 if (trimmed=="quit" || trimmed=="exit") { cout << "Goodbye!\n"; return 0; }
                 if (trimmed=="moves") {
                     cout << "Legal moves:";
