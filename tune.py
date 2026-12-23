@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """SPSA tuner for the Single-File C++ Chess Engine's search constants.
 
-Tunes the eight UCI spin options exposed for tuning (FutilityMargin,
+Tunes the ten UCI spin options exposed for tuning (FutilityMargin,
 RFPMargin, NullMoveBase, AspirationWindow, SeePruneCoeff, QuietSeeCoeff,
-HistPruneCoeff, LMRDivisor) using Simultaneous Perturbation Stochastic
-Approximation. Each iteration randomly perturbs every parameter one way,
-plays a paired 2-game match (+perturbation vs -perturbation from the same
-book opening with colours swapped, reusing match.py's game playing), and
-nudges the parameters toward the winning side with a decaying step.
+HistPruneCoeff, LMRDivisor, LMRGoodHistory, LMRBadHistory) using
+Simultaneous Perturbation Stochastic Approximation. Each iteration randomly
+perturbs every parameter one way, plays a paired 2-game match
+(+perturbation vs -perturbation from the same book opening with colours
+swapped, reusing match.py's game playing), and nudges the parameters toward
+the winning side with a decaying step.
 Reported results are the Polyak tail-average of the iterates.
 
 Usage (in the directory containing the engine binaries and book.bin):
@@ -51,6 +52,8 @@ PARAMS = [
     ("SeePruneCoeff",     90,    0,  300,  30),
     ("QuietSeeCoeff",     24,    0,   80,   8),
     ("HistPruneCoeff",  3500,  500, 8000, 500),
+    ("LMRGoodHistory", 12000, 2000, 40000, 3000),
+    ("LMRBadHistory",   7000, 1000, 20000, 1500),
 ]
 PARAM_INFO = {name: (default, lo, hi, c) for name, default, lo, hi, c in PARAMS}
 
@@ -90,7 +93,7 @@ def set_engine_params(engine, values):
         except (TimeoutError, match.EngineError) as e:
             raise RuntimeError(
                 f"engine did not confirm option {name!r} ({e}). Is this a build "
-                f"with the UCI tuning options? (needs commit 6d86e93 or later)"
+                "with all of the UCI tuning options?"
             ) from e
     engine._send("isready")
     engine._wait_for(lambda l: l == "readyok", 30)

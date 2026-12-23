@@ -357,6 +357,8 @@ int optAspirationWindow = 30;  // initial aspiration window (cp)
 int optSeePruneCoeff = 90;     // SEE pruning threshold coeff (x depth)
 int optQuietSeeCoeff = 24;     // quiet SEE pruning coeff (x depth^2)
 int optHistPruneCoeff = 3500;  // history pruning threshold coeff (x depth)
+int optLMRGoodHistory = 12000; // LMR: a quiet move's history above this reduces it one ply less again
+int optLMRBadHistory = 7000;   // LMR: a history below minus this reduces it one ply more
 
 void buildLMRTable(){
     const double div = optLMRDiv100 / 100.0;
@@ -5380,12 +5382,13 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         int r = LMR_TABLE[min(depth, 63)][min(moveNumber, 255)];
         if (pvNode) r--;
         // The move's history decides how much: any positive record reduces less, a very good or very bad one
-        // moves the reduction one more ply. (About 10% of late moves are above 12000 and 11% below -7000.)
+        // moves the reduction one more ply. (At the default thresholds, about 10% of late moves are above
+        // the good one and 11% below the bad one.)
         const int record = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0)
                          + (ch4 ? ch4[m.piece][m.to] : 0);
         if (record > 0) r--;
-        if (record > 12000) r--;
-        if (record < -7000) r++;
+        if (record > optLMRGoodHistory) r--;
+        if (record < -optLMRBadHistory) r++;
         if (cutNode) r++;                                                         // expected fail-high node: reduce more
         if (ttPv) r++;                                                            // already walked by a PV: reduce more
         if (!improving) r++;
@@ -6638,6 +6641,8 @@ void uciLoop(string pending = "") {
             cout << "option name SeePruneCoeff type spin default " << optSeePruneCoeff << " min 0 max 300" << endl;
             cout << "option name QuietSeeCoeff type spin default " << optQuietSeeCoeff << " min 0 max 80" << endl;
             cout << "option name HistPruneCoeff type spin default " << optHistPruneCoeff << " min 500 max 8000" << endl;
+            cout << "option name LMRGoodHistory type spin default " << optLMRGoodHistory << " min 2000 max 40000" << endl;
+            cout << "option name LMRBadHistory type spin default " << optLMRBadHistory << " min 1000 max 20000" << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6717,7 +6722,8 @@ void uciLoop(string pending = "") {
                 cout << "info string Threads set to " << n << endl;
             } else if (name == "LMRDivisor" || name == "FutilityMargin" || name == "RFPMargin" ||
                        name == "NullMoveBase" || name == "AspirationWindow" || name == "SeePruneCoeff" ||
-                       name == "QuietSeeCoeff" || name == "HistPruneCoeff") {
+                       name == "QuietSeeCoeff" || name == "HistPruneCoeff" ||
+                       name == "LMRGoodHistory" || name == "LMRBadHistory") {
                 // SPSA-tunable search constants (see tune.py). Applied immediately;
                 // LMRDivisor also rebuilds the reduction table.
                 int* target = nullptr;
@@ -6729,6 +6735,8 @@ void uciLoop(string pending = "") {
                 else if (name == "AspirationWindow") { target = &optAspirationWindow; lo = 5;   hi = 100; }
                 else if (name == "SeePruneCoeff")    { target = &optSeePruneCoeff;    lo = 0;   hi = 300; }
                 else if (name == "QuietSeeCoeff")    { target = &optQuietSeeCoeff;    lo = 0;   hi = 80; }
+                else if (name == "LMRGoodHistory")   { target = &optLMRGoodHistory;   lo = 2000; hi = 40000; }
+                else if (name == "LMRBadHistory")    { target = &optLMRBadHistory;    lo = 1000; hi = 20000; }
                 else                                 { target = &optHistPruneCoeff;   lo = 500; hi = 8000; }
                 try {
                     *target = clamp(stoi(value), lo, hi);
