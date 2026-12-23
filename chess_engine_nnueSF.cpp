@@ -4741,6 +4741,7 @@ thread_local Move killers[MAXPLY][2];
 thread_local int evalStack[MAXPLY+4];
 thread_local Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
 thread_local bool rootBestValid = false;
+thread_local Move rootFirstMove = NO_MOVE;      // main thread: best root move known so far, searched first
 thread_local Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
 thread_local Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
 thread_local int history[12][64];
@@ -5207,6 +5208,10 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             if (tte.flag==TT_BETA && ttScore>=beta) return beta;
         }
     }
+
+    // Normally this is the table's move already; a helper thread may have overwritten it, and an
+    // unfinished iteration is only worth using if the previous choice was searched first.
+    if (ply == 0 && rootFirstMove.from != -1) ttMove = rootFirstMove;
 
 #ifdef USE_SYZYGY
     int tbValue;
@@ -5914,6 +5919,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     for (int depth=1; depth<=searchMaxDepth; depth++){
         int score;
         rootBestValid = false;
+        if (isMain) rootFirstMove = globalBestMove;
         selDepth = 0;
         curRootDepth = depth;
         if (depth<=2 || !isMain) {
@@ -5922,18 +5928,25 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             int window = optAspirationWindow;
             int alpha = prevScore-window, beta = prevScore+window;
             while (true) {
-                // A completed iteration must actually search the advertised depth.
-                rootBestValid = false;
                 score = negamax(board, depth, alpha, beta, 0, true);
                 if (stopFlag) break;
-                if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2); }
-                else if (score >= beta) { beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2); }
+                if (score <= alpha) {
+                    rootBestValid = false;                              // no move holds up at this depth
+                    alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2);
+                }
+                else if (score >= beta) {
+                    if (rootBestValid) rootFirstMove = rootBestMove;    // the fail-high move: keep it, search it first
+                    beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2);
+                }
                 else break;
             }
         }
         
         if (stopFlag) {
-            // A partial aspiration search can have only bounds. Keep the last completed iteration.
+            // The unfinished iteration still counts: a root move is recorded only after its search has
+            // completed and beaten the window, with the previous choice searched first. So a recorded
+            // move is at least as good as that choice, at a greater depth.
+            if (rootBestValid) globalBestMove = rootBestMove;
             break;
         }
         
@@ -6003,11 +6016,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
     stats.score = reported(prevScore);
 
-    // Stopped before the first iteration completed: fall back to the best fully searched root move
-    // of the partial iteration instead of the first pseudo-legal move in generation order.
-    if (globalBestMove.from < 0 && rootBestValid) globalBestMove = rootBestMove;
-
-    // No root move completed either (stop raced the very start of the search): use the table's
+    // Stopped before any root move completed (stop raced the very start of the search): use the table's
     // best move for this position from an earlier search, if it is legal here and allowed by
     // 'searchmoves' or the tablebase filter (that earlier search may have had neither).
     if (globalBestMove.from < 0) {
