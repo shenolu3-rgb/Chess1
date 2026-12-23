@@ -6368,61 +6368,84 @@ uint16_t getPolyglotMove(const Move& m) {
     return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
 }
 
-Move probeBook(Board& b) {
+// Cached Polyglot book state: loaded into RAM once (if <= 64 MB) or kept open as a persistent FILE*
+// so probing does not reopen/close book.bin on every move.
+struct BookCache {
+    mutex mtx;
+    bool initialized = false;
+    vector<PolyglotEntry> entries;
+    FILE* file = nullptr;
+    long fileEntries = 0;
+    ~BookCache() { if (file) fclose(file); }
+};
+static BookCache bookCache;
+
+static void bookEnsureLoaded() {
+    if (bookCache.initialized) return;
+    bookCache.initialized = true;
     // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
     // then fall back to the current directory.
     FILE* f = nullptr;
     if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
     if (!f) f = fopen("book.bin", "rb");
-    if (!f) return NO_MOVE;
-
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NO_MOVE; }
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
     long size = ftell(f);
-    if (size < (long)sizeof(PolyglotEntry)) { fclose(f); return NO_MOVE; }
+    if (size < (long)sizeof(PolyglotEntry)) { fclose(f); return; }
     long numEntries = size / (long)sizeof(PolyglotEntry);
-    
-    uint64_t target = computePolyglotHash(b);
-    
+    constexpr long MAX_RAM_BOOK_BYTES = 64L * 1024L * 1024L;
+    if (size <= MAX_RAM_BOOK_BYTES && fseek(f, 0, SEEK_SET) == 0) {
+        bookCache.entries.resize((size_t)numEntries);
+        size_t got = fread(bookCache.entries.data(), sizeof(PolyglotEntry), (size_t)numEntries, f);
+        bookCache.entries.resize(got);
+        fclose(f);
+    } else {
+        bookCache.file = f;
+        bookCache.fileEntries = numEntries;
+    }
+}
+
+Move probeBook(Board& b) {
+    lock_guard<mutex> guard(bookCache.mtx);
+    bookEnsureLoaded();
+    const bool inRam = !bookCache.entries.empty();
+    const long numEntries = inRam ? (long)bookCache.entries.size() : bookCache.fileEntries;
+    if (numEntries <= 0) return NO_MOVE;
+
+    auto readEntry = [&](long idx, PolyglotEntry& out) -> bool {
+        if (inRam) { out = bookCache.entries[(size_t)idx]; return true; }
+        if (fseek(bookCache.file, idx * (long)sizeof(PolyglotEntry), SEEK_SET) != 0) return false;
+        return fread(&out, sizeof(PolyglotEntry), 1, bookCache.file) == 1;
+    };
+
+    const uint64_t target = computePolyglotHash(b);
     long low = 0, high = numEntries - 1;
     long firstMatch = -1;
-    
     while (low <= high) {
         long mid = low + (high - low) / 2;
-        fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET);
         PolyglotEntry entry;
-        if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
+        if (!readEntry(mid, entry)) break;
         uint64_t key = BSWAP64(entry.key);
-        if (key < target) {
-            low = mid + 1;
-        } else if (key > target) {
-            high = mid - 1;
-        } else {
-            firstMatch = mid;
-            high = mid - 1;
-        }
+        if (key < target) low = mid + 1;
+        else if (key > target) high = mid - 1;
+        else { firstMatch = mid; high = mid - 1; }
     }
-    
-    if (firstMatch == -1) {
-        fclose(f);
-        return NO_MOVE;
-    }
-    
+    if (firstMatch == -1) return NO_MOVE;
+
     std::vector<std::pair<Move, int>> candidates;
     int totalWeight = 0;
-    
-    fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET);
     std::vector<Move> legal;
     generateLegalMoves(b, legal);
-    
-    while (true) {
+
+    if (!inRam && fseek(bookCache.file, firstMatch * (long)sizeof(PolyglotEntry), SEEK_SET) != 0) return NO_MOVE;
+    for (long idx = firstMatch; idx < numEntries; ++idx) {
         PolyglotEntry entry;
-        if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
-        uint64_t key = BSWAP64(entry.key);
-        if (key != target) break;
-        
+        if (inRam) entry = bookCache.entries[(size_t)idx];
+        else if (fread(&entry, sizeof(PolyglotEntry), 1, bookCache.file) != 1) break;
+        if (BSWAP64(entry.key) != target) break;
+
         uint16_t pgMove = BSWAP16(entry.move);
         uint16_t weight = BSWAP16(entry.weight);
-        
         for (const Move& m : legal) {
             if (getPolyglotMove(m) == pgMove) {
                 candidates.push_back({m, weight});
@@ -6431,12 +6454,10 @@ Move probeBook(Board& b) {
             }
         }
     }
-    fclose(f);
-    
     if (candidates.empty()) return NO_MOVE;
-    
+
     if (totalWeight > 0) {
-        std::mt19937 rng(std::chrono::steady_clock::now().time_since_epoch().count());
+        static thread_local std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
         std::uniform_int_distribution<int> dist(0, totalWeight - 1);
         int r = dist(rng);
         int sum = 0;
@@ -7464,8 +7485,12 @@ void uciLoop(string pending = "") {
             if (depth > 15) { cout << "info string perft depth limited to 15" << endl; depth = 15; }
             perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
-            searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
-            ponderFlag = false;
+            // Only reset the search clock when transitioning out of a real ponder search;
+            // a stray ponderhit during normal search must not extend the time budget.
+            if (ponderFlag.load()) {
+                searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+                ponderFlag = false;
+            }
         } else if (token == "go") {
             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
             int requestedDepth = MAX_SEARCH_DEPTH;
