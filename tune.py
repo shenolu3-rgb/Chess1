@@ -6,12 +6,16 @@ RFPMargin, NullMoveBase, AspirationWindow, SeePruneCoeff, QuietSeeCoeff,
 HistPruneCoeff, LMRDivisor, LMRGoodHistory, LMRBadHistory) using
 Simultaneous Perturbation Stochastic Approximation. Each iteration randomly
 perturbs every parameter one way, plays a paired 2-game match
-(+perturbation vs -perturbation from the same book opening with colours
-swapped, reusing match.py's game playing), and nudges the parameters toward
-the winning side with a decaying step.
+(+perturbation vs -perturbation from the same opening with colours swapped,
+reusing match.py's game playing), and nudges the parameters toward the
+winning side with a decaying step.
 Reported results are the Polyak tail-average of the iterates.
 
-Usage (in the directory containing the engine binaries and book.bin):
+Openings come from the first .epd file next to this script (one position per
+line, such as UHO_4060_v4.epd), or from book.bin if there is none; --book
+picks another file.
+
+Usage (in the directory containing the engine binaries and openings file):
     python3 tune.py --iterations 50     # pilot run (~100 games)
     python3 tune.py --iterations 300    # main run (resumes automatically)
     python3 tune.py --iterations 300 --reset   # discard state, start over
@@ -32,6 +36,7 @@ Standard library only; needs match.py in the same directory.
 """
 
 import argparse
+import itertools
 import json
 import math
 import os
@@ -82,6 +87,22 @@ def resolve_against_script_dir(path):
         if os.path.exists(candidate):
             return candidate
     return os.path.join(match.SCRIPT_DIR, path)
+
+
+def default_openings_file():
+    """The first .epd file next to this script (as match.py lists them), else book.bin."""
+    epds = sorted(n for n in os.listdir(match.SCRIPT_DIR) if n.lower().endswith(".epd"))
+    return os.path.join(match.SCRIPT_DIR, epds[0] if epds else "book.bin")
+
+
+def load_openings(path, count):
+    """Up to `count` openings as (start_fen, moves), the way match.py plays them."""
+    if path.lower().endswith(".epd"):
+        positions = match.load_epd(path)
+        # Random order; a small or partly unusable file just gives fewer (they are cycled).
+        usable = filter(match.usable_position, random.sample(positions, len(positions)))
+        return [(fen, []) for fen in itertools.islice(usable, count)]
+    return [(None, moves) for moves in match.generate_openings(match.load_book(path), count)]
 
 
 def set_engine_params(engine, values):
@@ -194,13 +215,16 @@ def main():
         description="SPSA-tune the engine's search constants (reuses match.py).")
     parser.add_argument("--engine", default="engine_pgo",
                         help="engine binary with UCI tuning options (default: engine_pgo)")
-    parser.add_argument("--book", default="book.bin", help="Polyglot book (default: book.bin)")
+    parser.add_argument("--book", default=None,
+                        help="openings: an .epd file or a Polyglot book (default: the first "
+                             ".epd file next to tune.py, else book.bin)")
     parser.add_argument("--movetime", type=int, default=100,
                         help="milliseconds per move in tuning games (default: 100)")
     parser.add_argument("--iterations", type=int, default=300,
                         help="total SPSA iterations to reach (default: 300; pilot with 50)")
-    parser.add_argument("--openings", type=int, default=200,
-                        help="unique book openings to cycle through (default: 200)")
+    parser.add_argument("--openings", type=int, default=None,
+                        help="distinct openings to cycle through (default: one per "
+                             "iteration from an .epd file, 200 from a Polyglot book)")
     parser.add_argument("--hash", type=int, default=64, help="Hash MB (default: 64)")
     parser.add_argument("--a0", type=float, default=0.30,
                         help="initial SPSA step fraction of the perturbation (default: 0.30)")
@@ -222,10 +246,15 @@ def main():
         print(f"ERROR: engine not found/executable: {engine_path}\n"
               f"Build it first, or pass --engine PATH.", file=sys.stderr)
         return 1
-    book_path = resolve_against_script_dir(args.book)
+    book_path = (default_openings_file() if args.book is None
+                 else resolve_against_script_dir(args.book))
     if not os.path.isfile(book_path):
-        print(f"ERROR: book not found: {book_path}", file=sys.stderr)
+        print(f"ERROR: openings file not found: {book_path}\n"
+              f"Put an .epd file or book.bin next to tune.py, or pass --book PATH.",
+              file=sys.stderr)
         return 1
+    if args.openings is None:
+        args.openings = args.iterations if book_path.lower().endswith(".epd") else 200
     if args.movetime < 1 or args.iterations < 1 or args.openings < 1:
         print("ERROR: --movetime, --iterations and --openings must be positive.",
               file=sys.stderr)
@@ -268,15 +297,17 @@ def main():
         print_summary(state, args.iterations)
         return 0
 
-    print("Loading book and generating openings...")
+    print("Loading openings...")
     try:
-        book = match.load_book(book_path)
-        openings = match.generate_openings(book, args.openings)
+        openings = load_openings(book_path, args.openings)
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    print(f"Generated {len(openings)} openings. Movetime {args.movetime} ms/move, "
-          f"Threads 1, Hash {args.hash} MB.")
+    if not openings:
+        print(f"ERROR: no openings found in {book_path}", file=sys.stderr)
+        return 1
+    print(f"{len(openings)} openings from {os.path.basename(book_path)}. "
+          f"Movetime {args.movetime} ms/move, Threads 1, Hash {args.hash} MB.")
 
     config = {"kind": "movetime", "movetime_ms": args.movetime}
     rng = random.Random(args.seed)
@@ -302,15 +333,15 @@ def main():
                            for name, *_ in PARAMS}
             minus_values = {name: to_uci_int(name, theta[name] - PARAM_INFO[name][3] * delta[name])
                             for name, *_ in PARAMS}
-            opening = openings[(n - 1) % len(openings)]
+            start_fen, moves = openings[(n - 1) % len(openings)]
             t0 = time.monotonic()
             try:
                 set_engine_params(eng_plus, plus_values)
                 set_engine_params(eng_minus, minus_values)
                 eng_plus._send("ucinewgame")
                 eng_minus._send("ucinewgame")
-                result1, reason1, _ = match.play_game(eng_plus, eng_minus, opening, config)
-                result2, reason2, _ = match.play_game(eng_minus, eng_plus, opening, config)
+                result1, reason1, _ = match.play_game(eng_plus, eng_minus, moves, config, start_fen)
+                result2, reason2, _ = match.play_game(eng_minus, eng_plus, moves, config, start_fen)
                 if any(word in reason for reason in (reason1, reason2) for word in BAD_REASONS):
                     raise RuntimeError(f"bad game end: {reason1!r} / {reason2!r}")
             except KeyboardInterrupt:
