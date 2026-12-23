@@ -6671,7 +6671,20 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     Move lastIterBest = NO_MOVE;
     int stableCount = 0;
 
-    for (int depth=1; depth<=searchMaxDepth; depth++){
+    // Lazy SMP depth diversity: stagger helper starting depths and skip complementary depths
+    // so helpers populate the shared TT ahead of/around the main thread instead of mirroring it.
+    auto helperSkip = [](int tid, int d) -> bool {
+        if (d <= 2) return false;
+        switch (tid & 3) {
+            case 1: return (d & 1) == 1;              // 2, 4, 6, 8, ...
+            case 2: return (d & 1) == 0;              // 1, 3, 5, 7, ...
+            case 3: return (d % 3) == 0;              // 2, 4, 5, 7, 8, ...
+            default: return ((d + tid) % 3) == 0;     // tid 4, 8, ...
+        }
+    };
+    const int startDepth = isMain ? 1 : (1 + (threadId & 1));
+    for (int depth=startDepth; depth<=searchMaxDepth; depth++){
+        if (!isMain && depth < searchMaxDepth && helperSkip(threadId, depth)) continue;
         int score;
         rootBestValid = false;
         selDepth = 0;
