@@ -6089,7 +6089,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
 
     // Internal Iterative Reduction: no hash move means poor ordering, so search a bit shallower.
-    if (depth >= 4 && ply > 0 && ttMove.from == -1) depth--;
+    if (depth >= 4 && ply > 0 && (pvNode || cutNode) && ttMove.from == -1) depth--;
 
     Move counter = NO_MOVE;
     if (ply > 0 && moveStack[ply-1].from != -1)
