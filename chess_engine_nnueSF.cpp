@@ -5175,21 +5175,72 @@ struct TTEntry {
     uint8_t flag = 0;
     uint16_t age = 0;
     uint8_t pv = 0;         // this position has been searched with a full window (Stockfish's ttPv)
-    int16_t eval = 32767;   // cached raw static eval of this position (32767 = none); costs no extra memory (struct padding)
+    int16_t eval = 32767;   // cached raw static eval of this position (32767 = none)
 };
 const int EVAL_NONE = 32767;
+
+// Lockless XOR slot (24 bytes, matching the previous TTEntry size): every word is a lock-free
+// relaxed atomic uint64_t so concurrent probes/stores are race-free under C++17 and TSan while
+// compiling to plain loads/stores on x86-64 and ARM64. keyXor stores key ^ d0 ^ d1; a torn read
+// from a racing writer fails the XOR check and is ignored as a miss.
+struct RawTTEntry {
+    std::atomic<uint64_t> keyXor{0};
+    std::atomic<uint64_t> d0{0};
+    std::atomic<uint64_t> d1{0};
+};
+static_assert(sizeof(RawTTEntry) == 24, "RawTTEntry must stay 24 bytes");
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "lockless TT requires lock-free uint64_t atomics");
+
+static inline void ttPack(const TTEntry& e, uint64_t& d0, uint64_t& d1) {
+    d0 = (uint64_t)(uint8_t)e.best.from
+       | ((uint64_t)(uint8_t)e.best.to << 8)
+       | ((uint64_t)(uint8_t)e.best.piece << 16)
+       | ((uint64_t)(uint8_t)e.best.captured << 24)
+       | ((uint64_t)(uint8_t)e.best.promo << 32)
+       | ((uint64_t)(uint8_t)e.best.flag << 40)
+       | ((uint64_t)(e.flag & 3) << 48)
+       | ((uint64_t)(e.pv ? 1 : 0) << 50)
+       | ((uint64_t)(uint8_t)e.depth << 56);
+    d1 = (uint64_t)(uint16_t)e.score
+       | ((uint64_t)(uint16_t)e.eval << 16)
+       | ((uint64_t)(uint16_t)e.age << 32);
+}
+static inline TTEntry ttUnpack(uint64_t key, uint64_t d0, uint64_t d1) {
+    TTEntry e;
+    e.key = key;
+    e.best.from = (int8_t)(uint8_t)(d0 & 0xFF);
+    e.best.to = (int8_t)(uint8_t)((d0 >> 8) & 0xFF);
+    e.best.piece = (int8_t)(uint8_t)((d0 >> 16) & 0xFF);
+    e.best.captured = (int8_t)(uint8_t)((d0 >> 24) & 0xFF);
+    e.best.promo = (int8_t)(uint8_t)((d0 >> 32) & 0xFF);
+    e.best.flag = (uint8_t)((d0 >> 40) & 0xFF);
+    e.flag = (uint8_t)((d0 >> 48) & 3);
+    e.pv = (uint8_t)((d0 >> 50) & 1);
+    e.depth = (int8_t)(uint8_t)((d0 >> 56) & 0xFF);
+    e.score = (int16_t)(uint16_t)(d1 & 0xFFFF);
+    e.eval = (int16_t)(uint16_t)((d1 >> 16) & 0xFFFF);
+    e.age = (uint16_t)((d1 >> 32) & 0xFFFF);
+    return e;
+}
 
 const size_t TT_DEFAULT_MB = 128;   // default size; the UCI 'Hash' option can change it. Sized for
                                     // interactive play on one engine (ttEnsure() still caps it to a
                                     // quarter of MemAvailable); match scripts set Hash explicitly.
-vector<TTEntry> TT;
+std::unique_ptr<RawTTEntry[]> TT;
+size_t ttSize = 0;
 uint16_t searchAge = 0;
-// How many slots hold an entry of the current generation, i.e. what UCI calls 'hashfull'. It is
-// maintained by storeTT() while it holds the slot's stripe lock, so it is exact, and reading it is
-// one relaxed load: the old implementation sampled the first 1000 entries under the table's 1000
-// per-slot mutexes, touching 1000 different mutex cache lines and 1000 TT lines for every info line.
+// Approximate count of slots holding an entry of the current generation (UCI 'hashfull'). Exact
+// single-threaded; benignly approximate under lockless concurrent stores.
 std::atomic<uint32_t> ttFilled{0};
 inline void ttResetFill() { ttFilled.store(0, std::memory_order_relaxed); }
+inline void ttClear() {
+    for (size_t i = 0; i < ttSize; ++i) {
+        TT[i].keyXor.store(0, std::memory_order_relaxed);
+        TT[i].d0.store(0, std::memory_order_relaxed);
+        TT[i].d1.store(0, std::memory_order_relaxed);
+    }
+    ttResetFill();
+}
 
 // Slot for a key: the top bits of a 64x64->128 bit product, i.e. the key scaled to [0, size). One
 // multiply instruction on x86-64 and aarch64 (mulx / umulh), the same cost as the power-of-two mask
@@ -5200,11 +5251,11 @@ inline void ttResetFill() { ttFilled.store(0, std::memory_order_relaxed); }
 // worse distributed than the low ones, so nothing is given up in collision behaviour either.
 static inline size_t ttIndex(uint64_t key) {
 #if defined(__SIZEOF_INT128__)
-    return (size_t)(((unsigned __int128)key * (unsigned __int128)TT.size()) >> 64);
+    return (size_t)(((unsigned __int128)key * (unsigned __int128)ttSize) >> 64);
 #else
     // No 64x64->128 multiply available: fall back to a mask, which needs a power-of-two count
     // (ttResize() rounds down for that case).
-    return (size_t)(key & (TT.size() - 1));
+    return (size_t)(key & (ttSize - 1));
 #endif
 }
 
@@ -5219,8 +5270,8 @@ static inline size_t ttIndex(uint64_t key) {
 constexpr int TT_BUCKET = 2;
 static inline size_t ttBucketBase(uint64_t key) {
     size_t i = ttIndex(key);
-    if (i + TT_BUCKET > TT.size()) i = TT.size() - TT_BUCKET;   // top of the table: use the last full pair
-    return i & ~(size_t)(TT_BUCKET - 1);                        // base is always even, so base + 1 is in range
+    if (i + TT_BUCKET > ttSize) i = ttSize - TT_BUCKET;   // top of the table: use the last full pair
+    return i & ~(size_t)(TT_BUCKET - 1);                  // base is always even, so base + 1 is in range
 }
 
 // ---- how much memory the machine can actually spare -----------------------------------------------
@@ -5262,24 +5313,25 @@ static int hashCapMB(long long availableMB) {
 }
 
 void ttResize(size_t mb) {
-    size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(TTEntry);
+    size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(RawTTEntry);
     if (entries < 1024) entries = 1024;
 #if !defined(__SIZEOF_INT128__)
     size_t pow2 = 1;
     while (pow2 * 2 <= entries) pow2 *= 2;
     entries = pow2;
 #endif
-    TT.assign(entries, TTEntry());   // zeroed: key == 0 means "empty"
+    TT.reset(new RawTTEntry[entries]());   // value-initialized: keyXor/d0/d1 == 0 means "empty"
+    ttSize = entries;
     searchAge = 0;
     ttResetFill();
 }
 // Rounded to the nearest MB: the table is an exact number of entries, so truncating would report
 // 0 MB for a one-megabyte table (1048560 bytes) -- the same "Hash 1 shows 0" symptom the exact
 // sizing just removed, only in the reporting.
-inline int ttSizeMB() { return (int)((TT.size() * sizeof(TTEntry) + (1ULL << 19)) >> 20); }
+inline int ttSizeMB() { return (int)((ttSize * sizeof(RawTTEntry) + (1ULL << 19)) >> 20); }
 // Entry points other than main() (and any harness including this file) get the default size lazily.
 inline void ttEnsure() {
-    if (!TT.empty()) return;
+    if (ttSize) return;
     size_t mb = TT_DEFAULT_MB;
     const long long available = memAvailableMB();       // the default is small, but it too must fit
     const int cap = hashCapMB(available);
@@ -5316,18 +5368,18 @@ const int DEFAULT_THREADS = 2;      // interactive-play default (one engine at a
                                     // set Threads explicitly, and benchMain() pins its own searches
                                     // to one thread so its node count stays a deterministic fingerprint
 int searchThreads = DEFAULT_THREADS;
-struct alignas(64) TTStripe { mutex lock; };
-static TTStripe ttStripes[4096];
-inline unique_lock<mutex> lockTT(size_t slot) {
-    unique_lock<mutex> guard(ttStripes[slot % 4096].lock, defer_lock);
-    if (searchThreads > 1) guard.lock();
-    return guard;
-}
 inline TTEntry probeTT(uint64_t key) {
     Sf19Profile::Scope<Sf19Profile::TtProbes> profile;
+    if (!key) return TTEntry{};
     const size_t base = ttBucketBase(key);
-    auto guard = lockTT(base >> 1);          // one lock per bucket, not per entry
-    return TT[base + 1].key == key ? TT[base + 1] : TT[base];   // a miss returns lane 0; the caller checks the key
+    for (int lane = 1; lane >= 0; --lane) {
+        const RawTTEntry& s = TT[base + lane];
+        const uint64_t k = s.keyXor.load(std::memory_order_relaxed);
+        const uint64_t d0 = s.d0.load(std::memory_order_relaxed);
+        const uint64_t d1 = s.d1.load(std::memory_order_relaxed);
+        if ((k ^ d0 ^ d1) == key) return ttUnpack(key, d0, d1);
+    }
+    return TTEntry{};
 }
 // Start loading the child's TT entry into cache while the legality / check tests of the move still run.
 inline void prefetchTT(uint64_t key){
@@ -5337,39 +5389,59 @@ inline void prefetchTT(uint64_t key){
 }
 
 inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
+    if (!key) return;
     const size_t base = ttBucketBase(key);
-    auto guard = lockTT(base >> 1);
-    TTEntry* bucket = &TT[base];
+    RawTTEntry* bucket = &TT[base];
+    uint64_t oldKey[2], oldD0[2], oldD1[2];
+    for (int l = 0; l < 2; ++l) {
+        const uint64_t k = bucket[l].keyXor.load(std::memory_order_relaxed);
+        oldD0[l] = bucket[l].d0.load(std::memory_order_relaxed);
+        oldD1[l] = bucket[l].d1.load(std::memory_order_relaxed);
+        oldKey[l] = k ^ oldD0[l] ^ oldD1[l];
+    }
     // Which of the two entries: the one already holding this position, else an empty one, else the
     // one from an older search, else the shallower of the two (on a tie, the second).
     int lane;
-    if (bucket[0].key == key) lane = 0;
-    else if (bucket[1].key == key) lane = 1;
-    else if (bucket[0].key == 0) lane = 0;
-    else if (bucket[1].key == 0) lane = 1;
+    if (oldKey[0] == key) lane = 0;
+    else if (oldKey[1] == key) lane = 1;
+    else if (oldKey[0] == 0) lane = 0;
+    else if (oldKey[1] == 0) lane = 1;
     else {
-        const bool stale0 = bucket[0].age != searchAge, stale1 = bucket[1].age != searchAge;
+        const uint16_t age0 = (uint16_t)((oldD1[0] >> 32) & 0xFFFF);
+        const uint16_t age1 = (uint16_t)((oldD1[1] >> 32) & 0xFFFF);
+        const bool stale0 = age0 != searchAge, stale1 = age1 != searchAge;
         if (stale0 != stale1) lane = stale0 ? 0 : 1;
-        else lane = bucket[0].depth < bucket[1].depth ? 0 : 1;
+        else {
+            const int8_t dep0 = (int8_t)(uint8_t)((oldD0[0] >> 56) & 0xFF);
+            const int8_t dep1 = (int8_t)(uint8_t)((oldD0[1] >> 56) & 0xFF);
+            lane = dep0 < dep1 ? 0 : 1;
+        }
     }
-    TTEntry& e = bucket[lane];
+    const uint16_t oldAge = (uint16_t)((oldD1[lane] >> 32) & 0xFFFF);
+    const int8_t oldDepth = (int8_t)(uint8_t)((oldD0[lane] >> 56) & 0xFF);
     // Replace empty / stale (older search) entries, or entries that are not deeper.
     // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
     // entry of the same position from the current search -- nor evict a deeper entry of a
     // different position that this search has already stored.
-    const bool wasCurrent = e.key != 0 && e.age == searchAge;
-    if (!wasCurrent || depth >= e.depth) {
+    const bool wasCurrent = oldKey[lane] != 0 && oldAge == searchAge;
+    if (!wasCurrent || depth >= oldDepth) {
         if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this entry just became used
-        const bool samePos = (e.key == key);
+        const bool samePos = (oldKey[lane] == key);
+        TTEntry e = samePos ? ttUnpack(key, oldD0[lane], oldD1[lane]) : TTEntry{};
         // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
         if (best.from != -1 || !samePos) e.best = best;
         if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)(eval > 32767 ? 32767 : eval < -32768 ? -32768 : eval);   // keep an older cached eval of the same position
         if (pv || !samePos) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
-        e.key = key; 
-        e.depth = (int8_t)(depth > 127 ? 127 : depth); 
-        e.score = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);   // callers may pass +-INF_SCORE, which must not wrap int16 
-        e.flag = flag; 
+        e.key = key;
+        e.depth = (int8_t)(depth > 127 ? 127 : depth);
+        e.score = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);   // callers may pass +-INF_SCORE, which must not wrap int16
+        e.flag = (uint8_t)flag;
         e.age = searchAge;
+        uint64_t newD0, newD1;
+        ttPack(e, newD0, newD1);
+        bucket[lane].d0.store(newD0, std::memory_order_relaxed);
+        bucket[lane].d1.store(newD1, std::memory_order_relaxed);
+        bucket[lane].keyXor.store(key ^ newD0 ^ newD1, std::memory_order_relaxed);
     }
 }
 
@@ -6390,7 +6462,7 @@ string formatScore(int score){
 // Per-mille table occupancy for the current search generation (UCI 'hashfull'). No sampling, no
 // locks: see ttFilled.
 inline int hashfullPerMille() {
-    const size_t n = TT.size();
+    const size_t n = ttSize;
     if (!n) return 0;
     const long long used = ttFilled.load(std::memory_order_relaxed);
     return (int)(min<long long>(used, (long long)n) * 1000 / (long long)n);
@@ -7230,8 +7302,7 @@ void uciLoop(string pending = "") {
         } else if (token == "ucinewgame") {
             ++historyEpoch;
             searchAge = 0;                       // entries are all invalidated below; restart the age counter too
-            for (auto& e : TT) { e.key = 0; e.age = 0; }
-            ttResetFill();
+            ttClear();
             positionHistory.clear();
             positionHistory.push_back(board.hash);
         } else if (token == "setoption") {
@@ -7258,8 +7329,7 @@ void uciLoop(string pending = "") {
                     }
                 } catch (const exception&) { cout << "info string Invalid " << name << endl; continue; }
                 // Cached bounds and learned corrections may depend on the old TB policy.
-                for (auto& e : TT) e.key = 0;
-                ttResetFill();
+                ttClear();
                 ++historyEpoch;
                 continue;
             }
@@ -7312,16 +7382,14 @@ void uciLoop(string pending = "") {
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
-                for (auto& e : TT) e.key = 0;
-                ttResetFill();
+                ttClear();
                 ++historyEpoch;
                 cout << "info string NNUE " << (NNUE::enabled ? "active" : "inactive") << endl;
             } else if (name == "EvalFile") {
                 string err;
                 if (NNUE::load(value, err)) {
                     NNUE::refresh(board);
-                    for (auto& e : TT) e.key = 0;
-                    ttResetFill();
+                    ttClear();
                     ++historyEpoch;
                     cout << "info string NNUE loaded from " << NNUE::loadedPath << endl;
                 }
@@ -8151,8 +8219,7 @@ int benchMain(int depth, unsigned profileStride = 0) {
             memset(contHist2, 0, sizeof(contHist2));
             memset(corrHist, 0, sizeof(corrHist));
             memset(capHist, 0, sizeof(capHist));
-        for (auto& e : TT) { e.key = 0; e.age = 0; }
-        ttResetFill();
+        ttClear();
         Board b;
         if (!parseFen(b, f)) { cout << "  invalid FEN: " << f << endl; continue; }
         positionHistory.clear(); positionHistory.push_back(b.hash);
