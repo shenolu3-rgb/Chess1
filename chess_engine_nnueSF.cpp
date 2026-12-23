@@ -4784,10 +4784,13 @@ inline void updateCapHist(const Move& m, int depth, bool good) {
     e = (int16_t)h;
 }
 
+// Step size for the quiet-history tables (move and continuation history); depth is at least 1 here.
+// The gravity terms below keep the values within +-32768.
+inline int historyBonus(int depth) { return min(300 * depth - 250, 2000); }
+
 inline void updateContHist(int16_t (*ch)[64], int piece, int to, int depth, bool good) {
     if (!ch) return;
-    int bonus = depth * depth;
-    if (bonus > 400) bonus = 400;
+    const int bonus = historyBonus(depth);
     int h = ch[piece][to];
     if (good) h += bonus - (h * bonus) / 32768;
     else      h -= bonus + (h * bonus) / 32768;
@@ -4797,8 +4800,7 @@ inline void updateContHist(int16_t (*ch)[64], int piece, int to, int depth, bool
 }
 
 void updateHistory(int piece, int to, int depth, bool good) {
-    int bonus = depth * depth;
-    if (bonus > 400) bonus = 400;
+    const int bonus = historyBonus(depth);
     // Gravity-style update: +bonus for the quiet move that caused the cutoff,
     // -bonus for the quiet moves tried before it that failed to cut off.
     if (good) history[piece][to] += bonus - (history[piece][to] * bonus) / 32768;
