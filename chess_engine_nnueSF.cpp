@@ -259,6 +259,10 @@ static constexpr int S19_MAX_LOCAL = 192;      // room for a local (per move/ref
 struct S19Tuple {
     uint8_t attacker, from, to;
 };
+// A threat that a move adds or removes, with the attacked piece (all that a threat index needs).
+struct S19Change {
+    uint8_t attacker, from, to, attacked;
+};
 // The same, with the attacked piece included, packed so that comparing two of them is one integer
 // compare. Those four fields are the whole input of a threat index, so equal keys give equal indices.
 // The field order is (attacker, from, to, attacked) on purpose: the enumeration walks attackers in
@@ -2110,6 +2114,73 @@ namespace NNUE {
         }
         return b.mailbox[sq];
     }
+    // What the piece `pc` standing on `sq` threatens in `pos` (kings threaten nothing).
+    static inline Bitboard s19PieceThreats(const S19Pos& pos, int pc, int sq) {
+        const int c = colorOf(pc), t = typeOf(pc);
+        if (t == PT_PAWN) return PAWN_ATT[c][sq] & pos.pawnTargets;
+        if (t == PT_KING) return 0;
+        const int sfType = t + 1;
+        return s19Attacks(sfType, sq, pos.occ, c) &
+               ((sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets);
+    }
+    // The pieces of `pos` whose threats include a piece of type `t` standing on `sq`: the inverse of
+    // s19PieceThreats, with the same target restrictions.
+    static inline Bitboard s19Threateners(const S19Pos& pos, int sq, int t) {
+        if (t == PT_KING) return 0;
+        const Bitboard diag = getBishopAttacks(sq, pos.occ), orth = getRookAttacks(sq, pos.occ);
+        Bitboard r = (KNIGHT_ATT[sq] & (pos.bb[WN] | pos.bb[BN])) | ((diag | orth) & (pos.bb[WQ] | pos.bb[BQ]));
+        if (t != PT_QUEEN) r |= (diag & (pos.bb[WB] | pos.bb[BB])) | (orth & (pos.bb[WR] | pos.bb[BR]));
+        if (t == PT_KNIGHT || t == PT_ROOK)
+            r |= (PAWN_ATT[BLACK][sq] & pos.bb[WP]) | (PAWN_ATT[WHITE][sq] & pos.bb[BP]);
+        return r;
+    }
+    // The threats that differ between the positions before and after `m`, listed directly instead of
+    // enumerating both and diffing: (1) all threats of the pieces on changed squares, (2) threats on
+    // the changed squares by unchanged pieces, and (3) threats on unchanged squares that unchanged
+    // sliders gain or lose through a vacated or newly filled square. A changed square holds a
+    // different piece before and after, so no listed threat is in both. False if a list overflowed.
+    static bool s19ChangedThreats(const Board& b, const Move& m, const S19Pos& before, const S19Pos& after,
+                                  Bitboard dirty, S19Change* removed, int& removedN, S19Change* added,
+                                  int& addedN, int cap) {
+        removedN = addedN = 0;
+        bool fits = true;
+        auto emit = [&](S19Change* list, int& n, int attacker, int from, int to, int attacked) {
+            if (n >= cap) { fits = false; return; }
+            list[n++] = {(uint8_t)s19Piece(attacker), (uint8_t)from, (uint8_t)to, (uint8_t)s19Piece(attacked)};
+        };
+        for (int isAfter = 0; isAfter < 2; ++isAfter) {
+            const S19Pos& pos = isAfter ? after : before;
+            S19Change* const list = isAfter ? added : removed;
+            int& n = isAfter ? addedN : removedN;
+            auto pieceAt = [&](int sq) { return isAfter ? b.mailbox[sq] : s19PieceBefore(b, m, sq); };
+            Bitboard squares = dirty & pos.occ;
+            while (squares) {
+                const int sq = pop_lsb(squares), pc = pieceAt(sq);
+                Bitboard targets = s19PieceThreats(pos, pc, sq);                        // (1)
+                while (targets) { const int to = pop_lsb(targets); emit(list, n, pc, sq, to, pieceAt(to)); }
+                Bitboard from = s19Threateners(pos, sq, typeOf(pc)) & ~dirty;           // (2)
+                while (from) { const int f = pop_lsb(from); emit(list, n, b.mailbox[f], f, sq, pc); }
+            }
+        }
+        Bitboard squares = before.occ ^ after.occ, sliders = 0;                         // (3)
+        const Bitboard diag = before.bb[WB] | before.bb[BB] | before.bb[WQ] | before.bb[BQ];
+        const Bitboard orth = before.bb[WR] | before.bb[BR] | before.bb[WQ] | before.bb[BQ];
+        while (squares) {
+            const int sq = pop_lsb(squares);
+            sliders |= (getBishopAttacks(sq, before.occ) & diag) | (getRookAttacks(sq, before.occ) & orth);
+        }
+        sliders &= ~dirty;
+        while (sliders) {
+            const int f = pop_lsb(sliders), pc = b.mailbox[f];
+            const int sfType = typeOf(pc) + 1, c = colorOf(pc);
+            const Bitboard old = s19Attacks(sfType, f, before.occ, c), now = s19Attacks(sfType, f, after.occ, c);
+            const Bitboard targets = (sfType == 5 ? after.queenTargets : after.minorSliderTargets) & ~dirty;
+            Bitboard lost = old & ~now & targets, gained = now & ~old & targets;
+            while (lost) { const int to = pop_lsb(lost); emit(removed, removedN, pc, f, to, b.mailbox[to]); }
+            while (gained) { const int to = pop_lsb(gained); emit(added, addedN, pc, f, to, b.mailbox[to]); }
+        }
+        return fits;
+    }
     // Apply the difference between the position before the move and the board as it now stands. The old
     // accumulators are `parent` (the result goes to b.nnAcc), or b.nnAcc itself when parent is null.
     static void s19ApplyMove(const Board& b, const Move& m, const int16_t (*parent)[NN_H] = nullptr) {
@@ -2136,35 +2207,26 @@ namespace NNUE {
             full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
                       s19Block(posBefore.bb, p) != s19Block(b.pieceBB, p);
 
-        // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
-        // exactly what a threat index is made of) in one sort per side, and only the keys that
-        // really changed are turned into feature indices, once per perspective.
+        // Only the threats and pawn pairs that the move changes are turned into feature indices, once
+        // per perspective.
         S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
         int pairBeforeN = 0, pairAfterN = 0;
-        // One flag per enumeration: each of them reports its own overflow, and any of the four makes
+        // One flag per enumeration: each of them reports its own overflow, and any of the three makes
         // the whole diff unusable.
-        bool trunc[4] = {false, false, false, false};
+        bool trunc[3] = {false, false, false};
         if (pawnMoved) {
             pairBeforeN = s19PairTuples(posBefore, dirty, pairBefore, S19_MAX_LOCAL, &trunc[0]);
             pairAfterN  = s19PairTuples(posAfter,  dirty, pairAfter,  S19_MAX_LOCAL, &trunc[1]);
         }
-        uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
-        int keyBeforeN = 0, keyAfterN = 0;
-        if (!full[0] || !full[1]) {
-            S19Tuple tuples[S19_MAX_LOCAL];
-            const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
-            const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, tuples, S19_MAX_LOCAL, &trunc[2]);
-            for (int i = 0; i < k; ++i)
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
-            k = s19ThreatTuples(posAfter, srcAfter, tuples, S19_MAX_LOCAL, &trunc[3]);
-            for (int i = 0; i < k; ++i)
-                keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
-        }
+        S19Change removed[S19_MAX_LOCAL], added[S19_MAX_LOCAL];
+        int removedN = 0, addedN = 0;
+        if (!full[0] || !full[1])
+            trunc[2] = !s19ChangedThreats(b, m, posBefore, posAfter, dirty, removed, removedN, added, addedN,
+                                          S19_MAX_LOCAL);
         // A list that did not fit is not a superset of the true one, so a diff built from it would
         // leave rows behind and the accumulator would drift away from the position for the rest of
         // the search. Rebuild both perspectives from scratch instead: slower, always exact.
-        if (trunc[0] || trunc[1] || trunc[2] || trunc[3]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+        if (trunc[0] || trunc[1] || trunc[2]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
         // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
@@ -2221,19 +2283,12 @@ namespace NNUE {
                 }
             }
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
-            auto threatRow = [&](uint32_t key) {
-                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
-                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
-                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
+            auto pushThreat = [&](const S19Change& t, int isAdd) {
+                const int index = s19ThreatIndex(p, t.attacker, t.from, t.to, t.attacked, orient);
+                if (index < S19_THREATS) push(s19->threatW + (size_t)index * S19_L, isAdd);
             };
-            int i = 0, j = 0;
-            while (i < keyBeforeN || j < keyAfterN) {
-                if (j < keyAfterN && (i >= keyBeforeN || keysAfter[j] < keysBefore[i])) {
-                    if (const int8_t* w = threatRow(keysAfter[j++])) push(w, 1);
-                } else if (i < keyBeforeN && (j >= keyAfterN || keysBefore[i] < keysAfter[j])) {
-                    if (const int8_t* w = threatRow(keysBefore[i++])) push(w, 0);
-                } else { ++i; ++j; }
-            }
+            for (int i = 0; i < removedN; ++i) pushThreat(removed[i], 0);
+            for (int i = 0; i < addedN; ++i) pushThreat(added[i], 1);
         }
         // Dropping rows would silently corrupt both accumulators, so if the batch ever did not fit,
         // throw it away and rebuild instead of applying a partial update.
