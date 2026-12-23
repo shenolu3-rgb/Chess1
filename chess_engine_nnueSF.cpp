@@ -4816,7 +4816,10 @@ bool seeGE(const Board& b, const Move& m, int threshold){
     return res != 0;
 }
 
-void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
+// Sorts the moves best first (equal scores keep their generation order) and returns the index where
+// the losing captures (seeGE(b, m, 0) false, other than the hash move) begin, so callers needn't
+// run SEE on them again. They sort after every quiet move.
+int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
     int scores[MAX_MOVES];
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
@@ -4833,12 +4836,24 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
         else if (counter.from != -1 && m == counter) scores[i]=780000;
         else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
     }
-    for (int i=1;i<list.count;i++){
-        int sc=scores[i]; Move mv=list.moves[i];
+    // Sort one 64-bit key per move (score, then earlier generated first) instead of moving the
+    // scores and moves around together, then put the moves in key order.
+    static_assert(MAX_MOVES <= 0x10000, "move index must fit the low key bits");
+    const int n = list.count;
+    int64_t keys[MAX_MOVES];
+    Move moves[MAX_MOVES];
+    for (int i=0;i<n;i++){
+        const int64_t key = (int64_t)scores[i] * 0x10000 + (0xFFFF - i);
+        moves[i] = list.moves[i];
         int j=i-1;
-        while (j>=0 && scores[j]<sc) { scores[j+1]=scores[j]; list.moves[j+1]=list.moves[j]; j--; }
-        scores[j+1]=sc; list.moves[j+1]=mv;
+        while (j>=0 && keys[j]<key) { keys[j+1]=keys[j]; j--; }
+        keys[j+1]=key;
     }
+    for (int i=0;i<n;i++) list.moves[i] = moves[0xFFFF - (int)(keys[i] & 0xFFFF)];
+    // Losing captures scored -200000 + at most 15400; quiet moves can't be below -100000.
+    int firstBad = n;
+    while (firstBad > 0 && keys[firstBad-1] < (int64_t)-150000 * 0x10000) --firstBad;
+    return firstBad;
 }
 
 #ifdef USE_SYZYGY
@@ -5044,7 +5059,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     MoveList list; 
     generateMoves(b, list, !inCheck);
     Move qTTMove = (tte.key == key) ? tte.best : NO_MOVE;   // best move found by the main search at this position
-    orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
+    const int firstBad = orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
 
     int legalCount = 0;
     for (int i=0;i<list.count;i++){
@@ -5053,7 +5068,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
             int captValue = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
             if (standPat + captValue + 200 < alpha) continue;
             // SEE pruning: don't search captures that lose material
-            if (m.captured!=EMPTY && !seeGE(b, m, 0)) continue;
+            if (m.captured!=EMPTY && (m == qTTMove ? !seeGE(b, m, 0) : i >= firstBad)) continue;
         }
         Undo& u = undoStack[ply]; makeMove(b,m,u);
         prefetchTT(ttKey(b));
@@ -5256,7 +5271,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     if (ply > 1 && moveStack[ply-2].from != -1)
         ch2 = contHist2[(int)moveStack[ply-2].piece][(int)moveStack[ply-2].to];
 
-    orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
+    const int firstBad = orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
 
     int bestScore = -INF_SCORE;
     Move bestMove = NO_MOVE;
@@ -5280,8 +5295,9 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
 
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
+        // (A capture ordered before firstBad passes SEE at 0, so also at any negative threshold.)
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
-            m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
+            m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE && (m == ttMove || idx >= firstBad) &&
             legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
 
         // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
@@ -5312,7 +5328,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
-        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && !seeGE(b, m, 0));
+        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 &&
+                           (m == ttMove ? !seeGE(b, m, 0) : idx >= firstBad));
 
         Undo& u = undoStack[ply]; makeMove(b, m, u);
         prefetchTT(ttKey(b));
