@@ -268,6 +268,21 @@ static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
     return ((uint32_t)t.attacker << 17) | ((uint32_t)t.from << 11) | ((uint32_t)t.to << 5) | (uint32_t)attacked;
 }
 
+// A board's current NNUE accumulators. In the search an SF19 update writes the child position's
+// accumulators into the buffer in the move's Undo and points here at them, so unmaking the move only
+// points back instead of restoring a saved copy. Copying a Board copies the current values.
+struct NNAccumulators {
+    alignas(16) int16_t own[2][NN_H];
+    int16_t (*cur)[NN_H] = own;
+    NNAccumulators() = default;
+    NNAccumulators(const NNAccumulators& o) { memcpy(own, o.cur, sizeof(own)); }
+    NNAccumulators& operator=(const NNAccumulators& o) {
+        if (this != &o) { memcpy(own, o.cur, sizeof(own)); cur = own; }
+        return *this;
+    }
+    int16_t (&operator[](int p) const)[NN_H] { return cur[p]; }
+};
+
 struct Board {
     Bitboard pieceBB[12];
     Bitboard colorBB[2];
@@ -281,8 +296,8 @@ struct Board {
     uint64_t hash;
     // Lazy NNUE update: inside the search a move only RECORDS what changed (nnPend); the accumulators are
     // brought up to date the first time they are needed (flush). Moves that get pruned never pay for it.
-    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
-    alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
+    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int16_t (**prev)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
+    mutable NNAccumulators nnAcc;            // NNUE accumulators (valid only while NNUE::enabled)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
     Move nnS19Move{};                         // pending SF19 move; its pre-position is recovered only at flush
@@ -290,7 +305,8 @@ struct Board {
 };
 
 struct Undo {
-    alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators (restored by unmakeMove instead of recomputing)
+    alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators, or (SF19 search) the child's own
+    int16_t (*nnPrev)[NN_H] = nullptr;    // the parent's accumulators when nnAcc holds the child's
     int64_t nnPsqt[2];
     int castleRights;
     int epSquare;
@@ -1528,8 +1544,22 @@ namespace NNUE {
     // so it is sized from the caps rather than guessed: 32 + 1024 + 512 = 1568 for a refresh and
     // 2 * (7 + 384 + 384) = 1550 for an update. The asserts below check that this stays true.
     static constexpr int S19_MAX_ROWS = 2048;
+    // Where a batch reads each accumulator before applying its first row: from itself (in place) by
+    // default. The search passes the parent position's accumulators instead, so the child's are
+    // written without copying them first. Rows of one accumulator must then be contiguous.
+    struct S19From {
+        const int16_t* from[2] = {nullptr, nullptr};
+        const int16_t* to[2] = {nullptr, nullptr};
+        const int16_t* of(const int16_t* acc) const { return acc == to[0] ? from[0] : acc == to[1] ? from[1] : acc; }
+    };
+    static void s19CopySources(int16_t* const* accs, int n, const S19From& from) {
+        for (int i = 0; i < n; ++i)
+            if ((i == 0 || accs[i] != accs[i - 1]) && from.of(accs[i]) != accs[i])
+                memcpy(accs[i], from.of(accs[i]), S19_L * sizeof(int16_t));
+    }
     static void s19ApplyRowsPortable(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                     const uint8_t* NN_RESTRICT add, int n) {
+                                     const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
+        s19CopySources(accs, n, from);
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAddPortable(accs[i], rows[i]);
             else        s19RowSubPortable(accs[i], rows[i]);
@@ -1543,13 +1573,15 @@ namespace NNUE {
     // gave most of the 10% speed-up over the previous kernel.
     template<bool Ahead>
     __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                                           const uint8_t* NN_RESTRICT add, int n) {
+                                                           const uint8_t* NN_RESTRICT add, int n,
+                                                           const S19From& from = {}) {
         constexpr int kChunk = 64;
         const int8_t* plus[kChunk];
         const int8_t* minus[kChunk];
         int i = 0;
         while (i < n) {
             int16_t* const acc = accs[i];
+            const int16_t* const src = i == 0 || accs[i - 1] != acc ? from.of(acc) : acc;
             int np = 0, nm = 0;
             for (const int end = min(n, i + kChunk); i < end && accs[i] == acc; ++i) {
                 plus[np] = rows[i]; minus[nm] = rows[i];
@@ -1558,7 +1590,7 @@ namespace NNUE {
             for (int base = 0; base < S19_L; base += 128) {
                 const int ahead = min(base + 256, S19_L - 128);
                 int16x8_t r[16];
-                for (int c = 0; c < 16; ++c) r[c] = vld1q_s16(acc + base + 8 * c);
+                for (int c = 0; c < 16; ++c) r[c] = vld1q_s16(src + base + 8 * c);
                 for (int t = 0; t < np; ++t) {
                     const int8_t* const w = plus[t];
                     if (Ahead) { __builtin_prefetch(w + ahead, 0, 3); __builtin_prefetch(w + ahead + 64, 0, 3); }
@@ -1585,7 +1617,7 @@ namespace NNUE {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                   const uint8_t* NN_RESTRICT add, int n) {
+                                   const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
         // The obvious shape -- for each row, read the accumulator, add, write it back -- moves 4 KB of
         // L1 traffic (2 KB read + 2 KB write) for every 1 KB of weights, and every read of a cache line
         // has to wait for the previous row's store to the same line. Instead a whole 2 KB accumulator
@@ -1596,11 +1628,12 @@ namespace NNUE {
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            const int16_t* const src = i == 0 || accs[i - 1] != accs[i] ? from.of(accs[i]) : accs[i];
             for (int half = 0; half < 2; ++half) {
                 const int base = half * 512;
                 int16_t* NN_RESTRICT acc = accs[i] + base;
                 __m512i r[16];
-                for (int c = 0; c < 16; ++c) r[c] = _mm512_loadu_si512((const void*)(acc + c * 32));
+                for (int c = 0; c < 16; ++c) r[c] = _mm512_loadu_si512((const void*)(src + base + c * 32));
                 for (int t = i; t <= k; ++t) {
                     const int8_t* NN_RESTRICT w = rows[t] + base;
                     if (add[t]) {
@@ -1620,18 +1653,19 @@ namespace NNUE {
     }
     __attribute__((target("avx2")))
     static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                 const uint8_t* NN_RESTRICT add, int n) {
+                                 const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
         // Same trick as the 512-bit version: 16 ymm registers hold 256 int16, so a 1 KB accumulator
         // is applied in four quarters that stay in registers across the whole group.
         int i = 0;
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            const int16_t* const src = i == 0 || accs[i - 1] != accs[i] ? from.of(accs[i]) : accs[i];
             for (int quarter = 0; quarter < 4; ++quarter) {
                 const int base = quarter * 256;
                 int16_t* NN_RESTRICT acc = accs[i] + base;
                 __m256i r[16];
-                for (int c = 0; c < 16; ++c) r[c] = _mm256_loadu_si256((const __m256i*)(acc + c * 16));
+                for (int c = 0; c < 16; ++c) r[c] = _mm256_loadu_si256((const __m256i*)(src + base + c * 16));
                 for (int t = i; t <= k; ++t) {
                     const int8_t* NN_RESTRICT w = rows[t] + base;
                     if (add[t]) {
@@ -1659,31 +1693,34 @@ namespace NNUE {
     }
 #endif
     static inline void s19ApplyRowsKernel(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                           const uint8_t* NN_RESTRICT add, int n) {
+                                           const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
-        if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+        if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n, from); return; }
+        if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n, from); return; }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
         if (s19UseNeon()) {
-            if (s19PrefetchMode == S19PrefetchOff) s19ApplyRowsNeon<false>(accs, rows, add, n);
-            else s19ApplyRowsNeon<true>(accs, rows, add, n);
+            if (s19PrefetchMode == S19PrefetchOff) s19ApplyRowsNeon<false>(accs, rows, add, n, from);
+            else s19ApplyRowsNeon<true>(accs, rows, add, n, from);
             return;
         }
-        s19ApplyRowsPortable(accs, rows, add, n); return;
+        s19ApplyRowsPortable(accs, rows, add, n, from); return;
 #endif
+        s19CopySources(accs, n, from);
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
             else        s19RowSub(accs[i], rows[i]);
         }
     }
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1) {
+                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1,
+                                    const S19From& from = {}) {
         Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
         // Logical rows preserve the old full-refresh counter; n is what actually touched weights.
         s19StatRows += (uint64_t)(logical >= 0 ? logical : n);
         s19StatRowsRead += (uint64_t)n;
-        if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
+        if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n, from); return; }
         if (s19PrefetchMode >= S19PrefetchAhead4) {
+            s19CopySources(accs, n, from);       // these experimental modes split the batch
             const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
             const int first = min(distance, n);
             for (int i = 0; i < first; ++i) s19PrefetchRow(rows[i]);
@@ -1700,10 +1737,11 @@ namespace NNUE {
         // deliberately repeats the early hints to reproduce the old scheduling for A/B runs.
         const int start = s19PrefetchMode == S19PrefetchSplit ? prefetched : 0;
         for (int i = start; i < n; ++i) s19PrefetchRow(rows[i]);
-        s19ApplyRowsKernel(accs, rows, add, n);
+        s19ApplyRowsKernel(accs, rows, add, n, from);
     }
-    static inline void s19ApplyRowsActive(int16_t** accs, const int8_t* const* rows, const uint8_t* add, int n) {
-        s19ApplyRows(accs, rows, add, n);
+    static inline void s19ApplyRowsActive(int16_t** accs, const int8_t* const* rows, const uint8_t* add, int n,
+                                          const S19From& from) {
+        s19ApplyRows(accs, rows, add, n, 0, -1, from);
     }
 
     // Real-weight hot/cold and prefetch microbenchmark; no engine state or SF19 counters are changed.
@@ -2072,8 +2110,9 @@ namespace NNUE {
         }
         return b.mailbox[sq];
     }
-    // Apply the difference between the position before the move and the board as it now stands.
-    static void s19ApplyMove(const Board& b, const Move& m) {
+    // Apply the difference between the position before the move and the board as it now stands. The old
+    // accumulators are `parent` (the result goes to b.nnAcc), or b.nnAcc itself when parent is null.
+    static void s19ApplyMove(const Board& b, const Move& m, const int16_t (*parent)[NN_H] = nullptr) {
         Sf19Profile::Scope<Sf19Profile::IncrementalUpdate> profile;
         ++s19StatMoves;
         const int side = colorOf(m.piece);  // independent of null moves that may intervene before flush
@@ -2135,10 +2174,15 @@ namespace NNUE {
         uint8_t add[S19_MAX_ROWS];
         int n = 0;
         bool overfull = false;
+        S19From from;
         for (int p = 0; p < 2; ++p) {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
+            // Every incremental perspective gets rows (at least the two psq rows of the moved piece),
+            // so the batch below also carries its old values from `parent` into acc.
+            from.to[p] = acc;
+            from.from[p] = parent ? parent[p] : acc;
             const int block = s19Block(posBefore.bb, p);
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
@@ -2198,7 +2242,7 @@ namespace NNUE {
         // If perspective 1 refreshed after perspective 0's rows were collected, repeat those hints:
         // a refresh can evict them. If perspective 0 refreshed first, the other hints are still fresh.
         const int prefetched = s19PrefetchEarly && !(full[1] && n) ? n : 0;
-        s19ApplyRows(accs, rows, add, n, prefetched);
+        s19ApplyRows(accs, rows, add, n, prefetched, -1, from);
     }
 
     inline void rRefreshSide(const Board& b, int p) {
@@ -3086,7 +3130,7 @@ namespace NNUE {
         return bad;
     }
 
-    struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int); };
+    struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int, const S19From&); };
     static int s19BatchSelfTest(int iters) {
         S19BatchTest tests[6]; int nt = 0;
         tests[nt++] = {"portable", s19ApplyRowsPortable};
@@ -3097,30 +3141,41 @@ namespace NNUE {
         tests[nt++] = {"neon", s19ApplyRowsNeon<true>};
 #endif
         tests[nt++] = {"active", s19ApplyRowsActive};
-        const int n = 64, cases = min(iters, 32) + 3;
+        const int n = 96, cases = min(iters, 32) + 3;
         int bad = 0;
         for (int t = 0; t < nt; ++t) {
             int64_t mismatches = 0, worst = 0;
-            int16_t initial[3][S19_L], got[3][S19_L], ref[3][S19_L];
+            int16_t initial[3][S19_L], got[3][S19_L], ref[3][S19_L], parent[2][S19_L];
             vector<int8_t> weights((size_t)n * S19_L);
             const int8_t* rows[n]; int16_t* accs[n]; uint8_t add[n]; int which[n];
             uint64_t rng = 0xBB67AE8584CAA73BULL;
             for (int pat = 0; pat < cases; ++pat) {
                 for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
                     initial[p][j] = pat == 0 ? 32767 : (pat == 1 ? -32768 : (int16_t)s19TestNext(rng));
+                // Odd cases read two accumulators from separate source buffers (the search's child
+                // updates); their rows are contiguous, one group longer than a batch chunk.
+                const bool sources = pat & 1;
                 for (int i = 0; i < n; ++i) {
-                    which[i] = i < 12 ? 0 : (i < 13 ? 1 : (i < 28 ? 0 : (i < 29 ? 2 : (i < 45 ? 2 : 1))));
+                    which[i] = sources ? (i < 70 ? 0 : (i < 86 ? 1 : 2))
+                             : i < 12 ? 0 : (i < 13 ? 1 : (i < 28 ? 0 : (i < 29 ? 2 : (i < 45 ? 2 : 1))));
                     rows[i] = weights.data() + (size_t)i * S19_L; add[i] = (i % 3) != 1;
                     for (int j = 0; j < S19_L; ++j) weights[(size_t)i * S19_L + j] =
                         pat == 0 ? 127 : (pat == 1 ? -128 : (int8_t)s19TestNext(rng));
                 }
                 memcpy(got, initial, sizeof(got)); memcpy(ref, initial, sizeof(ref));
                 for (int i = 0; i < n; ++i) accs[i] = got[which[i]];
-                tests[t].fn(accs, rows, add, n);
+                S19From from;
+                if (sources) {
+                    memcpy(parent, initial, sizeof(parent));
+                    memset(got, 0x55, sizeof(parent));
+                    for (int p = 0; p < 2; ++p) { from.to[p] = got[p]; from.from[p] = parent[p]; }
+                }
+                tests[t].fn(accs, rows, add, n, from);
                 for (int i = 0; i < n; ++i) for (int j = 0; j < S19_L; ++j)
                     ref[which[i]][j] = s19RowReference(ref[which[i]][j], rows[i][j], add[i]);
                 for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
                     if (got[p][j] != ref[p][j]) { ++mismatches; worst = max(worst, s19TestDelta(got[p][j], ref[p][j])); }
+                if (sources && memcmp(parent, initial, sizeof(parent))) ++mismatches;   // sources stay intact
             }
             if (!s19TestLine("batch", tests[t].name, cases, mismatches, worst)) ++bad;
         }
@@ -3431,15 +3486,22 @@ namespace NNUE {
         }
     }
 
-    // Apply the recorded-but-not-yet-applied move. The old accumulators are first copied into the Undo of that
-    // move, so that unmakeMove can restore them.
+    // Apply the recorded-but-not-yet-applied move so that unmakeMove can undo it: SF19 writes the new
+    // accumulators into that move's Undo and points the board at them (nothing is copied), the other
+    // networks copy the old ones there and update in place.
     inline void flush(const Board& b) {
         Board::NNPend& q = b.nnPend;
         if (!q.valid) return;
-        nnSaveAcc(b, q.save);
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
-        if (isSf19) s19ApplyMove(b, b.nnS19Move);
-        else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        if (isSf19) {
+            const int16_t (*parent)[NN_H] = b.nnAcc.cur;
+            *q.prev = b.nnAcc.cur;
+            b.nnAcc.cur = q.save;
+            s19ApplyMove(b, b.nnS19Move, parent);
+        } else {
+            nnSaveAcc(b, q.save);
+            applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        }
         q.valid = false;
     }
 
@@ -3547,8 +3609,8 @@ namespace NNUE {
     inline int evaluateIncremental(const Board& b) {
         flush(b);
         if (isSf19) return s19EvaluateIncremental(b);
-        if (isRenegade) return rOutput(b,b.nnAcc);
-        return output<int16_t>(b.nnAcc, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
+        if (isRenegade) return rOutput(b,b.nnAcc.cur);
+        return output<int16_t>(b.nnAcc.cur, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
     }
 
     // Test helper: do the stored accumulators equal a full recompute?
@@ -3639,6 +3701,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
         else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+        u.nnPrev = nullptr;
     }
     // Same trick as the other networks: a search move that may never be evaluated only records
     // itself. The pre-position and threat diff are reconstructed in flush() when actually needed.
@@ -3646,7 +3709,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
         Board::NNPend& q = b.nnPend;
         b.nnS19Move = m;
         q.sub1Pc = -1; q.sub2Pc = -1;
-        q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
+        q.save = u.nnAcc; q.prev = &u.nnPrev; q.savePsqt = u.nnPsqt; q.valid = true;
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -3743,7 +3806,11 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
         if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+        else {
+            if (u.nnPrev) b.nnAcc.cur = u.nnPrev;                  // the new ones are in u: point back
+            else nnLoadAcc(b, u.nnAcc);
+            memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt));
+        }
     }
     updateOccupancies(b);
 }
