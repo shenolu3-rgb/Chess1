@@ -4741,6 +4741,8 @@ thread_local Move killers[MAXPLY][2];
 thread_local int evalStack[MAXPLY+4];
 thread_local Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
 thread_local bool rootBestValid = false;
+thread_local int rootBestScore = 0;             // its score, and whether that is only a lower bound
+thread_local bool rootBestLower = false;        // (fail high), for an unfinished iteration's 'info' line
 thread_local Move rootFirstMove = NO_MOVE;      // main thread: best root move known so far, searched first
 thread_local Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
 thread_local Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
@@ -5461,7 +5463,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
         // At the root, remember a move that has been fully searched and beats the current alpha,
         // so an interrupted iteration can still contribute its result.
-        if (ply == 0 && score > alpha) { rootBestMove = m; rootBestValid = true; }
+        if (ply == 0 && score > alpha) { rootBestMove = m; rootBestValid = true; rootBestScore = score; rootBestLower = score >= beta; }
         if (score > alpha) alpha = score;
         if (alpha >= beta) {
             if (isQuiet) {
@@ -5916,6 +5918,26 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     Move lastIterBest = NO_MOVE;
     int stableCount = 0;
 
+    // The UCI 'info' line for globalBestMove. 'bound' is "" or " lowerbound".
+    auto printUciInfo = [&](int depth, int score, const char* bound) {
+        const uint64_t nodes = totalSearchNodes();
+        const long long elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+        vector<Move> pv;
+        extractPV(board, globalBestMove, pv, 32);
+        cout << "info depth " << depth << " seldepth " << selDepth
+             << " score " << formatUciScore(reported(score)) << bound
+             << " nodes " << nodes;
+        if (elapsed > 0) cout << " nps " << (nodes * 1000 / elapsed);
+#ifdef USE_SYZYGY
+        cout << " tbhits " << tbHits.load(memory_order_relaxed);
+#endif
+        cout << " hashfull " << hashfullPerMille();
+        cout << " time " << elapsed;
+        if (!pv.empty()) { cout << " pv"; for (const Move& m : pv) cout << ' ' << moveToStr(m); }
+        else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
+        cout << endl;
+    };
+
     for (int depth=1; depth<=searchMaxDepth; depth++){
         int score;
         rootBestValid = false;
@@ -5946,7 +5968,15 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             // The unfinished iteration still counts: a root move is recorded only after its search has
             // completed and beaten the window, with the previous choice searched first. So a recorded
             // move is at least as good as that choice, at a greater depth.
-            if (rootBestValid) globalBestMove = rootBestMove;
+            if (rootBestValid && rootBestMove != globalBestMove) {
+                globalBestMove = rootBestMove;
+                prevScore = rootBestScore;
+                // The last line printed shows the previous choice: print one for the move to be played.
+                if (isMain && uciMode) {
+                    const bool lower = rootBestLower && reported(rootBestScore) == rootBestScore;
+                    printUciInfo(depth, rootBestScore, lower ? " lowerbound" : "");
+                }
+            }
             break;
         }
         
@@ -5959,27 +5989,13 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (rootBestValid) globalBestMove = rootBestMove;
 
         if (!isMain) continue;
-        const uint64_t nodes = totalSearchNodes();
-        auto now = chrono::steady_clock::now();
-        long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
         if (uciMode) {
-            vector<Move> pv;
-            extractPV(board, globalBestMove, pv, 32);
-            cout << "info depth " << depth << " seldepth " << selDepth
-                 << " score " << formatUciScore(reported(score))
-                 << " nodes " << nodes;
-            if (elapsed > 0) cout << " nps " << (nodes * 1000 / elapsed);
-#ifdef USE_SYZYGY
-            cout << " tbhits " << tbHits.load(memory_order_relaxed);
-#endif
-            cout << " hashfull " << hashfullPerMille();
-            cout << " time " << elapsed;
-            if (!pv.empty()) { cout << " pv"; for (const Move& m : pv) cout << ' ' << moveToStr(m); }
-            else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
-            cout << endl;
+            printUciInfo(depth, score, "");
         } else {
             cout << "  info depth " << depth << " score " << formatScore(reported(score))
-                 << " nodes " << nodes << " time " << elapsed << "ms" << endl;
+                 << " nodes " << totalSearchNodes() << " time "
+                 << chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load()
+                 << "ms" << endl;
         }
 
         // Time to stop? Read ponderFlag before the clock: 'ponderhit' (which can arrive while the line
@@ -5987,7 +6003,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         // guarantees the new start time here.
         const bool pondering = ponderFlag;
         if (instantReply && !pondering) break;
-        elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+        const long long elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
 
         if (softScalingActive) {
             // Clock game: stop earlier when the best move has been stable, later when it just changed or the score dropped.
