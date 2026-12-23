@@ -603,6 +603,25 @@ inline bool isSquareAttacked(const Board& b, int sq, int bySide){
 }
 inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, kingSquare(b,side), 1-side); }
 
+// Whether a quiet move (no capture, no promotion) checks the opponent, without making it. No slider of
+// ours attacks their king before the move, so one that does afterwards is a direct or discovered check.
+inline bool quietGivesCheck(const Board& b, const Move& m){
+    const int us = b.side, ksq = kingSquare(b, us ^ 1), type = typeOf(m.piece);
+    if (type == PT_PAWN && (PAWN_ATT[us][m.to] & sqBB(ksq))) return true;
+    if (type == PT_KNIGHT && (KNIGHT_ATT[m.to] & sqBB(ksq))) return true;
+    Bitboard occ = (b.allBB & ~sqBB(m.from)) | sqBB(m.to);
+    Bitboard straight = (b.pieceBB[makePiece(us,PT_ROOK)] | b.pieceBB[makePiece(us,PT_QUEEN)]) & ~sqBB(m.from);
+    Bitboard diagonal = (b.pieceBB[makePiece(us,PT_BISHOP)] | b.pieceBB[makePiece(us,PT_QUEEN)]) & ~sqBB(m.from);
+    if (type == PT_ROOK || type == PT_QUEEN) straight |= sqBB(m.to);
+    if (type == PT_BISHOP || type == PT_QUEEN) diagonal |= sqBB(m.to);
+    if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {          // the rook moves too
+        const int rookFrom = m.from + (m.flag == CASTLE_K ? 3 : -4), rookTo = m.from + (m.flag == CASTLE_K ? 1 : -1);
+        occ = (occ & ~sqBB(rookFrom)) | sqBB(rookTo);
+        straight = (straight & ~sqBB(rookFrom)) | sqBB(rookTo);
+    }
+    return (getRookAttacks(ksq, occ) & straight) || (getBishopAttacks(ksq, occ) & diagonal);
+}
+
 // FIDE repetition identity includes en passant only when it is a legal move,
 // including the case where removing both pawns exposes the moving king.
 bool hasLegalEnPassant(const Board& b) {
@@ -5348,17 +5367,24 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     Move capturesTried[16];
     int captureCount = 0;
 
+    // Late move reduction for a quiet, non-checking move that is the moveNumber-th legal one (unclamped).
+    auto quietReduction = [&](const Move& m, int moveNumber) {
+        int r = LMR_TABLE[min(depth, 63)][min(moveNumber, 255)];
+        if (pvNode) r--;
+        if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) r--;
+        if (cutNode) r++;                                                         // expected fail-high node: reduce more
+        if (ttPv) r++;                                                            // already walked by a PV: reduce more
+        if (!improving) r++;
+        if (m == killers[ply][0] || m == killers[ply][1] || m == counter) r--;    // good-looking quiets: reduce less
+        if (ttMove.from != -1 && ttMove.captured != EMPTY) r++;                   // TT move is a capture: other quiets are less likely best
+        return r;
+    };
+
     for (int idx=0; idx<list.count; idx++){
         Move m = list.moves[idx];
         if (ply == 0 && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
-
-        // Futility Pruning (never while every move searched so far gets us mated: a quiet may escape)
-        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && bestScore > -MATE_THRESHOLD &&
-            abs(beta)<MATE_THRESHOLD) {
-            if (eval + optFutilityMargin * depth <= alpha) continue;
-        }
 
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
         // (A capture ordered before firstBad passes SEE at 0, so also at any negative threshold.)
@@ -5366,9 +5392,20 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE && (m == ttMove || idx >= firstBad) &&
             legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
 
-        // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
-        if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optQuietSeeCoeff*depth*depth)) continue;
+        // Quiet-move pruning, judged at the depth the move would be searched: one that will be reduced is
+        // held to the margins of that shallower depth. Checks are not reduced.
+        // (Never while every move searched so far gets us mated: a quiet may escape.)
+        if (!pvNode && !inCheck && isQuiet && legalCount>0 && bestScore > -MATE_THRESHOLD) {
+            int pruneDepth = depth;
+            if (depth >= 3) {
+                const int r = min(quietReduction(m, legalCount+1), depth-2);      // the same clamp as below
+                if (r > 0 && !quietGivesCheck(b, m)) pruneDepth -= r;
+            }
+            // Futility pruning.
+            if (pruneDepth<=8 && abs(beta)<MATE_THRESHOLD && eval + optFutilityMargin * pruneDepth <= alpha) continue;
+            // SEE pruning: skip quiet moves that walk a piece into a losing exchange.
+            if (pruneDepth<=6 && !seeGE(b, m, -optQuietSeeCoeff*pruneDepth*pruneDepth)) continue;
+        }
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
@@ -5424,15 +5461,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             int reduction = 0;
             // Late Move Reductions (LMR)
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
-                reduction = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
-                if (pvNode) reduction--;
-                if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
-                if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
-                if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
-                if (!improving) reduction++;
-                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
-                if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
-                
+                reduction = quietReduction(m, legalCount);
                 if (reduction < 0) reduction = 0;
                 if (reduction > newDepth - 1) reduction = newDepth - 1;
             } else if (badCapture && legalCount > 2 && !inCheck && !givesCheck) {
