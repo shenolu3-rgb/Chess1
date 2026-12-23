@@ -5271,7 +5271,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         positionHistory.push_back(b.hash);
         size_t oldFloor = repetitionFloor;
         repetitionFloor = positionHistory.size() - 1; // a null move is not a legal game move
-        int R = optNullMoveBase + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
+        int R = optNullMoveBase + depth/3 + min(2, (eval - beta)/200);   // reduce more when far above beta
         int nd = depth-1-R; if (nd<0) nd=0;
         int score = -negamax(b, nd, -beta, -beta+1, ply+1, false, !cutNode);
         repetitionFloor = oldFloor;
