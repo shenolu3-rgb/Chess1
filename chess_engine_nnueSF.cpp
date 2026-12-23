@@ -5108,7 +5108,9 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         // Stalemate must precede even a stand-pat beta cutoff.
         if (!hasNonCheckMove(b)) return 0;
         qEvalRaw = (tte.key == key && tte.eval != EVAL_NONE) ? (int)tte.eval : evaluate(b);
-        standPat = scaleEval(qEvalRaw, b);
+        // The same correction-history adjustment (and mate-range clamp) as in the main search.
+        standPat = scaleEval(qEvalRaw, b) + corrHist[b.side][corrIndex(b)] / CORR_GRAIN;
+        standPat = max(-MATE_THRESHOLD+1, min(MATE_THRESHOLD-1, standPat));
         if (standPat >= beta) return beta;
         if (alpha < standPat) alpha = standPat;
     }
