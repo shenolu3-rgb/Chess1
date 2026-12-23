@@ -5474,6 +5474,7 @@ thread_local Move killers[MAXPLY][2];
 thread_local int evalStack[MAXPLY+4];
 thread_local Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
 thread_local bool rootBestValid = false;
+thread_local int nmpMinPly = 0;
 thread_local Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
 thread_local Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
 thread_local int history[12][64];
@@ -6023,8 +6024,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     // Skip the null move when the TT already says this node is (probably) below beta.
     bool ttSaysFailLow = (ttHit && ttDepthV >= 0 && tte.flag==TT_ALPHA && tte.depth >= depth-3 &&
                           scoreFromTT(tte.score, ply) < beta);
-    if (allowNull && !inCheck && !pvNode && !hasExcluded && depth>=3 && ply>0 && hasNonPawnMaterial(b,b.side) &&
-        eval>=beta && !ttSaysFailLow) {
+    if (allowNull && ply >= nmpMinPly && !inCheck && !pvNode && !hasExcluded && depth>=3 && ply>0 &&
+        hasNonPawnMaterial(b,b.side) && eval>=beta && !ttSaysFailLow) {
         NullUndo u; makeNullMove(b,u);
         moveStack[ply] = NO_MOVE;
         positionHistory.push_back(b.hash);
@@ -6037,8 +6038,19 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         positionHistory.pop_back();
         unmakeNullMove(b,u);
         if (stopFlag) return 0;
-        if (score >= MATE_THRESHOLD) score = beta; // Don't return unproven mate scores from NMP
-        if (score >= beta) return hasNonCheckMove(b) ? beta : 0;
+        if (score >= beta) {
+            if (score >= MATE_THRESHOLD) score = beta; // Don't return unproven mate scores from NMP
+            if (depth >= 12) {
+                // High-depth verification search (null moves disabled) to avoid zugzwang cutoffs
+                const int oldMinPly = nmpMinPly;
+                nmpMinPly = ply + (3 * nd) / 4;
+                int v = negamax(b, nd, beta - 1, beta, ply, false, false);
+                nmpMinPly = oldMinPly;
+                if (stopFlag) return 0;
+                if (v < beta) score = v;
+            }
+            if (score >= beta) return hasNonCheckMove(b) ? beta : 0;
+        }
     }
 
     // ProbCut: if a good capture still beats beta by a margin in a shallow search, the node will almost surely fail high.
@@ -6643,6 +6655,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     // NOTE: stopFlag is deliberately NOT reset here. The caller ('go' / interactive mode) resets it
     // before starting the search; resetting it here would swallow a 'stop' that arrives early.
     curRootDepth = 0;
+    nmpMinPly = 0;
     for (int p=0;p<MAXPLY;p++){ killers[p][0]=NO_MOVE; killers[p][1]=NO_MOVE; }
     for (int p=0;p<MAXPLY+4;p++) { moveStack[p]=NO_MOVE; excludedMove[p]=NO_MOVE; }
     for (int pc=0;pc<12;pc++) for (int sq=0;sq<64;sq++) counterMoves[pc][sq]=NO_MOVE;
