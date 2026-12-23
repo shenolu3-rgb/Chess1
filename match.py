@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """SPRT match runner for the Single-File C++ Chess Engine.
 
-Usage (in the directory containing the engine binaries and book.bin):
+Usage (in the directory containing the engine binaries and the openings):
     python3 match.py
 
+Openings come from an .epd file (one position per line, such as
+UHO_4060_v4.epd) or from book.bin; if both are there it asks which to use.
 Prompts for: two engines (selected by number from executables found in
 this script's directory), Threads and Hash applied to both, the game
-format (time per move / clock / nodes per move), the number of book
-openings (each played twice with colours swapped), and the SPRT Elo
-hypotheses elo0/elo1 (default 0/+5). Openings are generated from
-book.bin (weighted random, 12 plies, no repeats within the match). Games
-are played sequentially with a fresh engine process per game. Results, a
-text log and a PGN are saved next to this script. Standard library only.
+format (time per move / clock / nodes per move), the number of openings
+(each played twice with colours swapped), and the SPRT Elo hypotheses
+elo0/elo1 (default 0/+5). EPD openings are distinct positions picked at
+random; book openings are generated from book.bin (weighted random, 12
+plies, no repeated move sequence). Games are played sequentially with a
+fresh engine process per game. Results, a text log and a PGN are saved
+next to this script. Standard library only.
 """
 
 import math
@@ -608,6 +611,90 @@ def generate_openings(book, count, plies=OPENING_PLIES, min_plies=4):
 
 
 # ---------------------------------------------------------------------------
+# EPD openings: one position per line, e.g. UHO_4060_v4.epd
+# ---------------------------------------------------------------------------
+
+def epd_to_fen(line):
+    """6-field FEN for one EPD or FEN line, or None if it has fewer than 4 fields."""
+    f = line.split()
+    if len(f) < 4:
+        return None
+    half, full = '0', '1'
+    if len(f) >= 6 and f[4].isdigit() and f[5].isdigit():
+        half, full = f[4], f[5]
+    else:
+        for op in ' '.join(f[4:]).split(';'):      # EPD operations, e.g. "hmvc 4; fmvn 9;"
+            p = op.split()
+            if len(p) == 2 and p[1].isdigit():
+                if p[0] == 'hmvc':
+                    half = p[1]
+                elif p[0] == 'fmvn':
+                    full = p[1]
+    # Rewritten as plain numbers: the engine refuses very long clock fields.
+    return ' '.join(f[:4] + [str(int(half)), str(min(max(1, int(full)), 10000))])
+
+
+def usable_position(fen):
+    """True if the engine will accept this FEN (same rules as its parseFen; it would
+    otherwise silently keep the previous position) and the game is not already over."""
+    placement, turn, castling, ep = fen.split()[:4]
+    rows = placement.split('/')
+    if len(rows) != 8 or any(any(c not in 'PNBRQKpnbrqk12345678' for c in row) or
+                             sum(int(c) if c.isdigit() else 1 for c in row) != 8 for row in rows):
+        return False
+    if turn not in ('w', 'b') or any(c in 'Pp' for c in rows[0] + rows[7]):
+        return False
+    if castling != '-' and (any(c not in 'KQkq' for c in castling)
+                            or len(set(castling)) != len(castling)):
+        return False
+    if ep != '-' and (len(ep) != 2 or ep[0] not in FILES or ep[1] != ('6' if turn == 'w' else '3')):
+        return False
+    b = Board.from_fen(fen)
+    if (b.sq.count('K') != 1 or b.sq.count('k') != 1 or b.sq.count('P') > 8 or b.sq.count('p') > 8
+            or sum(c.isupper() for c in b.sq) > 16 or sum(c.islower() for c in b.sq) > 16):
+        return False
+    for right, ksq, rsq, king, rook in (('K', 4, 7, 'K', 'R'), ('Q', 4, 0, 'K', 'R'),
+                                        ('k', 60, 63, 'k', 'r'), ('q', 60, 56, 'k', 'r')):
+        if right in b.castling and (b.sq[ksq] != king or b.sq[rsq] != rook):
+            return False
+    if b.ep is not None:
+        pawn = b.ep - 8 if turn == 'w' else b.ep + 8
+        if b.sq[b.ep] or b.sq[pawn] != ('p' if turn == 'w' else 'P'):
+            return False
+    if in_check(b, turn != 'w'):      # the side that just moved cannot be in check
+        return False
+    return b.half < 100 and not insufficient_material(b) and bool(legal_moves(b))
+
+
+def load_epd(path):
+    """The distinct positions (board, side, castling, en passant) of an EPD/FEN file."""
+    positions = {}
+    with open(path, encoding='utf-8-sig', errors='replace') as f:
+        for line in f:
+            fen = epd_to_fen(line)
+            if fen:
+                positions.setdefault(fen.rsplit(' ', 2)[0], fen)
+    return list(positions.values())
+
+
+def epd_openings(positions, count):
+    """`count` distinct usable positions in random order."""
+    chosen, rejected = [], 0
+    for fen in random.sample(positions, len(positions)):
+        if len(chosen) == count:
+            break
+        if usable_position(fen):
+            chosen.append(fen)
+        else:
+            rejected += 1
+    if rejected:
+        print(f"Skipped {rejected} unusable positions.")
+    if len(chosen) < count:
+        raise RuntimeError(f"only {len(chosen)} usable positions (wanted {count})")
+    return chosen
+
+
+# ---------------------------------------------------------------------------
 # Engine subprocess handling
 # ---------------------------------------------------------------------------
 
@@ -667,8 +754,11 @@ class Engine:
             self._send("isready")
             self._wait_for(lambda l: l == "readyok", 30)
 
-    def set_position(self, move_list):
-        self._send("position startpos moves " + " ".join(move_list))
+    def set_position(self, move_list, start_fen=None):
+        line = f"position fen {start_fen}" if start_fen else "position startpos"
+        if move_list:
+            line += " moves " + " ".join(move_list)
+        self._send(line)
 
     def go(self, go_line, timeout):
         self._send(go_line)
@@ -843,11 +933,12 @@ def go_line_and_timeout(config, clocks):
             side_ms / 1000.0 + 15.0)
 
 
-def play_game(white_engine, black_engine, opening_moves, config):
-    """Play one game. Returns (result, reason, san_moves) where result is
+def play_game(white_engine, black_engine, opening_moves, config, start_fen=None):
+    """Play one game from start_fen (default: the start position) after
+    opening_moves. Returns (result, reason, san_moves) where result is
     '1-0', '0-1' or '1/2-1/2' from White's perspective."""
     engines = {'w': white_engine, 'b': black_engine}
-    board = Board.startpos()
+    board = Board.from_fen(start_fen) if start_fen else Board.startpos()
     san_moves = []
     key_counts = Counter({repetition_key(board): 1})
     # Apply the opening, recording SAN and repetition keys.
@@ -877,7 +968,7 @@ def play_game(white_engine, black_engine, opening_moves, config):
             return '1/2-1/2', "stalemate", san_moves
         if clocks is not None:
             config['_turn'] = side
-        eng.set_position(move_list)
+        eng.set_position(move_list, start_fen)
         go_line, timeout = go_line_and_timeout(config, clocks if clocks else {'w': 0, 'b': 0})
         t0 = time.monotonic()
         try:
@@ -919,7 +1010,7 @@ def mover_won(board_after_move):
     return board_after_move.turn == 'b'  # White just moved and delivered mate
 
 
-def pgn_text(white_name, black_name, result, san_moves, round_no, date_str):
+def pgn_text(white_name, black_name, result, san_moves, round_no, date_str, start_fen=None):
     lines = [
         '[Event "match.py SPRT match"]',
         '[Site "Termux"]',
@@ -928,12 +1019,19 @@ def pgn_text(white_name, black_name, result, san_moves, round_no, date_str):
         f'[White "{white_name}"]',
         f'[Black "{black_name}"]',
         f'[Result "{result}"]',
-        '',
     ]
+    if start_fen:
+        lines += ['[SetUp "1"]', f'[FEN "{start_fen}"]']
+    lines.append('')
+    start = Board.from_fen(start_fen) if start_fen else Board.startpos()
     movetext = []
     for i, san in enumerate(san_moves):
-        if i % 2 == 0:
-            movetext.append(f"{i // 2 + 1}. {san}")
+        number, black = divmod(i + (start.turn == 'b'), 2)
+        number += start.full
+        if not black:
+            movetext.append(f"{number}. {san}")
+        elif i == 0:
+            movetext.append(f"{number}... {san}")
         else:
             movetext.append(san)
     lines.append(' '.join(movetext) + f" {result}")
@@ -980,7 +1078,7 @@ def ask_clock(prompt, default="3+2"):
 
 
 def find_engines():
-    excluded_suffixes = ('.py', '.txt', '.md', '.bin', '.nnue', '.pgn', '.log',
+    excluded_suffixes = ('.py', '.txt', '.md', '.bin', '.epd', '.nnue', '.pgn', '.log',
                          '.cpp', '.h', '.o', '.a', '.so', '.json', '.csv')
     found = []
     for name in sorted(os.listdir(SCRIPT_DIR)):
@@ -1014,23 +1112,43 @@ def pick_engine(found, prompt):
 
 def main():
     print("match.py — SPRT match runner")
-    book_path = os.path.join(SCRIPT_DIR, "book.bin")
-    if not os.path.isfile(book_path):
-        print(f"ERROR: book.bin not found in {SCRIPT_DIR}")
-        print("Place book.bin (converted Polyglot) next to match.py and the engine binaries.")
-        return 1
     if polyglot_key(Board.startpos()) != STARTPOS_KEY:
         print("ERROR: internal Polyglot table self-test failed (startpos key mismatch).")
         return 1
+
+    # Openings: any .epd file next to this script, or book.bin.
+    sources = sorted(n for n in os.listdir(SCRIPT_DIR) if n.lower().endswith('.epd'))
+    if os.path.isfile(os.path.join(SCRIPT_DIR, "book.bin")):
+        sources.append("book.bin")
+    if not sources:
+        print(f"ERROR: no openings found in {SCRIPT_DIR}")
+        print("Place an .epd file or book.bin next to match.py and the engine binaries.")
+        return 1
+    source = sources[0]
+    if len(sources) > 1:
+        print("\nOpening files in this directory:")
+        for i, name in enumerate(sources, 1):
+            print(f"  {i}) {name}")
+        source = sources[ask_int("Openings from (number)", default=1, lo=1, hi=len(sources)) - 1]
+    book = positions = None
     try:
-        book = load_book(book_path)
+        if source == "book.bin":
+            book = load_book(os.path.join(SCRIPT_DIR, source))
+        else:
+            positions = load_epd(os.path.join(SCRIPT_DIR, source))
     except (ValueError, OSError) as e:
-        print(f"ERROR: cannot read book: {e}")
+        print(f"ERROR: cannot read {source}: {e}")
         return 1
-    if polyglot_key(Board.startpos()) not in book:
-        print("ERROR: start position key not found in book.bin — wrong file or encoding?")
+    if book is not None:
+        if polyglot_key(Board.startpos()) not in book:
+            print("ERROR: start position key not found in book.bin — wrong file or encoding?")
+            return 1
+        print(f"book.bin OK: {len(book)} positions")
+    elif positions:
+        print(f"{source} OK: {len(positions)} distinct positions")
+    else:
+        print(f"ERROR: no positions found in {source}")
         return 1
-    print(f"book.bin OK: {len(book)} positions")
 
     found = find_engines()
     if len(found) < 1:
@@ -1074,7 +1192,9 @@ def main():
         config = {'kind': 'nodes', 'nodes': nodes}
         fmt_desc = f"nodes {nodes}/move"
 
-    n_openings = ask_int("Number of openings (each = 2 games)", default=100, lo=1, hi=100000)
+    max_openings = 100000 if book is not None else min(100000, len(positions))
+    n_openings = ask_int("Number of openings (each = 2 games)", default=min(100, max_openings),
+                         lo=1, hi=max_openings)
     elo0 = ask_int("SPRT elo0 (Elo that should fail; 0 = no gain)", default=0, lo=-100, hi=100)
     elo1 = ask_int("SPRT elo1 (Elo gain that should pass)", default=elo0 + 5, lo=elo0 + 1, hi=elo0 + 200)
 
@@ -1090,9 +1210,16 @@ def main():
             return 1
         eng.close()
 
-    print(f"Generating {n_openings} unique {OPENING_PLIES}-ply book openings...")
+    # Each opening is (start FEN or None for the start position, moves played from it).
     try:
-        openings = generate_openings(book, n_openings)
+        if book is not None:
+            print(f"Generating {n_openings} unique {OPENING_PLIES}-ply book openings...")
+            openings = [(None, moves) for moves in generate_openings(book, n_openings)]
+            opening_desc = f"{OPENING_PLIES} plies"
+        else:
+            print(f"Picking {n_openings} positions from {source}...")
+            openings = [(fen, []) for fen in epd_openings(positions, n_openings)]
+            opening_desc = f"from {source}"
     except RuntimeError as e:
         print(f"ERROR: {e}")
         return 1
@@ -1107,7 +1234,7 @@ def main():
     log.write(f"match.py SPRT match {ts}\n")
     log.write(f"Engine 1 (White in odd games): {name1}\nEngine 2: {name2}\n")
     log.write(f"Threads {threads}, Hash {hash_mb} MB, format: {fmt_desc}, "
-              f"openings {n_openings} (2 games each, {OPENING_PLIES} plies), SPRT elo0 {elo0:+d} elo1 {elo1:+d}\n\n")
+              f"openings {n_openings} (2 games each, {opening_desc}), SPRT elo0 {elo0:+d} elo1 {elo1:+d}\n\n")
 
     sprt = SPRT(elo0, elo1)
     total_games = n_openings * 2
@@ -1115,7 +1242,7 @@ def main():
     verdict = None
     engines_by_path = {path1: name1, path2: name2}
     try:
-        for oi, opening in enumerate(openings, 1):
+        for oi, (start_fen, opening) in enumerate(openings, 1):
             for e1_is_white in (True, False):
                 game_no += 1
                 white_path, black_path = (path1, path2) if e1_is_white else (path2, path1)
@@ -1125,7 +1252,7 @@ def main():
                 try:
                     ew.setup(threads, hash_mb)
                     eb.setup(threads, hash_mb)
-                    result, reason, san_moves = play_game(ew, eb, opening, config)
+                    result, reason, san_moves = play_game(ew, eb, opening, config, start_fen)
                 finally:
                     ew.close()
                     eb.close()
@@ -1137,8 +1264,9 @@ def main():
                 else:
                     score1 = 0.0
                 verdict = sprt.update(score1)
-                pgn.write(pgn_text(white_name, black_name, result, san_moves, game_no, date_str))
-                log.write(f"Game {game_no}: opening {oi} {' '.join(opening)} | "
+                pgn.write(pgn_text(white_name, black_name, result, san_moves, game_no, date_str,
+                                   start_fen))
+                log.write(f"Game {game_no}: opening {oi} {start_fen or ' '.join(opening)} | "
                           f"White {white_name} vs Black {black_name} | {result} ({reason}) | "
                           f"E1 {sprt.wins}W {sprt.draws}D {sprt.losses}L {sprt.score_pct():.1f}% "
                           f"LLR {sprt.llr:.3f}\n")
