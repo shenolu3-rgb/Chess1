@@ -259,6 +259,10 @@ static constexpr int S19_MAX_LOCAL = 192;      // room for a local (per move/ref
 struct S19Tuple {
     uint8_t attacker, from, to;
 };
+// A threat that a move adds or removes, with the attacked piece (all that a threat index needs).
+struct S19Change {
+    uint8_t attacker, from, to, attacked;
+};
 // The same, with the attacked piece included, packed so that comparing two of them is one integer
 // compare. Those four fields are the whole input of a threat index, so equal keys give equal indices.
 // The field order is (attacker, from, to, attacked) on purpose: the enumeration walks attackers in
@@ -267,6 +271,21 @@ struct S19Tuple {
 static inline uint32_t s19ThreatKey(const S19Tuple& t, int attacked) {
     return ((uint32_t)t.attacker << 17) | ((uint32_t)t.from << 11) | ((uint32_t)t.to << 5) | (uint32_t)attacked;
 }
+
+// A board's current NNUE accumulators. In the search an SF19 update writes the child position's
+// accumulators into the buffer in the move's Undo and points here at them, so unmaking the move only
+// points back instead of restoring a saved copy. Copying a Board copies the current values.
+struct NNAccumulators {
+    alignas(16) int16_t own[2][NN_H];
+    int16_t (*cur)[NN_H] = own;
+    NNAccumulators() = default;
+    NNAccumulators(const NNAccumulators& o) { memcpy(own, o.cur, sizeof(own)); }
+    NNAccumulators& operator=(const NNAccumulators& o) {
+        if (this != &o) { memcpy(own, o.cur, sizeof(own)); cur = own; }
+        return *this;
+    }
+    int16_t (&operator[](int p) const)[NN_H] { return cur[p]; }
+};
 
 struct Board {
     Bitboard pieceBB[12];
@@ -281,8 +300,8 @@ struct Board {
     uint64_t hash;
     // Lazy NNUE update: inside the search a move only RECORDS what changed (nnPend); the accumulators are
     // brought up to date the first time they are needed (flush). Moves that get pruned never pay for it.
-    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
-    alignas(16) mutable int16_t nnAcc[2][NN_H];   // NNUE accumulators (valid only while NNUE::enabled)
+    struct NNPend { int sub1Pc = 0, sub1Sq = 0, sub2Pc = -1, sub2Sq = 0, addPc = 0, addSq = 0; int16_t (*save)[NN_H] = nullptr; int16_t (**prev)[NN_H] = nullptr; int64_t* savePsqt = nullptr; bool valid = false; };
+    mutable NNAccumulators nnAcc;            // NNUE accumulators (valid only while NNUE::enabled)
     mutable int64_t nnPsqt[2]{};             // v3 linear feature sums, in 1/256 cp
     mutable NNPend nnPend;
     Move nnS19Move{};                         // pending SF19 move; its pre-position is recovered only at flush
@@ -290,7 +309,8 @@ struct Board {
 };
 
 struct Undo {
-    alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators (restored by unmakeMove instead of recomputing)
+    alignas(16) int16_t nnAcc[2][NN_H];   // saved NNUE accumulators, or (SF19 search) the child's own
+    int16_t (*nnPrev)[NN_H] = nullptr;    // the parent's accumulators when nnAcc holds the child's
     int64_t nnPsqt[2];
     int castleRights;
     int epSquare;
@@ -337,6 +357,8 @@ int optAspirationWindow = 30;  // initial aspiration window (cp)
 int optSeePruneCoeff = 90;     // SEE pruning threshold coeff (x depth)
 int optQuietSeeCoeff = 24;     // quiet SEE pruning coeff (x depth^2)
 int optHistPruneCoeff = 3500;  // history pruning threshold coeff (x depth)
+int optLMRGoodHistory = 12000; // LMR: a quiet move's history above this reduces it one ply less again
+int optLMRBadHistory = 7000;   // LMR: a history below minus this reduces it one ply more
 
 void buildLMRTable(){
     const double div = optLMRDiv100 / 100.0;
@@ -348,6 +370,108 @@ void buildLMRTable(){
             }
         }
     }
+}
+
+// ============================================================================
+// Sliding attacks (magic bitboards)
+// ============================================================================
+// Walks one ray up to the first blocker. Only used to build the tables below.
+inline Bitboard slideAttack(int d, int sq, Bitboard occ){
+    Bitboard ray = RAY[d][sq];
+    Bitboard blockers = ray & occ;
+    if (blockers) {
+        int bsq = RAY_POS[d] ? bsf(blockers) : bsr(blockers);
+        ray &= ~RAY[d][bsq];
+    }
+    return ray;
+}
+
+// The blockers on a slider's lines, edge squares excluded, are hashed by a multiply and a shift
+// into a precomputed attack set.
+struct Magic {
+    Bitboard mask, magic;
+    const Bitboard* attacks;   // this square's part of sliderTable
+    int shift;
+    inline size_t index(Bitboard occ) const { return (size_t)(((occ & mask) * magic) >> shift); }
+};
+static Magic rookMagics[64], bishopMagics[64];
+static Bitboard sliderTable[102400 + 5248];   // one entry per blocker subset (rooks + bishops), 840 KB
+
+// Multipliers that index every blocker subset without a harmful collision.
+static const Bitboard ROOK_MAGIC[64] = {
+    0x1080004008801020ULL, 0x0840092002C03000ULL, 0x1900200010400900ULL, 0x0880100008000480ULL,
+    0x4200100420080200ULL, 0x8100020100080400ULL, 0x0200040110886200ULL, 0x0200008040220411ULL,
+    0x0404800084400220ULL, 0x0000401000402000ULL, 0x0086001081220440ULL, 0x0408800800100280ULL,
+    0x000A001201040820ULL, 0x8848800200840080ULL, 0x4001000100040200ULL, 0x0442000102105084ULL,
+    0x9080010020804100ULL, 0x0040404000201009ULL, 0x0000808010002009ULL, 0x2200090021D00100ULL,
+    0x0008008008040080ULL, 0x0004004002010040ULL, 0x0011040008015042ULL, 0x00000A0001768104ULL,
+    0x0000800080204009ULL, 0x2010004140002001ULL, 0x9800200280100080ULL, 0x1000100080080080ULL,
+    0x0442000A00049020ULL, 0x2100040080020080ULL, 0x0800120400900148ULL, 0x0010040A00128541ULL,
+    0x2800804000800030ULL, 0x1010002000400041ULL, 0x4000200011004100ULL, 0x0610008410800800ULL,
+    0x0400802402800800ULL, 0xC100020080800400ULL, 0x0002000802000401ULL, 0x0182085882000401ULL,
+    0x0220204000808000ULL, 0x2860100040024022ULL, 0x0001002004110040ULL, 0x99101042000A0020ULL,
+    0x0004080004008080ULL, 0x0010040002008080ULL, 0x2012004881020004ULL, 0x8300842444820011ULL,
+    0x0088403882010200ULL, 0x0820400080210100ULL, 0x0110910040A00300ULL, 0x0801100280080480ULL,
+    0x0242009008200600ULL, 0x1002000489500200ULL, 0x0040800200010080ULL, 0x0091800041000080ULL,
+    0x0000209300488001ULL, 0x04C1002414824001ULL, 0x020020000B001041ULL, 0x7000100004200901ULL,
+    0x8002002004100802ULL, 0x30010002084C0007ULL, 0x0888221800813004ULL, 0x4000002840840112ULL
+};
+static const Bitboard BISHOP_MAGIC[64] = {
+    0x1010900200902200ULL, 0x0260046086204080ULL, 0x0804087081012C80ULL, 0x0008208A240A1084ULL,
+    0x0004042080020020ULL, 0x8019100210008080ULL, 0x0400480444212004ULL, 0xA200240C02882800ULL,
+    0xA0A0042008410102ULL, 0x064A08010802004AULL, 0x0008080204322440ULL, 0x0031280600400200ULL,
+    0x0000240504100C00ULL, 0x1404020804040400ULL, 0x39A0042104022012ULL, 0x0000802092101005ULL,
+    0x0010602420021C44ULL, 0x2020000802841044ULL, 0x15C0800802031022ULL, 0x0084000804240800ULL,
+    0x0013002820080001ULL, 0x050102008080C008ULL, 0x8040882062082000ULL, 0x5001840044208810ULL,
+    0x0002400110108201ULL, 0x0110080022424421ULL, 0x0800A60410040844ULL, 0x1144040080410200ULL,
+    0x0106001002005001ULL, 0x1811050012048080ULL, 0x80020C0800410800ULL, 0x8001204011040880ULL,
+    0x048484404A200284ULL, 0x0000901004040480ULL, 0x5224004800210204ULL, 0x05A6008020020201ULL,
+    0x0010220200002008ULL, 0x0632080201404044ULL, 0x100801004C010818ULL, 0x0011012601A10444ULL,
+    0x0004112441071021ULL, 0x8812021004060314ULL, 0x0000082690000801ULL, 0xC000020212000400ULL,
+    0x0000084104002442ULL, 0x0081100101100200ULL, 0x7288816102018404ULL, 0x9408008C0048208AULL,
+    0x08040C0208440200ULL, 0x0000440088080400ULL, 0x00200D0290D00160ULL, 0x4000000020880008ULL,
+    0x000840A002048001ULL, 0x0001204410208400ULL, 0x4040880280861288ULL, 0x20103C0800604100ULL,
+    0x050841040101C000ULL, 0x2020102401241040ULL, 0x4A12000024020800ULL, 0x3201000C00420200ULL,
+    0xA559000004050408ULL, 0x1102440892080A10ULL, 0x0400402849046080ULL, 0x0060111001090121ULL
+};
+
+// firstDir selects the four RAY directions: 0 for rooks, 4 for bishops.
+static void initMagics(Magic* magics, const Bitboard* numbers, int firstDir, Bitboard*& next) {
+    for (int sq = 0; sq < 64; ++sq) {
+        auto rayAttacks = [&](Bitboard occ) {
+            Bitboard a = 0;
+            for (int d = firstDir; d < firstDir + 4; ++d) a |= slideAttack(d, sq, occ);
+            return a;
+        };
+        const Bitboard edges = ((RANK_MASKS[0] | RANK_MASKS[7]) & ~RANK_MASKS[rankOf(sq)]) |
+                               ((FILE_MASKS[0] | FILE_MASKS[7]) & ~FILE_MASKS[fileOf(sq)]);
+        Magic& m = magics[sq];
+        m.mask = rayAttacks(0) & ~edges;   // a piece on the far edge square hides nothing
+        m.magic = numbers[sq];
+        m.shift = 64 - popcount(m.mask);
+        m.attacks = next;
+        Bitboard occ = 0;
+        do {   // every subset of the mask (Carry-Rippler)
+            const Bitboard a = rayAttacks(occ);
+            const size_t i = m.index(occ);
+            assert(next[i] == 0 || next[i] == a);   // slider attacks are never empty
+            next[i] = a;
+            occ = (occ - m.mask) & m.mask;
+        } while (occ);
+        next += size_t(1) << popcount(m.mask);
+    }
+}
+
+inline Bitboard getRookAttacks(int sq, Bitboard occ){
+    const Magic& m = rookMagics[sq];
+    return m.attacks[m.index(occ)];
+}
+inline Bitboard getBishopAttacks(int sq, Bitboard occ){
+    const Magic& m = bishopMagics[sq];
+    return m.attacks[m.index(occ)];
+}
+inline Bitboard getQueenAttacks(int sq, Bitboard occ){
+    return getRookAttacks(sq,occ)|getBishopAttacks(sq,occ);
 }
 
 void initTables(){
@@ -394,28 +518,15 @@ void initTables(){
         for (int rr=r-1; rr>=0; rr--) for (int ff=f-1; ff<=f+1; ff++) if (ff>=0&&ff<8) bm|=sqBB(rr*8+ff);
         BLACK_PASSED_MASK[sq]=bm;
     }
-    
+
+    // Magic slider tables (built from the rays above)
+    Bitboard* next = sliderTable;
+    initMagics(rookMagics, ROOK_MAGIC, 0, next);
+    initMagics(bishopMagics, BISHOP_MAGIC, 4, next);
+    assert(next == sliderTable + sizeof(sliderTable) / sizeof(sliderTable[0]));
+
     // LMR Table (built from optLMRDiv100; rebuilt when LMRDivisor changes)
     buildLMRTable();
-}
-
-inline Bitboard slideAttack(int d, int sq, Bitboard occ){
-    Bitboard ray = RAY[d][sq];
-    Bitboard blockers = ray & occ;
-    if (blockers) {
-        int bsq = RAY_POS[d] ? bsf(blockers) : bsr(blockers);
-        ray &= ~RAY[d][bsq];
-    }
-    return ray;
-}
-inline Bitboard getRookAttacks(int sq, Bitboard occ){
-    return slideAttack(0,sq,occ)|slideAttack(1,sq,occ)|slideAttack(2,sq,occ)|slideAttack(3,sq,occ);
-}
-inline Bitboard getBishopAttacks(int sq, Bitboard occ){
-    return slideAttack(4,sq,occ)|slideAttack(5,sq,occ)|slideAttack(6,sq,occ)|slideAttack(7,sq,occ);
-}
-inline Bitboard getQueenAttacks(int sq, Bitboard occ){
-    return getRookAttacks(sq,occ)|getBishopAttacks(sq,occ);
 }
 
 // ============================================================================
@@ -493,6 +604,25 @@ inline bool isSquareAttacked(const Board& b, int sq, int bySide){
     return isSquareAttacked(b, sq, bySide, b.allBB, b.pieceBB[makePiece(bySide,PT_PAWN)]);
 }
 inline bool isInCheck(const Board& b, int side){ return isSquareAttacked(b, kingSquare(b,side), 1-side); }
+
+// Whether a quiet move (no capture, no promotion) checks the opponent, without making it. No slider of
+// ours attacks their king before the move, so one that does afterwards is a direct or discovered check.
+inline bool quietGivesCheck(const Board& b, const Move& m){
+    const int us = b.side, ksq = kingSquare(b, us ^ 1), type = typeOf(m.piece);
+    if (type == PT_PAWN && (PAWN_ATT[us][m.to] & sqBB(ksq))) return true;
+    if (type == PT_KNIGHT && (KNIGHT_ATT[m.to] & sqBB(ksq))) return true;
+    Bitboard occ = (b.allBB & ~sqBB(m.from)) | sqBB(m.to);
+    Bitboard straight = (b.pieceBB[makePiece(us,PT_ROOK)] | b.pieceBB[makePiece(us,PT_QUEEN)]) & ~sqBB(m.from);
+    Bitboard diagonal = (b.pieceBB[makePiece(us,PT_BISHOP)] | b.pieceBB[makePiece(us,PT_QUEEN)]) & ~sqBB(m.from);
+    if (type == PT_ROOK || type == PT_QUEEN) straight |= sqBB(m.to);
+    if (type == PT_BISHOP || type == PT_QUEEN) diagonal |= sqBB(m.to);
+    if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {          // the rook moves too
+        const int rookFrom = m.from + (m.flag == CASTLE_K ? 3 : -4), rookTo = m.from + (m.flag == CASTLE_K ? 1 : -1);
+        occ = (occ & ~sqBB(rookFrom)) | sqBB(rookTo);
+        straight = (straight & ~sqBB(rookFrom)) | sqBB(rookTo);
+    }
+    return (getRookAttacks(ksq, occ) & straight) || (getBishopAttacks(ksq, occ) & diagonal);
+}
 
 // FIDE repetition identity includes en passant only when it is a legal move,
 // including the case where removing both pawns exposes the moving king.
@@ -700,7 +830,8 @@ namespace NNUE {
     // applying; both also repeats the early rows (the old behavior), batch waits until application,
     // and off disables hints. ahead4/8/16 are opt-in chunked lookahead for comparison; they do not
     // prefetch during discovery. The default helper has four explicit hints and one predictable
-    // branch for the optional extra lines, not a loop on the hot path.
+    // branch for the optional extra lines, not a loop on the hot path. The AArch64 batch kernel also
+    // prefetches ahead inside its loop (every mode except off).
     // ------------------------------------------------------------------------
     enum S19PrefetchMode { S19PrefetchSplit, S19PrefetchBoth, S19PrefetchBatch, S19PrefetchOff,
                            S19PrefetchAhead4, S19PrefetchAhead8, S19PrefetchAhead16 };
@@ -1321,11 +1452,11 @@ namespace NNUE {
         }
         return r;
     }
-    // Threat tuples whose attacker stands on a square in `src` or whose target is in `dst` (pass
-    // ~Bitboard(0) for both to get everything). No two pieces share a square, so the tuples are
-    // unique by construction and need no sorting. `truncated` reports a list that did not fit;
-    // a truncated list is not a superset of the real one, so the caller must not use it.
-    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, Bitboard dst, S19Tuple* out, int cap,
+    // Threat tuples of the attackers standing on a square in `src` (pass ~Bitboard(0) to get
+    // everything). No two pieces share a square, so the tuples are unique by construction and need
+    // no sorting. `truncated` reports a list that did not fit; a truncated list is not a superset of
+    // the real one, so the caller must not use it.
+    static int s19ThreatTuples(const S19Pos& pos, Bitboard src, S19Tuple* out, int cap,
                                bool* truncated = nullptr) {
         int n = 0;
         if (truncated) *truncated = false;
@@ -1336,25 +1467,24 @@ namespace NNUE {
             out[n].to = (uint8_t)to;
             ++n;
         };
-        // A piece standing off the interesting squares only matters if it attacks one of them, so
-        // its attack set is trimmed to `dst` first and is usually empty -- this is what keeps the
-        // per-move cost to a few dozen tuples instead of a full enumeration.
+        // To diff two positions, callers pass `dirty | s19AttackersOf(dirty)`: the pieces on the changed
+        // squares plus those that attack one. No other piece's tuples can change (a target that
+        // appears, disappears or changes is a changed square, and a slider whose line opens or
+        // closes attacks the changed square), so the rest are skipped before computing any attacks.
         for (int c = 0; c < 2; ++c) {
-            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)];
+            Bitboard pawns = pos.bb[makePiece(c, PT_PAWN)] & src;
             while (pawns) {
                 const int from = pop_lsb(pawns);
                 Bitboard att = PAWN_ATT[c][from] & pos.pawnTargets;
-                if (!(sqBB(from) & src)) att &= dst;
                 while (att) emit(c * 8 + 1, from, pop_lsb(att));
             }
             for (int pt = PT_KNIGHT; pt <= PT_QUEEN; ++pt) {
                 const int sfType = pt + 1;
                 const Bitboard targets = (sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets;
-                Bitboard pcs = pos.bb[makePiece(c, pt)];
+                Bitboard pcs = pos.bb[makePiece(c, pt)] & src;
                 while (pcs) {
                     const int from = pop_lsb(pcs);
                     Bitboard att = s19Attacks(sfType, from, pos.occ, c) & targets;
-                    if (!(sqBB(from) & src)) att &= dst;
                     while (att) emit(c * 8 + sfType, from, pop_lsb(att));
                 }
             }
@@ -1374,8 +1504,8 @@ namespace NNUE {
         return (int)(std::unique(out, out + m) - out);
     }
     // A pawn pair, canonical (the two squares ascending). Which feature index it is depends on the
-    // perspective, so the set is enumerated once and indexed per side; the enumeration walks the
-    // lower square outwards, which makes the list sorted without any sorting.
+    // perspective, so a diff enumerates the pairs once and indexes them per side; the enumeration
+    // walks the lower square outwards, which makes the list sorted without any sorting.
     // The colours belong to the pair: a capture can change one without changing the squares, and the
     // index is computed from 48*colour + square, so the same two squares with a different colour on
     // one of them are two different features.
@@ -1385,17 +1515,20 @@ namespace NNUE {
     static inline uint32_t s19PairKey(const S19Pair& q) {
         return ((uint32_t)q.a << 10) | ((uint32_t)q.b << 4) | ((uint32_t)q.ca << 1) | (uint32_t)q.cb;
     }
-    static int s19PairTuples(const S19Pos& pos, S19Pair* out, int cap, bool* truncated = nullptr) {
+    // Only pairs with at least one pawn on a square in `dirty` (the changed squares) are listed:
+    // every other pair is the same before and after, so it cannot show up in the difference.
+    static int s19PairTuples(const S19Pos& pos, Bitboard dirty, S19Pair* out, int cap,
+                             bool* truncated = nullptr) {
         int n = 0;
         if (truncated) *truncated = false;
         Bitboard pawns = pos.bb[WP] | pos.bb[BP];
         while (pawns) {
             const int a = pop_lsb(pawns);
-            Bitboard rest = pawns;
+            // the later pawns on a's file or an adjacent one; unless a is dirty, only the dirty ones
+            Bitboard rest = pawns & (FILE_MASKS[fileOf(a)] | ADJ_FILE_MASKS[fileOf(a)]);
+            if (!(sqBB(a) & dirty)) rest &= dirty;
             while (rest) {
                 const int b = pop_lsb(rest);
-                const int df = fileOf(b) - fileOf(a);
-                if (df < -1 || df > 1) continue;
                 if (n >= cap) { if (truncated) *truncated = true; return n; }
                 out[n].a = (uint8_t)a;
                 out[n].b = (uint8_t)b;
@@ -1436,64 +1569,80 @@ namespace NNUE {
     // so it is sized from the caps rather than guessed: 32 + 1024 + 512 = 1568 for a refresh and
     // 2 * (7 + 384 + 384) = 1550 for an update. The asserts below check that this stays true.
     static constexpr int S19_MAX_ROWS = 2048;
+    // Where a batch reads each accumulator before applying its first row: from itself (in place) by
+    // default. The search passes the parent position's accumulators instead, so the child's are
+    // written without copying them first. Rows of one accumulator must then be contiguous.
+    struct S19From {
+        const int16_t* from[2] = {nullptr, nullptr};
+        const int16_t* to[2] = {nullptr, nullptr};
+        const int16_t* of(const int16_t* acc) const { return acc == to[0] ? from[0] : acc == to[1] ? from[1] : acc; }
+    };
+    static void s19CopySources(int16_t* const* accs, int n, const S19From& from) {
+        for (int i = 0; i < n; ++i)
+            if ((i == 0 || accs[i] != accs[i - 1]) && from.of(accs[i]) != accs[i])
+                memcpy(accs[i], from.of(accs[i]), S19_L * sizeof(int16_t));
+    }
     static void s19ApplyRowsPortable(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                     const uint8_t* NN_RESTRICT add, int n) {
+                                     const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
+        s19CopySources(accs, n, from);
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAddPortable(accs[i], rows[i]);
             else        s19RowSubPortable(accs[i], rows[i]);
         }
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
+    // The rows of one accumulator are first split into additions and subtractions, so the inner loops
+    // have no data-dependent branch. (With both in one loop, clang widens all the weights and then
+    // branches on add or subtract, which is about twice the work.) A tile is 128 lanes held in 16
+    // registers. Ahead also prefetches each row's lines for the tile after next; on a Cortex-A75 that
+    // gave most of the 10% speed-up over the previous kernel.
+    template<bool Ahead>
     __attribute__((noinline)) static void s19ApplyRowsNeon(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                                          const uint8_t* NN_RESTRICT add, int n) {
-        // Eight 128-bit registers hold 64 int16 lanes (one sixteenth of an accumulator). Keep
-        // them across every consecutive row for the same perspective, just like the x86 batch.
-        // Explicit names leave room for weight loads and prevent spills in the inner row loop.
-#define S19_NEON_PAIR(op, a, b, off) do { \
-            const int8x16_t bytes = vld1q_s8(w + (off)); \
-            a = v##op##w_s8(a, vget_low_s8(bytes)); \
-            b = v##op##w_high_s8(b, bytes); \
-        } while (0)
-#define S19_NEON_APPLY(op) do { \
-            S19_NEON_PAIR(op, r0, r1,  0); S19_NEON_PAIR(op, r2, r3, 16); \
-            S19_NEON_PAIR(op, r4, r5, 32); S19_NEON_PAIR(op, r6, r7, 48); \
-        } while (0)
+                                                           const uint8_t* NN_RESTRICT add, int n,
+                                                           const S19From& from = {}) {
+        constexpr int kChunk = 64;
+        const int8_t* plus[kChunk];
+        const int8_t* minus[kChunk];
         int i = 0;
         while (i < n) {
-            int k = i;
-            while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
-            if (k == i) {
-                if (add[i]) s19RowAddNeon(accs[i], rows[i]);
-                else        s19RowSubNeon(accs[i], rows[i]);
-                ++i;
-                continue;
+            int16_t* const acc = accs[i];
+            const int16_t* const src = i == 0 || accs[i - 1] != acc ? from.of(acc) : acc;
+            int np = 0, nm = 0;
+            for (const int end = min(n, i + kChunk); i < end && accs[i] == acc; ++i) {
+                plus[np] = rows[i]; minus[nm] = rows[i];
+                np += add[i] != 0; nm += add[i] == 0;
             }
-            for (int base = 0; base < S19_L; base += 64) {
-                int16_t* acc = accs[i] + base;
-                int16x8_t r0 = vld1q_s16(acc),      r1 = vld1q_s16(acc + 8);
-                int16x8_t r2 = vld1q_s16(acc + 16), r3 = vld1q_s16(acc + 24);
-                int16x8_t r4 = vld1q_s16(acc + 32), r5 = vld1q_s16(acc + 40);
-                int16x8_t r6 = vld1q_s16(acc + 48), r7 = vld1q_s16(acc + 56);
-                for (int t = i; t <= k; ++t) {
-                    const int8_t* w = rows[t] + base;
-                    if (add[t]) { S19_NEON_APPLY(add); }
-                    else        { S19_NEON_APPLY(sub); }
+            for (int base = 0; base < S19_L; base += 128) {
+                const int ahead = min(base + 256, S19_L - 128);
+                int16x8_t r[16];
+                for (int c = 0; c < 16; ++c) r[c] = vld1q_s16(src + base + 8 * c);
+                for (int t = 0; t < np; ++t) {
+                    const int8_t* const w = plus[t];
+                    if (Ahead) { __builtin_prefetch(w + ahead, 0, 3); __builtin_prefetch(w + ahead + 64, 0, 3); }
+                    for (int c = 0; c < 16; c += 2) {
+                        const int8x16_t v = vld1q_s8(w + base + 8 * c);
+                        r[c] = vaddw_s8(r[c], vget_low_s8(v));
+                        r[c + 1] = vaddw_high_s8(r[c + 1], v);
+                    }
                 }
-                vst1q_s16(acc, r0);       vst1q_s16(acc + 8, r1);
-                vst1q_s16(acc + 16, r2); vst1q_s16(acc + 24, r3);
-                vst1q_s16(acc + 32, r4); vst1q_s16(acc + 40, r5);
-                vst1q_s16(acc + 48, r6); vst1q_s16(acc + 56, r7);
+                for (int t = 0; t < nm; ++t) {
+                    const int8_t* const w = minus[t];
+                    if (Ahead) { __builtin_prefetch(w + ahead, 0, 3); __builtin_prefetch(w + ahead + 64, 0, 3); }
+                    for (int c = 0; c < 16; c += 2) {
+                        const int8x16_t v = vld1q_s8(w + base + 8 * c);
+                        r[c] = vsubw_s8(r[c], vget_low_s8(v));
+                        r[c + 1] = vsubw_high_s8(r[c + 1], v);
+                    }
+                }
+                for (int c = 0; c < 16; ++c) vst1q_s16(acc + base + 8 * c, r[c]);
             }
-            i = k + 1;
         }
-#undef S19_NEON_APPLY
-#undef S19_NEON_PAIR
     }
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     __attribute__((target("avx512bw,avx512vl")))
     static void s19ApplyRowsAVX512(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                   const uint8_t* NN_RESTRICT add, int n) {
+                                   const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
         // The obvious shape -- for each row, read the accumulator, add, write it back -- moves 4 KB of
         // L1 traffic (2 KB read + 2 KB write) for every 1 KB of weights, and every read of a cache line
         // has to wait for the previous row's store to the same line. Instead a whole 2 KB accumulator
@@ -1504,11 +1653,12 @@ namespace NNUE {
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            const int16_t* const src = i == 0 || accs[i - 1] != accs[i] ? from.of(accs[i]) : accs[i];
             for (int half = 0; half < 2; ++half) {
                 const int base = half * 512;
                 int16_t* NN_RESTRICT acc = accs[i] + base;
                 __m512i r[16];
-                for (int c = 0; c < 16; ++c) r[c] = _mm512_loadu_si512((const void*)(acc + c * 32));
+                for (int c = 0; c < 16; ++c) r[c] = _mm512_loadu_si512((const void*)(src + base + c * 32));
                 for (int t = i; t <= k; ++t) {
                     const int8_t* NN_RESTRICT w = rows[t] + base;
                     if (add[t]) {
@@ -1528,18 +1678,19 @@ namespace NNUE {
     }
     __attribute__((target("avx2")))
     static void s19ApplyRowsAVX2(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                 const uint8_t* NN_RESTRICT add, int n) {
+                                 const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
         // Same trick as the 512-bit version: 16 ymm registers hold 256 int16, so a 1 KB accumulator
         // is applied in four quarters that stay in registers across the whole group.
         int i = 0;
         while (i < n) {
             int k = i;
             while (k + 1 < n && accs[k + 1] == accs[i]) ++k;
+            const int16_t* const src = i == 0 || accs[i - 1] != accs[i] ? from.of(accs[i]) : accs[i];
             for (int quarter = 0; quarter < 4; ++quarter) {
                 const int base = quarter * 256;
                 int16_t* NN_RESTRICT acc = accs[i] + base;
                 __m256i r[16];
-                for (int c = 0; c < 16; ++c) r[c] = _mm256_loadu_si256((const __m256i*)(acc + c * 16));
+                for (int c = 0; c < 16; ++c) r[c] = _mm256_loadu_si256((const __m256i*)(src + base + c * 16));
                 for (int t = i; t <= k; ++t) {
                     const int8_t* NN_RESTRICT w = rows[t] + base;
                     if (add[t]) {
@@ -1567,27 +1718,34 @@ namespace NNUE {
     }
 #endif
     static inline void s19ApplyRowsKernel(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                           const uint8_t* NN_RESTRICT add, int n) {
+                                           const uint8_t* NN_RESTRICT add, int n, const S19From& from = {}) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n); return; }
-        if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n); return; }
+        if (s19HasVNNI()) { s19ApplyRowsAVX512(accs, rows, add, n, from); return; }
+        if (s19HasAvx2()) { s19ApplyRowsAVX2(accs, rows, add, n, from); return; }
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        if (s19UseNeon()) { s19ApplyRowsNeon(accs, rows, add, n); return; }
-        s19ApplyRowsPortable(accs, rows, add, n); return;
+        if (s19UseNeon()) {
+            if (s19PrefetchMode == S19PrefetchOff) s19ApplyRowsNeon<false>(accs, rows, add, n, from);
+            else s19ApplyRowsNeon<true>(accs, rows, add, n, from);
+            return;
+        }
+        s19ApplyRowsPortable(accs, rows, add, n, from); return;
 #endif
+        s19CopySources(accs, n, from);
         for (int i = 0; i < n; ++i) {
             if (add[i]) s19RowAdd(accs[i], rows[i]);
             else        s19RowSub(accs[i], rows[i]);
         }
     }
     static inline void s19ApplyRows(int16_t** NN_RESTRICT accs, const int8_t* const* NN_RESTRICT rows,
-                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1) {
+                                    const uint8_t* NN_RESTRICT add, int n, int prefetched = 0, int logical = -1,
+                                    const S19From& from = {}) {
         Sf19Profile::Scope<Sf19Profile::RowUpdates> profile;
         // Logical rows preserve the old full-refresh counter; n is what actually touched weights.
         s19StatRows += (uint64_t)(logical >= 0 ? logical : n);
         s19StatRowsRead += (uint64_t)n;
-        if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n); return; }
+        if (s19PrefetchMode == S19PrefetchOff) { s19ApplyRowsKernel(accs, rows, add, n, from); return; }
         if (s19PrefetchMode >= S19PrefetchAhead4) {
+            s19CopySources(accs, n, from);       // these experimental modes split the batch
             const int distance = s19PrefetchMode == S19PrefetchAhead4 ? 4 : (s19PrefetchMode == S19PrefetchAhead8 ? 8 : 16);
             const int first = min(distance, n);
             for (int i = 0; i < first; ++i) s19PrefetchRow(rows[i]);
@@ -1604,10 +1762,11 @@ namespace NNUE {
         // deliberately repeats the early hints to reproduce the old scheduling for A/B runs.
         const int start = s19PrefetchMode == S19PrefetchSplit ? prefetched : 0;
         for (int i = start; i < n; ++i) s19PrefetchRow(rows[i]);
-        s19ApplyRowsKernel(accs, rows, add, n);
+        s19ApplyRowsKernel(accs, rows, add, n, from);
     }
-    static inline void s19ApplyRowsActive(int16_t** accs, const int8_t* const* rows, const uint8_t* add, int n) {
-        s19ApplyRows(accs, rows, add, n);
+    static inline void s19ApplyRowsActive(int16_t** accs, const int8_t* const* rows, const uint8_t* add, int n,
+                                          const S19From& from) {
+        s19ApplyRows(accs, rows, add, n, 0, -1, from);
     }
 
     // Real-weight hot/cold and prefetch microbenchmark; no engine state or SF19 counters are changed.
@@ -1765,7 +1924,7 @@ namespace NNUE {
         for (int i = 0; i < prefetched; ++i) s19PrefetchRow(rows[i]);
         S19Tuple tuples[512];
         bool truncated = false;
-        const int t = s19ThreatTuples(pos, ~Bitboard(0), ~Bitboard(0), tuples, 512, &truncated);
+        const int t = s19ThreatTuples(pos, ~Bitboard(0), tuples, 512, &truncated);
         // A truncated enumeration cannot be repaired by the caller: this IS the from-scratch rebuild,
         // so there is nothing to fall back to. The bound is structural (a tuple is one (attacker,
         // target) pair and a piece has at most 15 enemy targets, so 16 * 15 = 240 < 512), which is
@@ -1815,8 +1974,8 @@ namespace NNUE {
         const Bitboard pawnDirty = (e.pos.bb[WP] ^ pos.bb[WP]) | (e.pos.bb[BP] ^ pos.bb[BP]);
         if (pawnDirty) {
             S19Pair before[S19_MAX_LOCAL], after[S19_MAX_LOCAL]; bool truncBefore = false, truncAfter = false;
-            const int bn = s19PairTuples(e.pos, before, S19_MAX_LOCAL, &truncBefore);
-            const int an = s19PairTuples(pos, after, S19_MAX_LOCAL, &truncAfter);
+            const int bn = s19PairTuples(e.pos, dirty, before, S19_MAX_LOCAL, &truncBefore);
+            const int an = s19PairTuples(pos, dirty, after, S19_MAX_LOCAL, &truncAfter);
             if (truncBefore || truncAfter) return -1;
             auto pairRow = [&](const S19Pair& q) {
                 return s19->pairW + (size_t)(s19PairIndex(p, ksq, q.a, q.ca, q.b, q.cb) - S19_PAIR_BASE) * S19_L;
@@ -1837,10 +1996,10 @@ namespace NNUE {
             bool truncBefore = false, truncAfter = false;
             const Bitboard srcBefore = dirty | s19AttackersOf(e.pos, dirty);
             const Bitboard srcAfter = dirty | s19AttackersOf(pos, dirty);
-            int k = s19ThreatTuples(e.pos, srcBefore, dirty, tuples, S19_MAX_LOCAL, &truncBefore);
+            int k = s19ThreatTuples(e.pos, srcBefore, tuples, S19_MAX_LOCAL, &truncBefore);
             int bn = 0, an = 0;
             for (int i = 0; i < k; ++i) before[bn++] = s19ThreatKey(tuples[i], s19Piece(e.mailbox[tuples[i].to]));
-            k = s19ThreatTuples(pos, srcAfter, dirty, tuples, S19_MAX_LOCAL, &truncAfter);
+            k = s19ThreatTuples(pos, srcAfter, tuples, S19_MAX_LOCAL, &truncAfter);
             for (int i = 0; i < k; ++i) after[an++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
             if (truncBefore || truncAfter) return -1;
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
@@ -1976,8 +2135,76 @@ namespace NNUE {
         }
         return b.mailbox[sq];
     }
-    // Apply the difference between the position before the move and the board as it now stands.
-    static void s19ApplyMove(const Board& b, const Move& m) {
+    // What the piece `pc` standing on `sq` threatens in `pos` (kings threaten nothing).
+    static inline Bitboard s19PieceThreats(const S19Pos& pos, int pc, int sq) {
+        const int c = colorOf(pc), t = typeOf(pc);
+        if (t == PT_PAWN) return PAWN_ATT[c][sq] & pos.pawnTargets;
+        if (t == PT_KING) return 0;
+        const int sfType = t + 1;
+        return s19Attacks(sfType, sq, pos.occ, c) &
+               ((sfType == 2 || sfType == 5) ? pos.queenTargets : pos.minorSliderTargets);
+    }
+    // The pieces of `pos` whose threats include a piece of type `t` standing on `sq`: the inverse of
+    // s19PieceThreats, with the same target restrictions.
+    static inline Bitboard s19Threateners(const S19Pos& pos, int sq, int t) {
+        if (t == PT_KING) return 0;
+        const Bitboard diag = getBishopAttacks(sq, pos.occ), orth = getRookAttacks(sq, pos.occ);
+        Bitboard r = (KNIGHT_ATT[sq] & (pos.bb[WN] | pos.bb[BN])) | ((diag | orth) & (pos.bb[WQ] | pos.bb[BQ]));
+        if (t != PT_QUEEN) r |= (diag & (pos.bb[WB] | pos.bb[BB])) | (orth & (pos.bb[WR] | pos.bb[BR]));
+        if (t == PT_KNIGHT || t == PT_ROOK)
+            r |= (PAWN_ATT[BLACK][sq] & pos.bb[WP]) | (PAWN_ATT[WHITE][sq] & pos.bb[BP]);
+        return r;
+    }
+    // The threats that differ between the positions before and after `m`, listed directly instead of
+    // enumerating both and diffing: (1) all threats of the pieces on changed squares, (2) threats on
+    // the changed squares by unchanged pieces, and (3) threats on unchanged squares that unchanged
+    // sliders gain or lose through a vacated or newly filled square. A changed square holds a
+    // different piece before and after, so no listed threat is in both. False if a list overflowed.
+    static bool s19ChangedThreats(const Board& b, const Move& m, const S19Pos& before, const S19Pos& after,
+                                  Bitboard dirty, S19Change* removed, int& removedN, S19Change* added,
+                                  int& addedN, int cap) {
+        removedN = addedN = 0;
+        bool fits = true;
+        auto emit = [&](S19Change* list, int& n, int attacker, int from, int to, int attacked) {
+            if (n >= cap) { fits = false; return; }
+            list[n++] = {(uint8_t)s19Piece(attacker), (uint8_t)from, (uint8_t)to, (uint8_t)s19Piece(attacked)};
+        };
+        for (int isAfter = 0; isAfter < 2; ++isAfter) {
+            const S19Pos& pos = isAfter ? after : before;
+            S19Change* const list = isAfter ? added : removed;
+            int& n = isAfter ? addedN : removedN;
+            auto pieceAt = [&](int sq) { return isAfter ? b.mailbox[sq] : s19PieceBefore(b, m, sq); };
+            Bitboard squares = dirty & pos.occ;
+            while (squares) {
+                const int sq = pop_lsb(squares), pc = pieceAt(sq);
+                Bitboard targets = s19PieceThreats(pos, pc, sq);                        // (1)
+                while (targets) { const int to = pop_lsb(targets); emit(list, n, pc, sq, to, pieceAt(to)); }
+                Bitboard from = s19Threateners(pos, sq, typeOf(pc)) & ~dirty;           // (2)
+                while (from) { const int f = pop_lsb(from); emit(list, n, b.mailbox[f], f, sq, pc); }
+            }
+        }
+        Bitboard squares = before.occ ^ after.occ, sliders = 0;                         // (3)
+        const Bitboard diag = before.bb[WB] | before.bb[BB] | before.bb[WQ] | before.bb[BQ];
+        const Bitboard orth = before.bb[WR] | before.bb[BR] | before.bb[WQ] | before.bb[BQ];
+        while (squares) {
+            const int sq = pop_lsb(squares);
+            sliders |= (getBishopAttacks(sq, before.occ) & diag) | (getRookAttacks(sq, before.occ) & orth);
+        }
+        sliders &= ~dirty;
+        while (sliders) {
+            const int f = pop_lsb(sliders), pc = b.mailbox[f];
+            const int sfType = typeOf(pc) + 1, c = colorOf(pc);
+            const Bitboard old = s19Attacks(sfType, f, before.occ, c), now = s19Attacks(sfType, f, after.occ, c);
+            const Bitboard targets = (sfType == 5 ? after.queenTargets : after.minorSliderTargets) & ~dirty;
+            Bitboard lost = old & ~now & targets, gained = now & ~old & targets;
+            while (lost) { const int to = pop_lsb(lost); emit(removed, removedN, pc, f, to, b.mailbox[to]); }
+            while (gained) { const int to = pop_lsb(gained); emit(added, addedN, pc, f, to, b.mailbox[to]); }
+        }
+        return fits;
+    }
+    // Apply the difference between the position before the move and the board as it now stands. The old
+    // accumulators are `parent` (the result goes to b.nnAcc), or b.nnAcc itself when parent is null.
+    static void s19ApplyMove(const Board& b, const Move& m, const int16_t (*parent)[NN_H] = nullptr) {
         Sf19Profile::Scope<Sf19Profile::IncrementalUpdate> profile;
         ++s19StatMoves;
         const int side = colorOf(m.piece);  // independent of null moves that may intervene before flush
@@ -2001,35 +2228,26 @@ namespace NNUE {
             full[p] = s19KingOffset(p, ksqBefore[p]) != s19KingOffset(p, ksqAfter[p]) ||
                       s19Block(posBefore.bb, p) != s19Block(b.pieceBB, p);
 
-        // The threats are diffed as packed keys (attacker, attacked piece, from, to -- which is
-        // exactly what a threat index is made of) in one sort per side, and only the keys that
-        // really changed are turned into feature indices, once per perspective.
+        // Only the threats and pawn pairs that the move changes are turned into feature indices, once
+        // per perspective.
         S19Pair pairBefore[S19_MAX_LOCAL], pairAfter[S19_MAX_LOCAL];
         int pairBeforeN = 0, pairAfterN = 0;
-        // One flag per enumeration: each of them reports its own overflow, and any of the four makes
+        // One flag per enumeration: each of them reports its own overflow, and any of the three makes
         // the whole diff unusable.
-        bool trunc[4] = {false, false, false, false};
+        bool trunc[3] = {false, false, false};
         if (pawnMoved) {
-            pairBeforeN = s19PairTuples(posBefore, pairBefore, S19_MAX_LOCAL, &trunc[0]);
-            pairAfterN  = s19PairTuples(posAfter,  pairAfter,  S19_MAX_LOCAL, &trunc[1]);
+            pairBeforeN = s19PairTuples(posBefore, dirty, pairBefore, S19_MAX_LOCAL, &trunc[0]);
+            pairAfterN  = s19PairTuples(posAfter,  dirty, pairAfter,  S19_MAX_LOCAL, &trunc[1]);
         }
-        uint32_t keysBefore[S19_MAX_LOCAL], keysAfter[S19_MAX_LOCAL];
-        int keyBeforeN = 0, keyAfterN = 0;
-        if (!full[0] || !full[1]) {
-            S19Tuple tuples[S19_MAX_LOCAL];
-            const Bitboard srcBefore = dirty | s19AttackersOf(posBefore, dirty);
-            const Bitboard srcAfter  = dirty | s19AttackersOf(posAfter, dirty);
-            int k = s19ThreatTuples(posBefore, srcBefore, dirty, tuples, S19_MAX_LOCAL, &trunc[2]);
-            for (int i = 0; i < k; ++i)
-                keysBefore[keyBeforeN++] = s19ThreatKey(tuples[i], s19Piece(s19PieceBefore(b, m, tuples[i].to)));
-            k = s19ThreatTuples(posAfter, srcAfter, dirty, tuples, S19_MAX_LOCAL, &trunc[3]);
-            for (int i = 0; i < k; ++i)
-                keysAfter[keyAfterN++] = s19ThreatKey(tuples[i], s19Piece(b.mailbox[tuples[i].to]));
-        }
+        S19Change removed[S19_MAX_LOCAL], added[S19_MAX_LOCAL];
+        int removedN = 0, addedN = 0;
+        if (!full[0] || !full[1])
+            trunc[2] = !s19ChangedThreats(b, m, posBefore, posAfter, dirty, removed, removedN, added, addedN,
+                                          S19_MAX_LOCAL);
         // A list that did not fit is not a superset of the true one, so a diff built from it would
         // leave rows behind and the accumulator would drift away from the position for the rest of
         // the search. Rebuild both perspectives from scratch instead: slower, always exact.
-        if (trunc[0] || trunc[1] || trunc[2] || trunc[3]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
+        if (trunc[0] || trunc[1] || trunc[2]) { s19RefreshSide(b, 0); s19RefreshSide(b, 1); return; }
 
         // Both perspectives go into ONE batch: the rows come from three tables that together are
         // 130 MB, so the loop is limited by how many independent misses are in flight. Twice the
@@ -2039,10 +2257,15 @@ namespace NNUE {
         uint8_t add[S19_MAX_ROWS];
         int n = 0;
         bool overfull = false;
+        S19From from;
         for (int p = 0; p < 2; ++p) {
             if (full[p]) { s19RefreshSide(b, p); continue; }   // every psq index moved: rebuild
             const int ksq = ksqBefore[p];
             int16_t* acc = b.nnAcc[p];
+            // Every incremental perspective gets rows (at least the two psq rows of the moved piece),
+            // so the batch below also carries its old values from `parent` into acc.
+            from.to[p] = acc;
+            from.from[p] = parent ? parent[p] : acc;
             const int block = s19Block(posBefore.bb, p);
             auto psqRow = [&](int pc, int sq) {
                 return s19->psqW + (size_t)s19PsqIndex(p, sq, pc, ksq, block) * S19_L;
@@ -2081,19 +2304,12 @@ namespace NNUE {
                 }
             }
             const int orient = (fileOf(ksq) < 4 ? 7 : 0) ^ (56 * p);
-            auto threatRow = [&](uint32_t key) {
-                const int index = s19ThreatIndex(p, (int)(key >> 17), (int)((key >> 11) & 63),
-                                                 (int)((key >> 5) & 63), (int)(key & 31), orient);
-                return index < S19_THREATS ? s19->threatW + (size_t)index * S19_L : nullptr;
+            auto pushThreat = [&](const S19Change& t, int isAdd) {
+                const int index = s19ThreatIndex(p, t.attacker, t.from, t.to, t.attacked, orient);
+                if (index < S19_THREATS) push(s19->threatW + (size_t)index * S19_L, isAdd);
             };
-            int i = 0, j = 0;
-            while (i < keyBeforeN || j < keyAfterN) {
-                if (j < keyAfterN && (i >= keyBeforeN || keysAfter[j] < keysBefore[i])) {
-                    if (const int8_t* w = threatRow(keysAfter[j++])) push(w, 1);
-                } else if (i < keyBeforeN && (j >= keyAfterN || keysBefore[i] < keysAfter[j])) {
-                    if (const int8_t* w = threatRow(keysBefore[i++])) push(w, 0);
-                } else { ++i; ++j; }
-            }
+            for (int i = 0; i < removedN; ++i) pushThreat(removed[i], 0);
+            for (int i = 0; i < addedN; ++i) pushThreat(added[i], 1);
         }
         // Dropping rows would silently corrupt both accumulators, so if the batch ever did not fit,
         // throw it away and rebuild instead of applying a partial update.
@@ -2102,7 +2318,7 @@ namespace NNUE {
         // If perspective 1 refreshed after perspective 0's rows were collected, repeat those hints:
         // a refresh can evict them. If perspective 0 refreshed first, the other hints are still fresh.
         const int prefetched = s19PrefetchEarly && !(full[1] && n) ? n : 0;
-        s19ApplyRows(accs, rows, add, n, prefetched);
+        s19ApplyRows(accs, rows, add, n, prefetched, -1, from);
     }
 
     inline void rRefreshSide(const Board& b, int p) {
@@ -2407,6 +2623,52 @@ namespace NNUE {
             out[o] = bias[o] + sum;
         }
     }
+    // fc1 has a fixed shape (64 inputs, 32 outputs): keep the whole input in registers, compute four
+    // outputs side by side and reduce their accumulators together with pairwise adds.
+    __attribute__((target("+dotprod")))
+    static void s19Fc1Dotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        constexpr int K = 2 * S19_L2;
+        static_assert(K == 64 && S19_L3 % 4 == 0, "fc1 layout");
+        const int8x16_t x0 = vreinterpretq_s8_u8(vld1q_u8(x)), x1 = vreinterpretq_s8_u8(vld1q_u8(x + 16));
+        const int8x16_t x2 = vreinterpretq_s8_u8(vld1q_u8(x + 32)), x3 = vreinterpretq_s8_u8(vld1q_u8(x + 48));
+        for (int o = 0; o < S19_L3; o += 4, w += 4 * K) {
+            int32x4_t a[4];
+            for (int i = 0; i < 4; ++i) {
+                const int8_t* const row = w + i * K;
+                int32x4_t s = vdotq_s32(vdupq_n_s32(0), vld1q_s8(row), x0);
+                s = vdotq_s32(s, vld1q_s8(row + 16), x1);
+                s = vdotq_s32(s, vld1q_s8(row + 32), x2);
+                a[i] = vdotq_s32(s, vld1q_s8(row + 48), x3);
+            }
+            const int32x4_t sums = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            vst1q_s32(out + o, vaddq_s32(sums, vld1q_s32(bias + o)));
+        }
+    }
+    // Both activations of a 32-wide hidden layer: sq = min((v * v) >> SqShift, 127) and
+    // cl = clamp(v >> ClShift, 0, 127). |v| >= 2^((SqShift + 7) / 2) already saturates the square,
+    // so clamping to that first keeps the square in 32 bits.
+    template <int SqShift, int ClShift>
+    static void s19ActivationsNeon(const int32_t* NN_RESTRICT in, uint8_t* NN_RESTRICT sq,
+                                   uint8_t* NN_RESTRICT cl) {
+        static_assert((SqShift + 7) % 2 == 0 && SqShift + 7 < 31, "square bound");
+        static_assert(S19_L2 == 32 && S19_L3 == 32, "layer width");
+        const int32x4_t hi = vdupq_n_s32(1 << ((SqShift + 7) / 2)), lo = vnegq_s32(hi);
+        const uint8x16_t max = vdupq_n_u8(127);
+        for (int i = 0; i < 32; i += 16) {
+            uint16x4_t s[4], c[4];
+            for (int k = 0; k < 4; ++k) {
+                const int32x4_t v = vld1q_s32(in + i + 4 * k);
+                const int32x4_t b = vmaxq_s32(vminq_s32(v, hi), lo);
+                s[k] = vqmovun_s32(vshrq_n_s32(vmulq_s32(b, b), SqShift));
+                c[k] = vqmovun_s32(vshrq_n_s32(v, ClShift));    // saturates negative values to 0
+            }
+            const uint8x16_t s8 = vqmovn_high_u16(vqmovn_u16(vcombine_u16(s[0], s[1])), vcombine_u16(s[2], s[3]));
+            const uint8x16_t c8 = vqmovn_high_u16(vqmovn_u16(vcombine_u16(c[0], c[1])), vcombine_u16(c[2], c[3]));
+            vst1q_u8(sq + i, vminq_u8(s8, max));
+            vst1q_u8(cl + i, vminq_u8(c8, max));
+        }
+    }
     // Hardware only: safe to execute the kernel when this is true.
     static bool s19CpuHasDotprod() {
         static const bool ok = [] {
@@ -2431,7 +2693,7 @@ namespace NNUE {
 #endif
     // Scan once, then share the nonzero group list across all 32 outputs. The branchless store
     // keeps the 36.8%-zero search distribution from turning into 256 unpredictable branches.
-    static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+    static int s19Fc0NonzeroGroupsPortable(const uint8_t* x, uint8_t* groups) {
         int n = 0;
         for (int g = 0; g < S19_FC0_GROUPS; ++g) {
             uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
@@ -2439,6 +2701,47 @@ namespace NNUE {
             n += v != 0;
         }
         return n;
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // For each 8-bit mask of nonzero groups: the positions of its set bits (ascending, the rest
+    // don't matter) and how many there are.
+    struct S19NnzTable { uint8_t pos[256][8]; uint8_t count[256]; };
+    static constexpr S19NnzTable s19MakeNnzTable() {
+        S19NnzTable t{};
+        for (int m = 0; m < 256; ++m) {
+            int n = 0;
+            for (int b = 0; b < 8; ++b) if (m & (1 << b)) t.pos[m][n++] = (uint8_t)b;
+            t.count[m] = (uint8_t)n;
+        }
+        return t;
+    }
+    // Same list as the portable scan, 8 groups (32 bytes) per step. All 8 bytes are stored each time:
+    // n never passes the current group number, so they stay inside the 256-entry list.
+    static int s19Fc0NonzeroGroupsNeon(const uint8_t* x, uint8_t* groups) {
+        static constexpr S19NnzTable table = s19MakeNnzTable();
+        static const uint16_t kBit[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+        static_assert(S19_FC0_GROUPS % 8 == 0 && S19_FC0_GROUPS <= 256, "group list layout");
+        const uint16x8_t bit = vld1q_u16(kBit);
+        uint8x8_t base = vdup_n_u8(0);
+        int n = 0;
+        for (int g = 0; g < S19_FC0_GROUPS; g += 8) {
+            const uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(x + 4 * g));
+            const uint32x4_t b = vreinterpretq_u32_u8(vld1q_u8(x + 4 * g + 16));
+            const uint16x8_t nonzero = vuzp1q_u16(vreinterpretq_u16_u32(vtstq_u32(a, a)),
+                                                  vreinterpretq_u16_u32(vtstq_u32(b, b)));
+            const unsigned m = vaddvq_u16(vandq_u16(nonzero, bit));
+            vst1_u8(groups + n, vadd_u8(vld1_u8(table.pos[m]), base));
+            n += table.count[m];
+            base = vadd_u8(base, vdup_n_u8(8));
+        }
+        return n;
+    }
+#endif
+    static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) return s19Fc0NonzeroGroupsNeon(x, groups);
+#endif
+        return s19Fc0NonzeroGroupsPortable(x, groups);
     }
     static void s19Fc0SparsePortable(const int8_t* packed, const uint8_t* x, const int32_t* bias,
                                       int32_t* out, const uint8_t* groups, int n) {
@@ -2674,15 +2977,15 @@ namespace NNUE {
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
     static void s19TransformNeon(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
-        const int16x8_t zero = vdupq_n_s16(0), vmax = vdupq_n_s16(S19_FT_MAX);
+        static_assert(S19_FT_MAX == 255, "the clamp below is an unsigned saturating narrow");
         for (int j = 0; j < S19_HALF; j += 16) {
-            const int16x8_t l0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j), zero), vmax);
-            const int16x8_t l1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + 8), zero), vmax);
-            const int16x8_t h0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF), zero), vmax);
-            const int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
-            const uint16x8_t p0 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0)), 9);
-            const uint16x8_t p1 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1)), 9);
-            vst1q_u8(out + j, vcombine_u8(vmovn_u16(p0), vmovn_u16(p1)));
+            const uint8x16_t lo = vqmovun_high_s16(vqmovun_s16(vld1q_s16(acc + j)), vld1q_s16(acc + j + 8));
+            const uint8x16_t hi = vqmovun_high_s16(vqmovun_s16(vld1q_s16(acc + j + S19_HALF)),
+                                                   vld1q_s16(acc + j + S19_HALF + 8));
+            const uint16x8_t p0 = vmull_u8(vget_low_u8(lo), vget_low_u8(hi));
+            const uint16x8_t p1 = vmull_high_u8(lo, hi);
+            // (lo * hi) >> 9 is the high byte of each product, shifted right once more
+            vst1q_u8(out + j, vshrq_n_u8(vuzp2q_u8(vreinterpretq_u8_u16(p0), vreinterpretq_u8_u16(p1)), 1));
         }
     }
 #endif
@@ -2845,6 +3148,9 @@ namespace NNUE {
             }
             const int n = s19Fc0NonzeroGroups(x.data() + 1, groups);
             if (n != expectedN || memcmp(groups, expected, (size_t)n)) ++groupMismatch;
+            uint8_t portable[S19_FC0_GROUPS];
+            if (s19Fc0NonzeroGroupsPortable(x.data() + 1, portable) != expectedN ||
+                memcmp(portable, expected, (size_t)expectedN)) ++groupMismatch;
             s19DotAllPortable(w.data() + 1, x.data() + 1, bias + 1, ref + 1, S19_L2, S19_L);
             s19Fc0SparseReference(w.data() + 1, x.data() + 1, bias + 1, rowRef + 1);
             for (int o = 0; o < S19_L2; ++o) if (rowRef[o + 1] != ref[o + 1]) {
@@ -2900,7 +3206,7 @@ namespace NNUE {
         return bad;
     }
 
-    struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int); };
+    struct S19BatchTest { const char* name; void (*fn)(int16_t**, const int8_t* const*, const uint8_t*, int, const S19From&); };
     static int s19BatchSelfTest(int iters) {
         S19BatchTest tests[6]; int nt = 0;
         tests[nt++] = {"portable", s19ApplyRowsPortable};
@@ -2908,33 +3214,44 @@ namespace NNUE {
         if (s19HasAvx2()) tests[nt++] = {"avx2", s19ApplyRowsAVX2};
         if (s19HasVNNI()) tests[nt++] = {"vnni", s19ApplyRowsAVX512};
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-        tests[nt++] = {"neon", s19ApplyRowsNeon};
+        tests[nt++] = {"neon", s19ApplyRowsNeon<true>};
 #endif
         tests[nt++] = {"active", s19ApplyRowsActive};
-        const int n = 64, cases = min(iters, 32) + 3;
+        const int n = 96, cases = min(iters, 32) + 3;
         int bad = 0;
         for (int t = 0; t < nt; ++t) {
             int64_t mismatches = 0, worst = 0;
-            int16_t initial[3][S19_L], got[3][S19_L], ref[3][S19_L];
+            int16_t initial[3][S19_L], got[3][S19_L], ref[3][S19_L], parent[2][S19_L];
             vector<int8_t> weights((size_t)n * S19_L);
             const int8_t* rows[n]; int16_t* accs[n]; uint8_t add[n]; int which[n];
             uint64_t rng = 0xBB67AE8584CAA73BULL;
             for (int pat = 0; pat < cases; ++pat) {
                 for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
                     initial[p][j] = pat == 0 ? 32767 : (pat == 1 ? -32768 : (int16_t)s19TestNext(rng));
+                // Odd cases read two accumulators from separate source buffers (the search's child
+                // updates); their rows are contiguous, one group longer than a batch chunk.
+                const bool sources = pat & 1;
                 for (int i = 0; i < n; ++i) {
-                    which[i] = i < 12 ? 0 : (i < 13 ? 1 : (i < 28 ? 0 : (i < 29 ? 2 : (i < 45 ? 2 : 1))));
+                    which[i] = sources ? (i < 70 ? 0 : (i < 86 ? 1 : 2))
+                             : i < 12 ? 0 : (i < 13 ? 1 : (i < 28 ? 0 : (i < 29 ? 2 : (i < 45 ? 2 : 1))));
                     rows[i] = weights.data() + (size_t)i * S19_L; add[i] = (i % 3) != 1;
                     for (int j = 0; j < S19_L; ++j) weights[(size_t)i * S19_L + j] =
                         pat == 0 ? 127 : (pat == 1 ? -128 : (int8_t)s19TestNext(rng));
                 }
                 memcpy(got, initial, sizeof(got)); memcpy(ref, initial, sizeof(ref));
                 for (int i = 0; i < n; ++i) accs[i] = got[which[i]];
-                tests[t].fn(accs, rows, add, n);
+                S19From from;
+                if (sources) {
+                    memcpy(parent, initial, sizeof(parent));
+                    memset(got, 0x55, sizeof(parent));
+                    for (int p = 0; p < 2; ++p) { from.to[p] = got[p]; from.from[p] = parent[p]; }
+                }
+                tests[t].fn(accs, rows, add, n, from);
                 for (int i = 0; i < n; ++i) for (int j = 0; j < S19_L; ++j)
                     ref[which[i]][j] = s19RowReference(ref[which[i]][j], rows[i][j], add[i]);
                 for (int p = 0; p < 3; ++p) for (int j = 0; j < S19_L; ++j)
                     if (got[p][j] != ref[p][j]) { ++mismatches; worst = max(worst, s19TestDelta(got[p][j], ref[p][j])); }
+                if (sources && memcmp(parent, initial, sizeof(parent))) ++mismatches;   // sources stay intact
             }
             if (!s19TestLine("batch", tests[t].name, cases, mismatches, worst)) ++bad;
         }
@@ -2981,6 +3298,11 @@ namespace NNUE {
     }
 
     struct S19DenseTest { const char* name; void (*fn)(const int8_t*, const uint8_t*, const int32_t*, int32_t*, int, int); };
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static void s19Fc1DotprodTest(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
+        if (n == S19_L3 && k == 2 * S19_L2) s19Fc1Dotprod(w, x, bias, out);
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static void s19Fc0AllAVX2Test(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
         if (k == S19_L) s19Fc0AllAVX2(w, x, bias, out, n);
@@ -3006,6 +3328,7 @@ namespace NNUE {
 #elif defined(__aarch64__) && defined(__ARM_NEON)
             tests[nt++] = {"neon", s19DotAllNeon};
             if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19DotAllDotprod};
+            if (s19CpuHasDotprod() && layer == 1) tests[nt++] = {"dotprod fixed", s19Fc1DotprodTest};
 #endif
             for (int t = 0; t < nt; ++t) {
                 int64_t mismatches = 0, worst = 0;
@@ -3028,6 +3351,31 @@ namespace NNUE {
         return bad;
     }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // NEON activations against the scalar formulas, including the saturation edges and extremes.
+    template <int SqShift, int ClShift>
+    static int64_t s19ActivationsMismatches(int cases, uint64_t& rng) {
+        const int32_t bound = 1 << ((SqShift + 7) / 2);
+        const int32_t edges[] = {0, 1, -1, 127 << ClShift, (128 << ClShift) - 1, -(1 << ClShift), bound, bound - 1,
+                                 -bound, 1 - bound, bound + 1, INT32_MAX, INT32_MIN};
+        int64_t mismatches = 0;
+        for (int pat = 0; pat < cases; ++pat) {
+            int32_t in[32]; uint8_t sq[32], cl[32];
+            for (int i = 0; i < 32; ++i) {
+                const uint64_t r = s19TestNext(rng);
+                in[i] = pat == 0 ? edges[i % 13] : pat == 1 ? edges[(i + 7) % 13]
+                      : (r & 1 ? (int32_t)(r >> 32) : (int32_t)((r >> 32) % (3 * (uint64_t)bound)) - bound * 3 / 2);
+            }
+            s19ActivationsNeon<SqShift, ClShift>(in, sq, cl);
+            for (int i = 0; i < 32; ++i) {
+                const int64_t s = ((int64_t)in[i] * in[i]) >> SqShift;
+                const int c = in[i] >> ClShift;
+                if (sq[i] != (s > 127 ? 127 : s) || cl[i] != (c < 0 ? 0 : c > 127 ? 127 : c)) ++mismatches;
+            }
+        }
+        return mismatches;
+    }
+#endif
     static int s19KernelsSelfTest(int iters) {
         int nt = 0, bad = 0;
         bad += s19Fc0SelfTest(iters, nt);
@@ -3036,6 +3384,15 @@ namespace NNUE {
         bad += s19BatchSelfTest(iters);
         bad += s19TransformSelfTest(iters);
         bad += s19DenseSelfTest(iters);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        {
+            const int cases = min(iters, 4096) + 2;
+            uint64_t rng = 0x5851F42D4C957F2DULL;
+            int64_t mismatches = s19ActivationsMismatches<2 * 7 + 7, 7>(cases, rng);
+            mismatches += s19ActivationsMismatches<2 * 6 + 7, 6>(cases, rng);
+            if (!s19TestLine("activations", "neon", 2 * cases, mismatches, 0)) ++bad;
+        }
+#endif
         cout << "row kernel in use: " << s19RowInUse() << '\n';
         cout << "row batch in use: " << s19BatchInUse() << '\n';
         cout << "transform in use: " << s19TransformInUse() << '\n';
@@ -3077,6 +3434,10 @@ namespace NNUE {
             s19Fc0All(st->fc0w, packed, x, st->fc0b, l0);
         }
         uint8_t sq0[S19_L2], cl0[S19_L2];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19ActivationsNeon<2 * 7 + 7, 7>(l0, sq0, cl0);
+        else
+#endif
         for (int i = 0; i < S19_L2; ++i) {
             const int64_t s = ((int64_t)l0[i] * l0[i]) >> (2 * 7 + 7);    // squared clipped ReLU
             sq0[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
@@ -3094,13 +3455,17 @@ namespace NNUE {
                 s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            if (s19HasDotprod()) s19Fc1Dotprod(st->fc1w, in1, st->fc1b, l1);
             else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #endif
             s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
         }
         uint8_t sq1[S19_L3], cl1[S19_L3];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19ActivationsNeon<2 * 6 + 7, 6>(l1, sq1, cl1);
+        else
+#endif
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
             sq1[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
@@ -3197,15 +3562,22 @@ namespace NNUE {
         }
     }
 
-    // Apply the recorded-but-not-yet-applied move. The old accumulators are first copied into the Undo of that
-    // move, so that unmakeMove can restore them.
+    // Apply the recorded-but-not-yet-applied move so that unmakeMove can undo it: SF19 writes the new
+    // accumulators into that move's Undo and points the board at them (nothing is copied), the other
+    // networks copy the old ones there and update in place.
     inline void flush(const Board& b) {
         Board::NNPend& q = b.nnPend;
         if (!q.valid) return;
-        nnSaveAcc(b, q.save);
         memcpy(q.savePsqt, b.nnPsqt, sizeof(b.nnPsqt));
-        if (isSf19) s19ApplyMove(b, b.nnS19Move);
-        else        applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        if (isSf19) {
+            const int16_t (*parent)[NN_H] = b.nnAcc.cur;
+            *q.prev = b.nnAcc.cur;
+            b.nnAcc.cur = q.save;
+            s19ApplyMove(b, b.nnS19Move, parent);
+        } else {
+            nnSaveAcc(b, q.save);
+            applyUpdate(b, q.sub1Pc, q.sub1Sq, q.sub2Pc, q.sub2Sq, q.addPc, q.addSq);
+        }
         q.valid = false;
     }
 
@@ -3313,8 +3685,8 @@ namespace NNUE {
     inline int evaluateIncremental(const Board& b) {
         flush(b);
         if (isSf19) return s19EvaluateIncremental(b);
-        if (isRenegade) return rOutput(b,b.nnAcc);
-        return output<int16_t>(b.nnAcc, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
+        if (isRenegade) return rOutput(b,b.nnAcc.cur);
+        return output<int16_t>(b.nnAcc.cur, b.side, bucketOf(b)) + (int)((b.nnPsqt[b.side] - b.nnPsqt[1-b.side]) / 512);
     }
 
     // Test helper: do the stored accumulators equal a full recompute?
@@ -3405,6 +3777,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
     if (NNUE::enabled) {
         if (b.nnLazy) NNUE::flush(b);                          // lazy: the parent's pending update must be applied first
         else { nnSaveAcc(b, u.nnAcc); memcpy(u.nnPsqt, b.nnPsqt, sizeof(b.nnPsqt)); } // eager save
+        u.nnPrev = nullptr;
     }
     // Same trick as the other networks: a search move that may never be evaluated only records
     // itself. The pre-position and threat diff are reconstructed in flush() when actually needed.
@@ -3412,7 +3785,7 @@ void makeMove(Board& b, const Move& m, Undo& u){
         Board::NNPend& q = b.nnPend;
         b.nnS19Move = m;
         q.sub1Pc = -1; q.sub2Pc = -1;
-        q.save = u.nnAcc; q.savePsqt = u.nnPsqt; q.valid = true;
+        q.save = u.nnAcc; q.prev = &u.nnPrev; q.savePsqt = u.nnPsqt; q.valid = true;
     }
     u.hashBefore = b.hash;
     u.castleRights = b.castleRights;
@@ -3509,7 +3882,11 @@ void unmakeMove(Board& b, const Move& m, const Undo& u){
     b.hash = u.hashBefore;
     if (NNUE::enabled) {
         if (b.nnPend.valid) b.nnPend.valid = false;               // the move was never applied: accumulators are still the old ones
-        else { nnLoadAcc(b, u.nnAcc); memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt)); }
+        else {
+            if (u.nnPrev) b.nnAcc.cur = u.nnPrev;                  // the new ones are in u: point back
+            else nnLoadAcc(b, u.nnAcc);
+            memcpy(b.nnPsqt, u.nnPsqt, sizeof(b.nnPsqt));
+        }
     }
     updateOccupancies(b);
 }
@@ -4385,6 +4762,9 @@ thread_local Move killers[MAXPLY][2];
 thread_local int evalStack[MAXPLY+4];
 thread_local Move rootBestMove = NO_MOVE;       // best root move found so far in the current iteration (completed searches only)
 thread_local bool rootBestValid = false;
+thread_local int rootBestScore = 0;             // its score, and whether that is only a lower bound
+thread_local bool rootBestLower = false;        // (fail high), for an unfinished iteration's 'info' line
+thread_local Move rootFirstMove = NO_MOVE;      // main thread: best root move known so far, searched first
 thread_local Move moveStack[MAXPLY+4];          // move played at each ply of the current line (NO_MOVE after a null move)
 thread_local Move counterMoves[12][64];         // best quiet reply to the previous move, indexed by [piece][to] of that move
 thread_local int history[12][64];
@@ -4392,6 +4772,8 @@ thread_local int history[12][64];
 thread_local int16_t contHist[12][64][12][64];
 // Follow-up continuation history: same idea, but keyed on OUR previous move (two plies back).
 thread_local int16_t contHist2[12][64][12][64];
+// The same again, keyed on our move four plies back.
+thread_local int16_t contHist4[12][64][12][64];
 
 // Correction history: running average of (search score - static eval), keyed by side to move and pawn structure.
 // Added to the static eval inside the search (the eval function itself is untouched).
@@ -4428,10 +4810,13 @@ inline void updateCapHist(const Move& m, int depth, bool good) {
     e = (int16_t)h;
 }
 
+// Step size for the quiet-history tables (move and continuation history); depth is at least 1 here.
+// The gravity terms below keep the values within +-32768.
+inline int historyBonus(int depth) { return min(300 * depth - 250, 2000); }
+
 inline void updateContHist(int16_t (*ch)[64], int piece, int to, int depth, bool good) {
     if (!ch) return;
-    int bonus = depth * depth;
-    if (bonus > 400) bonus = 400;
+    const int bonus = historyBonus(depth);
     int h = ch[piece][to];
     if (good) h += bonus - (h * bonus) / 32768;
     else      h -= bonus + (h * bonus) / 32768;
@@ -4441,8 +4826,7 @@ inline void updateContHist(int16_t (*ch)[64], int piece, int to, int depth, bool
 }
 
 void updateHistory(int piece, int to, int depth, bool good) {
-    int bonus = depth * depth;
-    if (bonus > 400) bonus = 400;
+    const int bonus = historyBonus(depth);
     // Gravity-style update: +bonus for the quiet move that caused the cutoff,
     // -bonus for the quiet moves tried before it that failed to cut off.
     if (good) history[piece][to] += bonus - (history[piece][to] * bonus) / 32768;
@@ -4515,7 +4899,11 @@ bool seeGE(const Board& b, const Move& m, int threshold){
     return res != 0;
 }
 
-void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
+// Sorts the moves best first (equal scores keep their generation order) and returns the index where
+// the losing captures (seeGE(b, m, 0) false, other than the hash move) begin, so callers needn't
+// run SEE on them again. They sort after every quiet move.
+int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply,
+               int16_t (*ch2)[64] = nullptr, int16_t (*ch4)[64] = nullptr){
     int scores[MAX_MOVES];
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
@@ -4530,14 +4918,27 @@ void orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16
         else if (m == killers[ply][0]) scores[i]=800000;
         else if (m == killers[ply][1]) scores[i]=790000;
         else if (counter.from != -1 && m == counter) scores[i]=780000;
-        else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
+        else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0)
+                       + (ch4 ? ch4[m.piece][(int)m.to] : 0);
     }
-    for (int i=1;i<list.count;i++){
-        int sc=scores[i]; Move mv=list.moves[i];
+    // Sort one 64-bit key per move (score, then earlier generated first) instead of moving the
+    // scores and moves around together, then put the moves in key order.
+    static_assert(MAX_MOVES <= 0x10000, "move index must fit the low key bits");
+    const int n = list.count;
+    int64_t keys[MAX_MOVES];
+    Move moves[MAX_MOVES];
+    for (int i=0;i<n;i++){
+        const int64_t key = (int64_t)scores[i] * 0x10000 + (0xFFFF - i);
+        moves[i] = list.moves[i];
         int j=i-1;
-        while (j>=0 && scores[j]<sc) { scores[j+1]=scores[j]; list.moves[j+1]=list.moves[j]; j--; }
-        scores[j+1]=sc; list.moves[j+1]=mv;
+        while (j>=0 && keys[j]<key) { keys[j+1]=keys[j]; j--; }
+        keys[j+1]=key;
     }
+    for (int i=0;i<n;i++) list.moves[i] = moves[0xFFFF - (int)(keys[i] & 0xFFFF)];
+    // Losing captures scored -200000 + at most 15400; quiet moves can't be below -125000.
+    int firstBad = n;
+    while (firstBad > 0 && keys[firstBad-1] < (int64_t)-150000 * 0x10000) --firstBad;
+    return firstBad;
 }
 
 #ifdef USE_SYZYGY
@@ -4735,7 +5136,9 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         // Stalemate must precede even a stand-pat beta cutoff.
         if (!hasNonCheckMove(b)) return 0;
         qEvalRaw = (tte.key == key && tte.eval != EVAL_NONE) ? (int)tte.eval : evaluate(b);
-        standPat = scaleEval(qEvalRaw, b);
+        // The same correction-history adjustment (and mate-range clamp) as in the main search.
+        standPat = scaleEval(qEvalRaw, b) + corrHist[b.side][corrIndex(b)] / CORR_GRAIN;
+        standPat = max(-MATE_THRESHOLD+1, min(MATE_THRESHOLD-1, standPat));
         if (standPat >= beta) return beta;
         if (alpha < standPat) alpha = standPat;
     }
@@ -4743,16 +5146,17 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     MoveList list; 
     generateMoves(b, list, !inCheck);
     Move qTTMove = (tte.key == key) ? tte.best : NO_MOVE;   // best move found by the main search at this position
-    orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
+    const int firstBad = orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
 
     int legalCount = 0;
+    Move bestMove = NO_MOVE;          // the move that raised alpha: saved to be tried first next time
     for (int i=0;i<list.count;i++){
         Move m = list.moves[i];
         if (!inCheck && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) {
             int captValue = (m.captured!=EMPTY) ? baseValue[typeOf(m.captured)] : 0;
             if (standPat + captValue + 200 < alpha) continue;
             // SEE pruning: don't search captures that lose material
-            if (m.captured!=EMPTY && !seeGE(b, m, 0)) continue;
+            if (m.captured!=EMPTY && (m == qTTMove ? !seeGE(b, m, 0) : i >= firstBad)) continue;
         }
         Undo& u = undoStack[ply]; makeMove(b,m,u);
         prefetchTT(ttKey(b));
@@ -4767,16 +5171,16 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (stopFlag) return 0;
         
         if (score >= beta) {
-            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, NO_MOVE, qEvalRaw);
+            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, m, qEvalRaw);
             return beta;
         }
-        if (score > alpha) alpha = score;
+        if (score > alpha) { alpha = score; bestMove = m; }
     }
     
     if (inCheck && legalCount == 0) return -MATE_VALUE + ply;
 
     int flag = (alpha <= origAlpha) ? TT_ALPHA : TT_EXACT;
-    storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw);
+    storeTT(key, 0, scoreToTT(alpha, ply), flag, bestMove, qEvalRaw);
     return alpha;
 }
 
@@ -4832,6 +5236,10 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             if (tte.flag==TT_BETA && ttScore>=beta) return beta;
         }
     }
+
+    // Normally this is the table's move already; a helper thread may have overwritten it, and an
+    // unfinished iteration is only worth using if the previous choice was searched first.
+    if (ply == 0 && rootFirstMove.from != -1) ttMove = rootFirstMove;
 
 #ifdef USE_SYZYGY
     int tbValue;
@@ -4896,7 +5304,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         positionHistory.push_back(b.hash);
         size_t oldFloor = repetitionFloor;
         repetitionFloor = positionHistory.size() - 1; // a null move is not a legal game move
-        int R = optNullMoveBase + depth/6 + min(2, (eval - beta)/200);   // reduce more when far above beta
+        int R = optNullMoveBase + depth/3 + min(2, (eval - beta)/200);   // reduce more when far above beta
         int nd = depth-1-R; if (nd<0) nd=0;
         int score = -negamax(b, nd, -beta, -beta+1, ply+1, false, !cutNode);
         repetitionFloor = oldFloor;
@@ -4954,8 +5362,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     int16_t (*ch2)[64] = nullptr;     // follow-up continuation history (our move two plies back)
     if (ply > 1 && moveStack[ply-2].from != -1)
         ch2 = contHist2[(int)moveStack[ply-2].piece][(int)moveStack[ply-2].to];
+    int16_t (*ch4)[64] = nullptr;     // and four plies back
+    if (ply > 3 && moveStack[ply-4].from != -1)
+        ch4 = contHist4[(int)moveStack[ply-4].piece][(int)moveStack[ply-4].to];
 
-    orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
+    const int firstBad = orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2, ch4);
 
     int bestScore = -INF_SCORE;
     Move bestMove = NO_MOVE;
@@ -4966,25 +5377,52 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     Move capturesTried[16];
     int captureCount = 0;
 
+    // Late move reduction for a quiet, non-checking move that is the moveNumber-th legal one (unclamped).
+    auto quietReduction = [&](const Move& m, int moveNumber) {
+        int r = LMR_TABLE[min(depth, 63)][min(moveNumber, 255)];
+        if (pvNode) r--;
+        // The move's history decides how much: any positive record reduces less, a very good or very bad one
+        // moves the reduction one more ply. (At the default thresholds, about 10% of late moves are above
+        // the good one and 11% below the bad one.)
+        const int record = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0)
+                         + (ch4 ? ch4[m.piece][m.to] : 0);
+        if (record > 0) r--;
+        if (record > optLMRGoodHistory) r--;
+        if (record < -optLMRBadHistory) r++;
+        if (cutNode) r++;                                                         // expected fail-high node: reduce more
+        if (ttPv) r++;                                                            // already walked by a PV: reduce more
+        if (!improving) r++;
+        if (m == killers[ply][0] || m == killers[ply][1] || m == counter) r--;    // good-looking quiets: reduce less
+        if (ttMove.from != -1 && ttMove.captured != EMPTY) r++;                   // TT move is a capture: other quiets are less likely best
+        return r;
+    };
+
     for (int idx=0; idx<list.count; idx++){
         Move m = list.moves[idx];
         if (ply == 0 && restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), m) == rootSearchMoves.end()) continue;
         if (hasExcluded && m == excluded) continue;
         bool isQuiet = (m.captured==EMPTY && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE);
 
-        // Futility Pruning
-        if (!inCheck && !pvNode && isQuiet && depth<=8 && legalCount>0 && abs(beta)<MATE_THRESHOLD) {
-            if (eval + optFutilityMargin * depth <= alpha) continue;
-        }
-
         // SEE pruning: at shallow depth in non-PV nodes, skip captures that lose too much material.
+        // (A capture ordered before firstBad passes SEE at 0, so also at any negative threshold.)
         if (!pvNode && !inCheck && depth<=6 && m.captured!=EMPTY &&
-            m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE &&
+            m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE && (m == ttMove || idx >= firstBad) &&
             legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optSeePruneCoeff*depth)) continue;
 
-        // Quiet-move SEE pruning: skip quiet moves that walk a piece into a losing exchange.
-        if (!pvNode && !inCheck && depth<=6 && isQuiet &&
-            legalCount>0 && bestScore > -MATE_THRESHOLD && !seeGE(b, m, -optQuietSeeCoeff*depth*depth)) continue;
+        // Quiet-move pruning, judged at the depth the move would be searched: one that will be reduced is
+        // held to the margins of that shallower depth. Checks are not reduced.
+        // (Never while every move searched so far gets us mated: a quiet may escape.)
+        if (!pvNode && !inCheck && isQuiet && legalCount>0 && bestScore > -MATE_THRESHOLD) {
+            int pruneDepth = depth;
+            if (depth >= 3) {
+                const int r = min(quietReduction(m, legalCount+1), depth-2);      // the same clamp as below
+                if (r > 0 && !quietGivesCheck(b, m)) pruneDepth -= r;
+            }
+            // Futility pruning.
+            if (pruneDepth<=8 && abs(beta)<MATE_THRESHOLD && eval + optFutilityMargin * pruneDepth <= alpha) continue;
+            // SEE pruning: skip quiet moves that walk a piece into a losing exchange.
+            if (pruneDepth<=6 && !seeGE(b, m, -optQuietSeeCoeff*pruneDepth*pruneDepth)) continue;
+        }
 
         // Singular extension: if the TT move is much better than every alternative, search it deeper.
         int extension = 0;
@@ -5010,7 +5448,8 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
 
         // Losing captures (SEE < 0) are searched late; remember that before the move changes the board.
-        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 && !seeGE(b, m, 0));
+        bool badCapture = (m.captured != EMPTY && m.flag != PROMOTION && m.flag != PROMO_CAPTURE && depth >= 3 && legalCount > 0 &&
+                           (m == ttMove ? !seeGE(b, m, 0) : idx >= firstBad));
 
         Undo& u = undoStack[ply]; makeMove(b, m, u);
         prefetchTT(ttKey(b));
@@ -5039,15 +5478,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             int reduction = 0;
             // Late Move Reductions (LMR)
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
-                reduction = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
-                if (pvNode) reduction--;
-                if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
-                if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
-                if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
-                if (!improving) reduction++;
-                if (m == killers[ply][0] || m == killers[ply][1] || m == counter) reduction--;   // good-looking quiets: reduce less
-                if (ttMove.from != -1 && ttMove.captured != EMPTY) reduction++;                  // TT move is a capture: other quiets are less likely best
-                
+                reduction = quietReduction(m, legalCount);
                 if (reduction < 0) reduction = 0;
                 if (reduction > newDepth - 1) reduction = newDepth - 1;
             } else if (badCapture && legalCount > 2 && !inCheck && !givesCheck) {
@@ -5078,7 +5509,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         }
         // At the root, remember a move that has been fully searched and beats the current alpha,
         // so an interrupted iteration can still contribute its result.
-        if (ply == 0 && score > alpha) { rootBestMove = m; rootBestValid = true; }
+        if (ply == 0 && score > alpha) { rootBestMove = m; rootBestValid = true; rootBestScore = score; rootBestLower = score >= beta; }
         if (score > alpha) alpha = score;
         if (alpha >= beta) {
             if (isQuiet) {
@@ -5086,6 +5517,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 updateHistory(m.piece, (int)m.to, depth, true);
                 updateContHist(ch, m.piece, (int)m.to, depth, true);
                 updateContHist(ch2, m.piece, (int)m.to, depth, true);
+                updateContHist(ch4, m.piece, (int)m.to, depth, true);
                 if (ply > 0 && moveStack[ply-1].from != -1)
                     counterMoves[(int)moveStack[ply-1].piece][(int)moveStack[ply-1].to] = m;
                 for (int q=0; q<quietCount; q++)
@@ -5093,6 +5525,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                     updateHistory(quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                     updateContHist(ch, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                     updateContHist(ch2, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
+                    updateContHist(ch4, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                 }
             } else if (m.captured != EMPTY) {
                 updateCapHist(m, depth, true);
@@ -5129,8 +5562,10 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         corrHist[b.side][corrIdx] = (int16_t)e;
     }
     // A search over only selected root moves is not a valid bound for the full position.
+    // After a fail-low no move is known to be good, so keep the one already stored.
     if (!(ply == 0 && restrictRootMoves))
-        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
+        storeTT(key, depth, scoreToTT(bestScore,ply), flag, flag == TT_ALPHA ? NO_MOVE : bestMove,
+                inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
 
     return bestScore;
 }
@@ -5217,34 +5652,20 @@ uint16_t getPolyglotMove(const Move& m) {
         if (m.piece == WK) { from = 4; to = 0; }
         else { from = 60; to = 56; }
     }
-    // Polyglot numbers squares a8=0..h1=63; this engine uses a1=0..h8=63, so flip the rank (^56).
-    // Without this, no move from a standard Polyglot book ever matches a legal move.
-    return (to ^ 56) | ((from ^ 56) << 6) | (promo << 12);
+    // Polyglot numbers squares a1=0..h8=63, exactly like this engine (e2e4 is 0x031C).
+    return to | (from << 6) | (promo << 12);
 }
 
-Move probeBook(Board& b) {
-    // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
-    // then fall back to the current directory.
-    FILE* f = nullptr;
-    if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
-    if (!f) f = fopen("book.bin", "rb");
-    if (!f) return NO_MOVE;
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    long numEntries = size / sizeof(PolyglotEntry);
-    if (numEntries == 0) { fclose(f); return NO_MOVE; }
-    
-    uint64_t target = computePolyglotHash(b);
-    
+// Index of the first entry for `target`, or -1.
+static long findBookKey(FILE* f, long numEntries, uint64_t target) {
     long low = 0, high = numEntries - 1;
     long firstMatch = -1;
     
     while (low <= high) {
         long mid = low + (high - low) / 2;
-        fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET);
         PolyglotEntry entry;
-        if (fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
+        if (fseek(f, mid * sizeof(PolyglotEntry), SEEK_SET) != 0 ||
+            fread(&entry, sizeof(PolyglotEntry), 1, f) != 1) break;
         uint64_t key = BSWAP64(entry.key);
         if (key < target) {
             low = mid + 1;
@@ -5255,16 +5676,48 @@ Move probeBook(Board& b) {
             high = mid - 1;
         }
     }
+    return firstMatch;
+}
+
+// Polyglot numbers squares a1=0. Some converted books count from a8 instead, which mirrors the
+// ranks of every move (the position keys are unchanged). A book uses one numbering throughout, and
+// the start position tells which: White moves from ranks 1-2 there. Returns 0 for standard, 1 for
+// a8 numbering, -1 if the book has no start position.
+static int bookNumbering(FILE* f, long numEntries) {
+    const uint64_t startKey = 0x463B96181691FC9CULL;
+    const long first = findBookKey(f, numEntries, startKey);
+    if (first < 0 || fseek(f, first * sizeof(PolyglotEntry), SEEK_SET) != 0) return -1;
+    PolyglotEntry entry;
+    while (fread(&entry, sizeof(PolyglotEntry), 1, f) == 1 && BSWAP64(entry.key) == startKey)
+        if (((BSWAP16(entry.move) >> 6) & 63) >= 32) return 1;
+    return 0;
+}
+
+Move probeBook(Board& b) {
+    // Prefer a book shipped next to the executable (a GUI's working directory is arbitrary),
+    // then fall back to the current directory.
+    FILE* f = nullptr;
+    if (!execDir.empty()) f = fopen((execDir + "book.bin").c_str(), "rb");
+    if (!f) f = fopen("book.bin", "rb");
+    if (!f) return NO_MOVE;
+
+    // Seeking fails on an unseekable "book.bin" such as a pipe, and ftell() then returns -1, which
+    // divided by the unsigned entry size would pass for about 1.15e18 entries.
+    const long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    const long numEntries = size > 0 ? size / (long)sizeof(PolyglotEntry) : 0;
+    if (numEntries == 0) { fclose(f); return NO_MOVE; }
     
-    if (firstMatch == -1) {
+    const int numbering = bookNumbering(f, numEntries);
+    uint64_t target = computePolyglotHash(b);
+    const long firstMatch = findBookKey(f, numEntries, target);
+    
+    if (firstMatch == -1 || fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET) != 0) {
         fclose(f);
         return NO_MOVE;
     }
     
-    std::vector<std::pair<Move, int>> candidates;
-    int totalWeight = 0;
+    std::vector<std::pair<Move, int>> found[2];   // [0] standard a1=0, [1] a8=0
     
-    fseek(f, firstMatch * sizeof(PolyglotEntry), SEEK_SET);
     std::vector<Move> legal;
     generateLegalMoves(b, legal);
     
@@ -5277,17 +5730,23 @@ Move probeBook(Board& b) {
         uint16_t pgMove = BSWAP16(entry.move);
         uint16_t weight = BSWAP16(entry.weight);
         
-        for (const Move& m : legal) {
-            if (getPolyglotMove(m) == pgMove) {
-                candidates.push_back({m, weight});
-                totalWeight += weight;
-                break;
+        for (int a8 = 0; a8 < 2; ++a8) {
+            const uint16_t want = a8 ? pgMove ^ 0x0E38 : pgMove;   // 0x0E38: rank bits of from and to
+            for (const Move& m : legal) {
+                if (getPolyglotMove(m) == want) {
+                    found[a8].push_back({m, weight});
+                    break;
+                }
             }
         }
     }
     fclose(f);
     
+    // Without a start position in the book, take the reading that makes more entries legal here.
+    const auto& candidates = found[numbering >= 0 ? numbering : found[1].size() > found[0].size()];
     if (candidates.empty()) return NO_MOVE;
+    int totalWeight = 0;
+    for (const auto& c : candidates) totalWeight += c.second;
     
     if (totalWeight > 0) {
         std::mt19937 rng(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -5417,6 +5876,9 @@ public:
 SearchWorker workers[MAX_THREADS];
 
 bool softScalingActive = false;          // current search scales the soft time limit (clock games)
+// Set by 'go' in a clock game with only one possible move: there is nothing to choose, so the search
+// stops after depth 1 (enough for a score), or right at 'ponderhit' if it was pondering.
+bool instantReply = false;
 inline uint64_t totalSearchNodes() {
     uint64_t n = nodeCount;
     for (int i = 0; i < searchThreads; ++i)
@@ -5466,6 +5928,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
         memset(contHist2, 0, sizeof(contHist2));
+        memset(contHist4, 0, sizeof(contHist4));
         memset(corrHist, 0, sizeof(corrHist));
         memset(capHist, 0, sizeof(capHist));
         localEpoch = historyEpoch;
@@ -5504,9 +5967,30 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     Move lastIterBest = NO_MOVE;
     int stableCount = 0;
 
+    // The UCI 'info' line for globalBestMove. 'bound' is "" or " lowerbound".
+    auto printUciInfo = [&](int depth, int score, const char* bound) {
+        const uint64_t nodes = totalSearchNodes();
+        const long long elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
+        vector<Move> pv;
+        extractPV(board, globalBestMove, pv, 32);
+        cout << "info depth " << depth << " seldepth " << selDepth
+             << " score " << formatUciScore(reported(score)) << bound
+             << " nodes " << nodes;
+        if (elapsed > 0) cout << " nps " << (nodes * 1000 / elapsed);
+#ifdef USE_SYZYGY
+        cout << " tbhits " << tbHits.load(memory_order_relaxed);
+#endif
+        cout << " hashfull " << hashfullPerMille();
+        cout << " time " << elapsed;
+        if (!pv.empty()) { cout << " pv"; for (const Move& m : pv) cout << ' ' << moveToStr(m); }
+        else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
+        cout << endl;
+    };
+
     for (int depth=1; depth<=searchMaxDepth; depth++){
         int score;
         rootBestValid = false;
+        if (isMain) rootFirstMove = globalBestMove;
         selDepth = 0;
         curRootDepth = depth;
         if (depth<=2 || !isMain) {
@@ -5515,18 +5999,33 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             int window = optAspirationWindow;
             int alpha = prevScore-window, beta = prevScore+window;
             while (true) {
-                // A completed iteration must actually search the advertised depth.
-                rootBestValid = false;
                 score = negamax(board, depth, alpha, beta, 0, true);
                 if (stopFlag) break;
-                if (score <= alpha) { alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2); }
-                else if (score >= beta) { beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2); }
+                if (score <= alpha) {
+                    rootBestValid = false;                              // no move holds up at this depth
+                    alpha = max(-INF_SCORE, alpha - window); window = min(INF_SCORE, window * 2);
+                }
+                else if (score >= beta) {
+                    if (rootBestValid) rootFirstMove = rootBestMove;    // the fail-high move: keep it, search it first
+                    beta = min(INF_SCORE, beta + window); window = min(INF_SCORE, window * 2);
+                }
                 else break;
             }
         }
         
         if (stopFlag) {
-            // A partial aspiration search can have only bounds. Keep the last completed iteration.
+            // The unfinished iteration still counts: a root move is recorded only after its search has
+            // completed and beaten the window, with the previous choice searched first. So a recorded
+            // move is at least as good as that choice, at a greater depth.
+            if (rootBestValid && rootBestMove != globalBestMove) {
+                globalBestMove = rootBestMove;
+                prevScore = rootBestScore;
+                // The last line printed shows the previous choice: print one for the move to be played.
+                if (isMain && uciMode) {
+                    const bool lower = rootBestLower && reported(rootBestScore) == rootBestScore;
+                    printUciInfo(depth, rootBestScore, lower ? " lowerbound" : "");
+                }
+            }
             break;
         }
         
@@ -5539,28 +6038,21 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         if (rootBestValid) globalBestMove = rootBestMove;
 
         if (!isMain) continue;
-        const uint64_t nodes = totalSearchNodes();
-        auto now = chrono::steady_clock::now();
-        long long elapsed = chrono::duration_cast<chrono::milliseconds>(now.time_since_epoch()).count() - searchStartTimeMs.load();
         if (uciMode) {
-            vector<Move> pv;
-            extractPV(board, globalBestMove, pv, 32);
-            cout << "info depth " << depth << " seldepth " << selDepth
-                 << " score " << formatUciScore(reported(score))
-                 << " nodes " << nodes;
-            if (elapsed > 0) cout << " nps " << (nodes * 1000 / elapsed);
-#ifdef USE_SYZYGY
-            cout << " tbhits " << tbHits.load(memory_order_relaxed);
-#endif
-            cout << " hashfull " << hashfullPerMille();
-            cout << " time " << elapsed;
-            if (!pv.empty()) { cout << " pv"; for (const Move& m : pv) cout << ' ' << moveToStr(m); }
-            else if (globalBestMove.from != -1) cout << " pv " << moveToStr(globalBestMove);
-            cout << endl;
+            printUciInfo(depth, score, "");
         } else {
             cout << "  info depth " << depth << " score " << formatScore(reported(score))
-                 << " nodes " << nodes << " time " << elapsed << "ms" << endl;
+                 << " nodes " << totalSearchNodes() << " time "
+                 << chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load()
+                 << "ms" << endl;
         }
+
+        // Time to stop? Read ponderFlag before the clock: 'ponderhit' (which can arrive while the line
+        // above is being written) restarts the clock and then clears the flag, so a clear flag
+        // guarantees the new start time here.
+        const bool pondering = ponderFlag;
+        if (instantReply && !pondering) break;
+        const long long elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count() - searchStartTimeMs.load();
 
         if (softScalingActive) {
             // Clock game: stop earlier when the best move has been stable, later when it just changed or the score dropped.
@@ -5576,9 +6068,9 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
             long long optimum = (long long)(timeLimitMs * f);
             long long cap = hardLimitMs * 9 / 10;
             if (optimum > cap) optimum = cap;
-            if (!ponderFlag && elapsed >= optimum) break;
-        } else if (!ponderFlag && elapsed >= timeLimitMs) break;
-        if (!ponderFlag && abs(score) >= MATE_THRESHOLD) break;
+            if (!pondering && elapsed >= optimum) break;
+        } else if (!pondering && elapsed >= timeLimitMs) break;
+        if (!pondering && abs(score) >= MATE_THRESHOLD) break;
     }
 
     auto now = chrono::steady_clock::now();
@@ -5589,19 +6081,19 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     stats.nps = elapsed>0 ? ((double)nodeCount / (elapsed/1000.0)) : (double)nodeCount;
     stats.score = reported(prevScore);
 
-    // Stopped before the first iteration completed: fall back to the best fully searched root move
-    // of the partial iteration instead of the first pseudo-legal move in generation order.
-    if (globalBestMove.from < 0 && rootBestValid) globalBestMove = rootBestMove;
-
-    // No root move completed either (stop raced the very start of the search): use the table's
-    // best move for this position from an earlier search, if it is legal here.
+    // Stopped before any root move completed (stop raced the very start of the search): use the table's
+    // best move for this position from an earlier search, if it is legal here and allowed by
+    // 'searchmoves' or the tablebase filter (that earlier search may have had neither).
     if (globalBestMove.from < 0) {
         const uint64_t key = ttKey(board);
         const TTEntry e = probeTT(key);
         if (e.key == key && e.best.from != -1) {
             vector<Move> legal;
             generateLegalMoves(board, legal);
-            for (const Move& lm : legal) if (lm == e.best) { globalBestMove = lm; break; }
+            for (const Move& lm : legal) {
+                if (restrictRootMoves && find(rootSearchMoves.begin(), rootSearchMoves.end(), lm) == rootSearchMoves.end()) continue;
+                if (lm == e.best) { globalBestMove = lm; break; }
+            }
         }
     }
 
@@ -5942,7 +6434,7 @@ bool parseUserMove(Board& b, const vector<Move>& legal, const string& input, Mov
     int from = strToSq(input.substr(0,2));
     int to = strToSq(input.substr(2,2));
     char promoChar = 0;
-    if (input.size()>=5) promoChar = tolower(input[4]);
+    if (input.size()>=5) promoChar = tolower((unsigned char)input[4]);
     for (const Move& m : legal) {
         if (m.from!=from || m.to!=to) continue;
         bool isPromo = (m.flag==PROMOTION || m.flag==PROMO_CAPTURE);
@@ -6149,6 +6641,8 @@ void uciLoop(string pending = "") {
             cout << "option name SeePruneCoeff type spin default " << optSeePruneCoeff << " min 0 max 300" << endl;
             cout << "option name QuietSeeCoeff type spin default " << optQuietSeeCoeff << " min 0 max 80" << endl;
             cout << "option name HistPruneCoeff type spin default " << optHistPruneCoeff << " min 500 max 8000" << endl;
+            cout << "option name LMRGoodHistory type spin default " << optLMRGoodHistory << " min 2000 max 40000" << endl;
+            cout << "option name LMRBadHistory type spin default " << optLMRBadHistory << " min 1000 max 20000" << endl;
             cout << "option name Ponder type check default false" << endl;
             cout << "option name UseNNUE type check default true" << endl;
             cout << "option name EvalFile type string default nn-6abd563d6cfa.nnue" << endl;
@@ -6228,7 +6722,8 @@ void uciLoop(string pending = "") {
                 cout << "info string Threads set to " << n << endl;
             } else if (name == "LMRDivisor" || name == "FutilityMargin" || name == "RFPMargin" ||
                        name == "NullMoveBase" || name == "AspirationWindow" || name == "SeePruneCoeff" ||
-                       name == "QuietSeeCoeff" || name == "HistPruneCoeff") {
+                       name == "QuietSeeCoeff" || name == "HistPruneCoeff" ||
+                       name == "LMRGoodHistory" || name == "LMRBadHistory") {
                 // SPSA-tunable search constants (see tune.py). Applied immediately;
                 // LMRDivisor also rebuilds the reduction table.
                 int* target = nullptr;
@@ -6240,6 +6735,8 @@ void uciLoop(string pending = "") {
                 else if (name == "AspirationWindow") { target = &optAspirationWindow; lo = 5;   hi = 100; }
                 else if (name == "SeePruneCoeff")    { target = &optSeePruneCoeff;    lo = 0;   hi = 300; }
                 else if (name == "QuietSeeCoeff")    { target = &optQuietSeeCoeff;    lo = 0;   hi = 80; }
+                else if (name == "LMRGoodHistory")   { target = &optLMRGoodHistory;   lo = 2000; hi = 40000; }
+                else if (name == "LMRBadHistory")    { target = &optLMRBadHistory;    lo = 1000; hi = 20000; }
                 else                                 { target = &optHistPruneCoeff;   lo = 500; hi = 8000; }
                 try {
                     *target = clamp(stoi(value), lo, hi);
@@ -6249,7 +6746,7 @@ void uciLoop(string pending = "") {
             } else if (name == "Ponder") {
                 // Accepted for GUI compatibility; whether we ponder is decided by 'go ponder'.
             } else if (name == "UseNNUE") {
-                string v = value; for (auto& ch : v) ch = tolower(ch);
+                string v = value; for (auto& ch : v) ch = tolower((unsigned char)ch);
                 NNUE::useNNUE = (v == "true" || v == "1" || v == "on");
                 NNUE::updateEnabled();
                 NNUE::refresh(board);
@@ -6319,6 +6816,7 @@ void uciLoop(string pending = "") {
             perftCommand(board, (int)depth);
         } else if (token == "ponderhit") {
             searchStartTimeMs = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now().time_since_epoch()).count();
+            if (instantReply) stopFlag = true;   // only one move: don't finish the iteration first
             ponderFlag = false;
         } else if (token == "go") {
             long long wtime = 0, btime = 0, winc = 0, binc = 0, movetime = 0, movestogo = 0;
@@ -6387,6 +6885,11 @@ void uciLoop(string pending = "") {
                 timeLimit = (hasDepth || nodeLimit || isInfinite || isPonder) ? 1000000000LL : 5000;
             }
             if (hasMoveTime) { nextHardLimitMs = 0; nextSoftScaling = false; }
+            instantReply = false;
+            if (hasClock && !hasMoveTime && !hasDepth && !nodeLimit && !isInfinite) {
+                generateLegalMoves(board, legal);
+                instantReply = (restrictRootMoves ? rootSearchMoves.size() : legal.size()) == 1;
+            }
             
             ttEnsure();
             stopFlag = false;
@@ -6437,7 +6940,7 @@ int interactiveMain() {
         cout << "Play as White or Black? (w/b): ";
         if (!getline(cin, line)) return 0;
         if (line.empty()) continue;
-        char c = tolower(line[0]);
+        char c = tolower((unsigned char)line[0]);
         if (c=='w') { userColor = WHITE; break; }
         if (c=='b') { userColor = BLACK; break; }
         cout << "Please enter 'w' or 'b'.\n";
@@ -6486,7 +6989,7 @@ int interactiveMain() {
                 if (!getline(cin, line)) return 0;
                 if (line.empty()) continue;
                 string trimmed;
-                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower(ch);
+                for (char ch : line) if (!isspace((unsigned char)ch)) trimmed += tolower((unsigned char)ch);
                 if (trimmed=="quit" || trimmed=="exit") { cout << "Goodbye!\n"; return 0; }
                 if (trimmed=="moves") {
                     cout << "Legal moves:";
@@ -6835,7 +7338,7 @@ int s19SpeedMain(int argc, char* argv[]) {
     }
     auto t4 = chrono::steady_clock::now();
     S19Tuple tuples[512];
-    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, dirty, tuples, 512);
+    for (int i = 0; i < iters; ++i) sink += NNUE::s19ThreatTuples(pos, src, tuples, 512);
     auto t5 = chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) rows += NNUE::s19PairIndices(pos, 0, 60, idx, 512);
     auto t6 = chrono::steady_clock::now();
@@ -7049,6 +7552,7 @@ int benchMain(int depth, unsigned profileStride = 0) {
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
             memset(contHist2, 0, sizeof(contHist2));
+            memset(contHist4, 0, sizeof(contHist4));
             memset(corrHist, 0, sizeof(corrHist));
             memset(capHist, 0, sizeof(capHist));
         for (auto& e : TT) { e.key = 0; e.age = 0; }
