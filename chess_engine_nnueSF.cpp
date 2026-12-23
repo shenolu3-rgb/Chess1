@@ -5179,99 +5179,129 @@ struct TTEntry {
 };
 const int EVAL_NONE = 32767;
 
-// Lockless XOR slot (24 bytes, matching the previous TTEntry size): every word is a lock-free
-// relaxed atomic uint64_t so concurrent probes/stores are race-free under C++17 and TSan while
-// compiling to plain loads/stores on x86-64 and ARM64. keyXor stores key ^ d0 ^ d1; a torn read
-// from a racing writer fails the XOR check and is ignored as a miss.
+// Compact 16-bit move encoding for the 16-byte TTEntry (0 = NO_MOVE, since from==to is illegal).
+// bits 0..5: from, 6..11: to, 12..13: promo type (N/B/R/Q), 14..15: special (0=normal, 1=promo, 2=ep, 3=castle).
+static inline uint16_t packMove(const Move& m) {
+    if (m.from < 0 || m.to < 0) return 0;
+    uint16_t special = 0, promoBits = 0;
+    if (m.flag == PROMOTION || m.flag == PROMO_CAPTURE) {
+        special = 1;
+        promoBits = (uint16_t)((typeOf(m.promo) - PT_KNIGHT) & 3);
+    } else if (m.flag == EP_CAPTURE) {
+        special = 2;
+    } else if (m.flag == CASTLE_K || m.flag == CASTLE_Q) {
+        special = 3;
+    }
+    return (uint16_t)((m.from & 63) | ((m.to & 63) << 6) | (promoBits << 12) | (special << 14));
+}
+
+// Reconstruct full Move (piece, captured, promo, flag) from b.mailbox so callers like LMR's
+// ttMove.captured check keep working unchanged. Rejects implausible decodings on hash collisions.
+static inline Move unpackMove(uint16_t code, const Board& b) {
+    if (!code) return NO_MOVE;
+    const int from = code & 63;
+    const int to = (code >> 6) & 63;
+    const int pc = b.mailbox[from];
+    if (pc == EMPTY || colorOf(pc) != b.side) return NO_MOVE;
+    const int cap = b.mailbox[to];
+    const int promoBits = (code >> 12) & 3;
+    const int special = (code >> 14) & 3;
+    if (special == 0) {
+        if (cap != EMPTY && colorOf(cap) == colorOf(pc)) return NO_MOVE;
+        uint8_t flag = QUIET;
+        if (cap != EMPTY) flag = CAPTURE;
+        else if (typeOf(pc) == PT_PAWN && abs(to - from) == 16) flag = DOUBLE_PUSH;
+        return Move{(int8_t)from, (int8_t)to, (int8_t)pc, (int8_t)cap, (int8_t)EMPTY, flag};
+    }
+    if (special == 1) {
+        if (typeOf(pc) != PT_PAWN) return NO_MOVE;
+        if (cap != EMPTY && colorOf(cap) == colorOf(pc)) return NO_MOVE;
+        const int promo = makePiece(b.side, PT_KNIGHT + promoBits);
+        return Move{(int8_t)from, (int8_t)to, (int8_t)pc, (int8_t)cap, (int8_t)promo,
+                    (uint8_t)(cap != EMPTY ? PROMO_CAPTURE : PROMOTION)};
+    }
+    if (special == 2) {
+        if (typeOf(pc) != PT_PAWN || cap != EMPTY) return NO_MOVE;
+        const int epCap = makePiece(b.side ^ 1, PT_PAWN);
+        const int capSq = (b.side == WHITE) ? (to - 8) : (to + 8);
+        if (capSq < 0 || capSq >= 64 || b.mailbox[capSq] != epCap) return NO_MOVE;
+        return Move{(int8_t)from, (int8_t)to, (int8_t)pc, (int8_t)epCap, (int8_t)EMPTY, EP_CAPTURE};
+    }
+    if (typeOf(pc) != PT_KING) return NO_MOVE;
+    return Move{(int8_t)from, (int8_t)to, (int8_t)pc, (int8_t)EMPTY, (int8_t)EMPTY,
+                (uint8_t)(to > from ? CASTLE_K : CASTLE_Q)};
+}
+
+// Lockless XOR slot (16 bytes -> 1.5x entries/MB vs 24 B): two lock-free relaxed atomic uint64_t
+// words. keyXor stores key ^ data; a torn read from a racing writer fails the XOR check and misses.
+// data layout: move16 [0..15], score [16..31], eval [32..47], depth [48..55], flag [56..57],
+//              pv [58], age [59..63] (5-bit generation mod 32).
 struct RawTTEntry {
     std::atomic<uint64_t> keyXor{0};
-    std::atomic<uint64_t> d0{0};
-    std::atomic<uint64_t> d1{0};
+    std::atomic<uint64_t> data{0};
 };
-static_assert(sizeof(RawTTEntry) == 24, "RawTTEntry must stay 24 bytes");
+constexpr int TT_BUCKET = 2;
+struct alignas(32) RawTTBucket {
+    RawTTEntry e[TT_BUCKET];
+};
+static_assert(sizeof(RawTTEntry) == 16, "RawTTEntry must stay 16 bytes");
+static_assert(sizeof(RawTTBucket) == 32, "RawTTBucket must stay 32 bytes (2 per cache line)");
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "lockless TT requires lock-free uint64_t atomics");
 
-static inline void ttPack(const TTEntry& e, uint64_t& d0, uint64_t& d1) {
-    d0 = (uint64_t)(uint8_t)e.best.from
-       | ((uint64_t)(uint8_t)e.best.to << 8)
-       | ((uint64_t)(uint8_t)e.best.piece << 16)
-       | ((uint64_t)(uint8_t)e.best.captured << 24)
-       | ((uint64_t)(uint8_t)e.best.promo << 32)
-       | ((uint64_t)(uint8_t)e.best.flag << 40)
-       | ((uint64_t)(e.flag & 3) << 48)
-       | ((uint64_t)(e.pv ? 1 : 0) << 50)
-       | ((uint64_t)(uint8_t)e.depth << 56);
-    d1 = (uint64_t)(uint16_t)e.score
-       | ((uint64_t)(uint16_t)e.eval << 16)
-       | ((uint64_t)(uint16_t)e.age << 32);
+static inline uint64_t ttPack(uint16_t move16, int16_t score, int16_t eval, int8_t depth, uint8_t flag, uint8_t pv, uint8_t age) {
+    return (uint64_t)move16
+         | ((uint64_t)(uint16_t)score << 16)
+         | ((uint64_t)(uint16_t)eval << 32)
+         | ((uint64_t)(uint8_t)depth << 48)
+         | ((uint64_t)(flag & 3) << 56)
+         | ((uint64_t)(pv ? 1 : 0) << 58)
+         | ((uint64_t)(age & 31) << 59);
 }
-static inline TTEntry ttUnpack(uint64_t key, uint64_t d0, uint64_t d1) {
+static inline TTEntry ttUnpack(uint64_t key, uint64_t data, const Board* b) {
     TTEntry e;
     e.key = key;
-    e.best.from = (int8_t)(uint8_t)(d0 & 0xFF);
-    e.best.to = (int8_t)(uint8_t)((d0 >> 8) & 0xFF);
-    e.best.piece = (int8_t)(uint8_t)((d0 >> 16) & 0xFF);
-    e.best.captured = (int8_t)(uint8_t)((d0 >> 24) & 0xFF);
-    e.best.promo = (int8_t)(uint8_t)((d0 >> 32) & 0xFF);
-    e.best.flag = (uint8_t)((d0 >> 40) & 0xFF);
-    e.flag = (uint8_t)((d0 >> 48) & 3);
-    e.pv = (uint8_t)((d0 >> 50) & 1);
-    e.depth = (int8_t)(uint8_t)((d0 >> 56) & 0xFF);
-    e.score = (int16_t)(uint16_t)(d1 & 0xFFFF);
-    e.eval = (int16_t)(uint16_t)((d1 >> 16) & 0xFFFF);
-    e.age = (uint16_t)((d1 >> 32) & 0xFFFF);
+    const uint16_t move16 = (uint16_t)(data & 0xFFFF);
+    e.best = b ? unpackMove(move16, *b) : NO_MOVE;
+    e.score = (int16_t)(uint16_t)((data >> 16) & 0xFFFF);
+    e.eval = (int16_t)(uint16_t)((data >> 32) & 0xFFFF);
+    e.depth = (int8_t)(uint8_t)((data >> 48) & 0xFF);
+    e.flag = (uint8_t)((data >> 56) & 3);
+    e.pv = (uint8_t)((data >> 58) & 1);
+    e.age = (uint16_t)((data >> 59) & 31);
     return e;
 }
 
 const size_t TT_DEFAULT_MB = 128;   // default size; the UCI 'Hash' option can change it. Sized for
                                     // interactive play on one engine (ttEnsure() still caps it to a
                                     // quarter of MemAvailable); match scripts set Hash explicitly.
-std::unique_ptr<RawTTEntry[]> TT;
-size_t ttSize = 0;
+std::unique_ptr<RawTTBucket[]> TT;
+size_t ttBuckets = 0;
+size_t ttSize = 0;                  // ttBuckets * TT_BUCKET entries
 uint16_t searchAge = 0;
+static inline uint8_t ttCurAge() { return (uint8_t)(searchAge & 31); }
 // Approximate count of slots holding an entry of the current generation (UCI 'hashfull'). Exact
 // single-threaded; benignly approximate under lockless concurrent stores.
 std::atomic<uint32_t> ttFilled{0};
 inline void ttResetFill() { ttFilled.store(0, std::memory_order_relaxed); }
 inline void ttClear() {
-    for (size_t i = 0; i < ttSize; ++i) {
-        TT[i].keyXor.store(0, std::memory_order_relaxed);
-        TT[i].d0.store(0, std::memory_order_relaxed);
-        TT[i].d1.store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < ttBuckets; ++i) {
+        for (int l = 0; l < TT_BUCKET; ++l) {
+            TT[i].e[l].keyXor.store(0, std::memory_order_relaxed);
+            TT[i].e[l].data.store(0, std::memory_order_relaxed);
+        }
     }
     ttResetFill();
 }
 
-// Slot for a key: the top bits of a 64x64->128 bit product, i.e. the key scaled to [0, size). One
-// multiply instruction on x86-64 and aarch64 (mulx / umulh), the same cost as the power-of-two mask
-// this replaces, but the table can then hold exactly as many entries as the user asked for instead
-// of being rounded down to a power of two -- which discarded up to 48% of the requested memory
-// (Hash 100 -> 96 MB, Hash 130 -> 96 MB) and made a small request round down to nothing at all
-// (Hash 1 -> 32768 entries -> 0.75 MB, reported as 0 MB). The high bits of a Zobrist key are no
-// worse distributed than the low ones, so nothing is given up in collision behaviour either.
-static inline size_t ttIndex(uint64_t key) {
+// Bucket for a key: top bits of a 64x64->128 bit product, i.e. the key scaled to [0, ttBuckets).
+// Each bucket is 32 bytes aligned to 32 bytes, so a pair never straddles a cache line and one
+// prefetch fetches both entries.
+static inline size_t ttBucketIndex(uint64_t key) {
 #if defined(__SIZEOF_INT128__)
-    return (size_t)(((unsigned __int128)key * (unsigned __int128)ttSize) >> 64);
+    return (size_t)(((unsigned __int128)key * (unsigned __int128)ttBuckets) >> 64);
 #else
-    // No 64x64->128 multiply available: fall back to a mask, which needs a power-of-two count
-    // (ttResize() rounds down for that case).
-    return (size_t)(key & (ttSize - 1));
+    return (size_t)(key & (ttBuckets - 1));
 #endif
-}
-
-// Two entries per bucket, side by side in the same 48 bytes. A position that collides with this one
-// no longer evicts it outright: the two live together and the one that is replaced is chosen by
-// depth and age. The bucket is still exactly what ttIndex() picked, so the table keeps its exact
-// size and the distribution does not change; only the eviction policy does.
-//
-// The allocation is an exact entry count, so it can be odd; then the last complete pair is used
-// instead of the final single entry (at most 24 bytes of the requested memory go unreferenced,
-// and the allocation itself is unchanged).
-constexpr int TT_BUCKET = 2;
-static inline size_t ttBucketBase(uint64_t key) {
-    size_t i = ttIndex(key);
-    if (i + TT_BUCKET > ttSize) i = ttSize - TT_BUCKET;   // top of the table: use the last full pair
-    return i & ~(size_t)(TT_BUCKET - 1);                  // base is always even, so base + 1 is in range
 }
 
 // ---- how much memory the machine can actually spare -----------------------------------------------
@@ -5313,22 +5343,22 @@ static int hashCapMB(long long availableMB) {
 }
 
 void ttResize(size_t mb) {
-    size_t entries = (mb * 1024ULL * 1024ULL) / sizeof(RawTTEntry);
-    if (entries < 1024) entries = 1024;
+    size_t buckets = (mb * 1024ULL * 1024ULL) / sizeof(RawTTBucket);
+    if (buckets < 512) buckets = 512;
 #if !defined(__SIZEOF_INT128__)
     size_t pow2 = 1;
-    while (pow2 * 2 <= entries) pow2 *= 2;
-    entries = pow2;
+    while (pow2 * 2 <= buckets) pow2 *= 2;
+    buckets = pow2;
 #endif
-    TT.reset(new RawTTEntry[entries]());   // value-initialized: keyXor/d0/d1 == 0 means "empty"
-    ttSize = entries;
+    TT.reset(new RawTTBucket[buckets]());   // value-initialized: keyXor/data == 0 means "empty"
+    ttBuckets = buckets;
+    ttSize = buckets * TT_BUCKET;
     searchAge = 0;
     ttResetFill();
 }
-// Rounded to the nearest MB: the table is an exact number of entries, so truncating would report
-// 0 MB for a one-megabyte table (1048560 bytes) -- the same "Hash 1 shows 0" symptom the exact
-// sizing just removed, only in the reporting.
-inline int ttSizeMB() { return (int)((ttSize * sizeof(RawTTEntry) + (1ULL << 19)) >> 20); }
+// Rounded to the nearest MB: the table is an exact number of buckets, so truncating would report
+// 0 MB for a one-megabyte table -- the same "Hash 1 shows 0" symptom the exact sizing removed.
+inline int ttSizeMB() { return (int)((ttBuckets * sizeof(RawTTBucket) + (1ULL << 19)) >> 20); }
 // Entry points other than main() (and any harness including this file) get the default size lazily.
 inline void ttEnsure() {
     if (ttSize) return;
@@ -5368,37 +5398,33 @@ const int DEFAULT_THREADS = 2;      // interactive-play default (one engine at a
                                     // set Threads explicitly, and benchMain() pins its own searches
                                     // to one thread so its node count stays a deterministic fingerprint
 int searchThreads = DEFAULT_THREADS;
-inline TTEntry probeTT(uint64_t key) {
+inline TTEntry probeTT(uint64_t key, const Board* b = nullptr) {
     Sf19Profile::Scope<Sf19Profile::TtProbes> profile;
     if (!key) return TTEntry{};
-    const size_t base = ttBucketBase(key);
-    for (int lane = 1; lane >= 0; --lane) {
-        const RawTTEntry& s = TT[base + lane];
+    const RawTTBucket& bucket = TT[ttBucketIndex(key)];
+    for (int lane = TT_BUCKET - 1; lane >= 0; --lane) {
+        const RawTTEntry& s = bucket.e[lane];
         const uint64_t k = s.keyXor.load(std::memory_order_relaxed);
-        const uint64_t d0 = s.d0.load(std::memory_order_relaxed);
-        const uint64_t d1 = s.d1.load(std::memory_order_relaxed);
-        if ((k ^ d0 ^ d1) == key) return ttUnpack(key, d0, d1);
+        const uint64_t d = s.data.load(std::memory_order_relaxed);
+        if ((k ^ d) == key) return ttUnpack(key, d, b);
     }
     return TTEntry{};
 }
-// Start loading the child's TT entry into cache while the legality / check tests of the move still run.
+// Start loading the child's TT bucket (32 bytes, one cache line) while legality/check tests run.
 inline void prefetchTT(uint64_t key){
-    const size_t base = ttBucketBase(key);
-    __builtin_prefetch(&TT[base]);
-    __builtin_prefetch(&TT[base + 1]);       // 48 bytes: usually the same line, sometimes not
+    __builtin_prefetch(&TT[ttBucketIndex(key)]);
 }
 
 inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int eval = EVAL_NONE, int pv = 0){
     if (!key) return;
-    const size_t base = ttBucketBase(key);
-    RawTTEntry* bucket = &TT[base];
-    uint64_t oldKey[2], oldD0[2], oldD1[2];
-    for (int l = 0; l < 2; ++l) {
+    RawTTEntry* bucket = TT[ttBucketIndex(key)].e;
+    uint64_t oldKey[2], oldData[2];
+    for (int l = 0; l < TT_BUCKET; ++l) {
         const uint64_t k = bucket[l].keyXor.load(std::memory_order_relaxed);
-        oldD0[l] = bucket[l].d0.load(std::memory_order_relaxed);
-        oldD1[l] = bucket[l].d1.load(std::memory_order_relaxed);
-        oldKey[l] = k ^ oldD0[l] ^ oldD1[l];
+        oldData[l] = bucket[l].data.load(std::memory_order_relaxed);
+        oldKey[l] = k ^ oldData[l];
     }
+    const uint8_t curAge = ttCurAge();
     // Which of the two entries: the one already holding this position, else an empty one, else the
     // one from an older search, else the shallower of the two (on a tie, the second).
     int lane;
@@ -5407,41 +5433,34 @@ inline void storeTT(uint64_t key, int depth, int score, int flag, Move best, int
     else if (oldKey[0] == 0) lane = 0;
     else if (oldKey[1] == 0) lane = 1;
     else {
-        const uint16_t age0 = (uint16_t)((oldD1[0] >> 32) & 0xFFFF);
-        const uint16_t age1 = (uint16_t)((oldD1[1] >> 32) & 0xFFFF);
-        const bool stale0 = age0 != searchAge, stale1 = age1 != searchAge;
+        const uint8_t age0 = (uint8_t)((oldData[0] >> 59) & 31);
+        const uint8_t age1 = (uint8_t)((oldData[1] >> 59) & 31);
+        const bool stale0 = age0 != curAge, stale1 = age1 != curAge;
         if (stale0 != stale1) lane = stale0 ? 0 : 1;
         else {
-            const int8_t dep0 = (int8_t)(uint8_t)((oldD0[0] >> 56) & 0xFF);
-            const int8_t dep1 = (int8_t)(uint8_t)((oldD0[1] >> 56) & 0xFF);
+            const int8_t dep0 = (int8_t)(uint8_t)((oldData[0] >> 48) & 0xFF);
+            const int8_t dep1 = (int8_t)(uint8_t)((oldData[1] >> 48) & 0xFF);
             lane = dep0 < dep1 ? 0 : 1;
         }
     }
-    const uint16_t oldAge = (uint16_t)((oldD1[lane] >> 32) & 0xFFFF);
-    const int8_t oldDepth = (int8_t)(uint8_t)((oldD0[lane] >> 56) & 0xFF);
+    const uint8_t oldAge = (uint8_t)((oldData[lane] >> 59) & 31);
+    const int8_t oldDepth = (int8_t)(uint8_t)((oldData[lane] >> 48) & 0xFF);
     // Replace empty / stale (older search) entries, or entries that are not deeper.
-    // A shallower result (e.g. a depth-0 quiescence store) must NOT overwrite a deeper
-    // entry of the same position from the current search -- nor evict a deeper entry of a
-    // different position that this search has already stored.
-    const bool wasCurrent = oldKey[lane] != 0 && oldAge == searchAge;
+    const bool wasCurrent = oldKey[lane] != 0 && oldAge == curAge;
     if (!wasCurrent || depth >= oldDepth) {
-        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);   // this entry just became used
+        if (!wasCurrent) ttFilled.fetch_add(1, std::memory_order_relaxed);
         const bool samePos = (oldKey[lane] == key);
-        TTEntry e = samePos ? ttUnpack(key, oldD0[lane], oldD1[lane]) : TTEntry{};
-        // Keep the old best move only if it belongs to the same position; otherwise it is stale garbage.
-        if (best.from != -1 || !samePos) e.best = best;
-        if (eval != EVAL_NONE || !samePos) e.eval = (int16_t)(eval > 32767 ? 32767 : eval < -32768 ? -32768 : eval);   // keep an older cached eval of the same position
-        if (pv || !samePos) e.pv = (uint8_t)pv;                      // a stale PV flag must not survive
-        e.key = key;
-        e.depth = (int8_t)(depth > 127 ? 127 : depth);
-        e.score = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);   // callers may pass +-INF_SCORE, which must not wrap int16
-        e.flag = (uint8_t)flag;
-        e.age = searchAge;
-        uint64_t newD0, newD1;
-        ttPack(e, newD0, newD1);
-        bucket[lane].d0.store(newD0, std::memory_order_relaxed);
-        bucket[lane].d1.store(newD1, std::memory_order_relaxed);
-        bucket[lane].keyXor.store(key ^ newD0 ^ newD1, std::memory_order_relaxed);
+        const uint16_t oldMove16 = samePos ? (uint16_t)(oldData[lane] & 0xFFFF) : 0;
+        const int16_t oldEval = samePos ? (int16_t)(uint16_t)((oldData[lane] >> 32) & 0xFFFF) : (int16_t)EVAL_NONE;
+        const uint8_t oldPv = samePos ? (uint8_t)((oldData[lane] >> 58) & 1) : 0;
+        const uint16_t newMove16 = (best.from != -1) ? packMove(best) : oldMove16;
+        const int16_t newEval = (eval != EVAL_NONE) ? (int16_t)(eval > 32767 ? 32767 : eval < -32768 ? -32768 : eval) : oldEval;
+        const uint8_t newPv = (pv || !samePos) ? (uint8_t)(pv ? 1 : 0) : oldPv;
+        const int8_t newDepth = (int8_t)(depth > 127 ? 127 : depth);
+        const int16_t newScore = (int16_t)(score > 32767 ? 32767 : score < -32768 ? -32768 : score);
+        const uint64_t newData = ttPack(newMove16, newScore, newEval, newDepth, (uint8_t)flag, newPv, curAge);
+        bucket[lane].data.store(newData, std::memory_order_relaxed);
+        bucket[lane].keyXor.store(key ^ newData, std::memory_order_relaxed);
     }
 }
 
@@ -5929,7 +5948,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     }
 
     uint64_t key = ttKey(b);
-    const TTEntry tte = probeTT(key);
+    const TTEntry tte = probeTT(key, &b);
     Move ttMove = NO_MOVE;
     bool ttHit = (tte.key==key);
     // "This position has been on a PV": our own call is a PV node, or the table remembers one. Used
@@ -6480,7 +6499,7 @@ void extractPV(const Board& root, Move rootMove, vector<Move>& pv, int maxLen) {
         // The root may be restricted by searchmoves, or replaced by a helper.
         Move candidate = rootMove;
         if (i != 0) {
-            const TTEntry e = probeTT(key);
+            const TTEntry e = probeTT(key, &b);
             if (e.key != key || e.best.from == -1) break;
             candidate = e.best;
         }
@@ -6725,7 +6744,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
     // best move for this position from an earlier search, if it is legal here.
     if (globalBestMove.from < 0) {
         const uint64_t key = ttKey(board);
-        const TTEntry e = probeTT(key);
+        const TTEntry e = probeTT(key, &board);
         if (e.key == key && e.best.from != -1) {
             vector<Move> legal;
             generateLegalMoves(board, legal);
