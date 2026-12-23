@@ -6199,7 +6199,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
             if (depth >= 3 && legalCount > 1 && isQuiet && !inCheck && !givesCheck) {
                 reduction = LMR_TABLE[min(depth, 63)][min(legalCount, 255)];
                 if (pvNode) reduction--;
-                if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) reduction--;
+                {
+                    int hs = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0);
+                    if (hs > 0) reduction -= 1 + (hs >= 4096 ? 1 : 0);
+                    else if (hs <= -4096) reduction++;
+                }
                 if (cutNode) reduction++;                                                         // expected fail-high node: reduce more
                 if (ttPv) reduction++;                                                            // already walked by a PV: reduce more
                 if (!improving) reduction++;
