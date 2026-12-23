@@ -18,11 +18,14 @@ picks another file.
 Usage (in the directory containing the engine binaries and openings file):
     python3 tune.py --iterations 50     # pilot run (~100 games)
     python3 tune.py --iterations 300    # main run (resumes automatically)
-    python3 tune.py --iterations 300 --reset   # discard state, start over
+    python3 tune.py --iterations 300 --reset   # start over (old state kept in .old)
+    python3 tune.py --iterations 25000 --nodes 10000   # fixed nodes per move
 
 State (current parameters, average, iteration counter) is checkpointed to
 spsa_state.json after EVERY iteration, so Ctrl-C or a crash loses nothing:
-just run the same command again to resume. Requires an engine build with
+just run the same command again to resume. A second copy, spsa_state.json.bak,
+is used if the first is lost or damaged, and a lock stops two runs from sharing
+one state file. Requires an engine build with
 the UCI tuning options; the tuner verifies each option is accepted (the
 engine echoes "<name> set to <value>") before playing any games.
 
@@ -43,6 +46,7 @@ import os
 import random
 import sys
 import time
+from collections import deque
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import match
@@ -120,6 +124,15 @@ def set_engine_params(engine, values):
     engine._wait_for(lambda l: l == "readyok", 30)
 
 
+def require_network(engine):
+    """An engine that cannot load its network says so and plays on with the old evaluation.
+    Stop then: a long run tuned for the wrong evaluation would be wasted."""
+    engine._send("uci")
+    if any("NNUE inactive" in line for line in engine._wait_for(lambda l: l == "uciok", 15)):
+        raise RuntimeError("the engine did not load its NNUE network. Put nn-6abd563d6cfa.nnue "
+                           "(or its two .part files) in the same folder as the engine.")
+
+
 def make_engine_pair(engine_path, hash_mb):
     engines = []
     try:
@@ -127,6 +140,7 @@ def make_engine_pair(engine_path, hash_mb):
             eng = match.Engine(engine_path)
             eng.setup(1, hash_mb)
             engines.append(eng)
+            require_network(eng)
     except Exception:
         for eng in engines:
             close_quietly(eng)
@@ -154,12 +168,37 @@ def points_for(result, engine_is_white):
     return 1.0 if white_won == engine_is_white else 0.0
 
 
-def save_state(path, state):
+def write_atomic(path, text):
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(state, f, indent=2, sort_keys=True)
-        f.write("\n")
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())  # so that a power cut cannot leave an empty file behind
     os.replace(tmp, path)
+
+
+def save_state(path, state):
+    """Write the state twice, so that one good copy is left whatever happens."""
+    text = json.dumps(state, indent=2, sort_keys=True) + "\n"
+    write_atomic(path, text)
+    write_atomic(path + ".bak", text)
+
+
+def lock_state(path):
+    """Lock the state file until the process ends, however it ends."""
+    try:
+        import fcntl
+    except ImportError:
+        return None  # not available on Windows
+    handle = open(path + ".lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise RuntimeError(f"another tune.py is already running with {path}")
+    except OSError:
+        pass  # this filesystem cannot lock
+    return handle
 
 
 def load_state(path, default_avg_start):
@@ -179,6 +218,23 @@ def load_state(path, default_avg_start):
     else:
         state["avg"], state["avg_n"] = None, 0
     return state
+
+
+def load_state_or_backup(path, default_avg_start):
+    try:
+        return load_state(path, default_avg_start)
+    except Exception as e:  # missing, unreadable or damaged
+        if not os.path.exists(path + ".bak"):
+            raise
+        state = load_state(path + ".bak", default_avg_start)
+        print(f"WARNING: could not read {path} ({e}); resuming from the backup copy.")
+        return state
+
+
+def format_duration(seconds):
+    days, minutes = divmod(int(seconds) // 60, 1440)
+    hours, minutes = divmod(minutes, 60)
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m"
 
 
 def format_params(values):
@@ -218,8 +274,12 @@ def main():
     parser.add_argument("--book", default=None,
                         help="openings: an .epd file or a Polyglot book (default: the first "
                              ".epd file next to tune.py, else book.bin)")
-    parser.add_argument("--movetime", type=int, default=100,
-                        help="milliseconds per move in tuning games (default: 100)")
+    per_move = parser.add_mutually_exclusive_group()
+    per_move.add_argument("--movetime", type=int, default=100,
+                          help="milliseconds per move in tuning games (default: 100)")
+    per_move.add_argument("--nodes", type=int, default=None,
+                          help="fixed nodes per move instead of a time, so a slow or busy "
+                               "device plays the same games, only later")
     parser.add_argument("--iterations", type=int, default=300,
                         help="total SPSA iterations to reach (default: 300; pilot with 50)")
     parser.add_argument("--openings", type=int, default=None,
@@ -255,8 +315,9 @@ def main():
         return 1
     if args.openings is None:
         args.openings = args.iterations if book_path.lower().endswith(".epd") else 200
-    if args.movetime < 1 or args.iterations < 1 or args.openings < 1:
-        print("ERROR: --movetime, --iterations and --openings must be positive.",
+    if (args.movetime < 1 or args.iterations < 1 or args.openings < 1
+            or (args.nodes is not None and args.nodes < 1)):
+        print("ERROR: --movetime, --nodes, --iterations and --openings must be positive.",
               file=sys.stderr)
         return 1
 
@@ -266,16 +327,25 @@ def main():
         in_script_dir = os.path.join(match.SCRIPT_DIR, state_path)
         if os.path.isdir(match.SCRIPT_DIR):
             state_path = in_script_dir
-    if args.reset and os.path.exists(state_path):
-        os.remove(state_path)
-        print(f"Reset: removed {state_path}")
+    try:
+        state_lock = lock_state(state_path)  # noqa: F841 (held until the process ends)
+    except (RuntimeError, OSError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+    saved = [p for p in (state_path, state_path + ".bak") if os.path.exists(p)]
+    if args.reset and saved:
+        os.replace(saved[0], state_path + ".old")
+        for extra in saved[1:]:
+            os.remove(extra)
+        saved = []
+        print(f"Reset: starting over. The old run is kept in {state_path}.old")
 
     avg_start = args.avg_start
     if avg_start is None:
         avg_start = max(10, int(0.3 * args.iterations))
-    if os.path.exists(state_path):
+    if saved:
         try:
-            state = load_state(state_path, avg_start)
+            state = load_state_or_backup(state_path, avg_start)
         except Exception as e:
             print(f"ERROR: could not load state file {state_path}: {e}\n"
                   f"Use --reset to start over.", file=sys.stderr)
@@ -297,6 +367,16 @@ def main():
         print_summary(state, args.iterations)
         return 0
 
+    # One run, one setting per move. State files from before it was recorded used a time per move.
+    setting = f"nodes {args.nodes}" if args.nodes else f"movetime {args.movetime}"
+    previous = state.get("tc") or ("movetime" if state["k"] else setting)
+    if previous not in (setting, setting.split()[0]):
+        print(f"ERROR: {state_path} holds a run played with --{previous} "
+              f"({state['k']} iterations done). Resume it with the same setting, or give "
+              f"the new run its own file with --state.", file=sys.stderr)
+        return 1
+    state["tc"] = setting
+
     print("Loading openings...")
     try:
         openings = load_openings(book_path, args.openings)
@@ -306,10 +386,13 @@ def main():
     if not openings:
         print(f"ERROR: no openings found in {book_path}", file=sys.stderr)
         return 1
+    per_move_text = f"{args.nodes} nodes/move" if args.nodes else f"Movetime {args.movetime} ms/move"
     print(f"{len(openings)} openings from {os.path.basename(book_path)}. "
-          f"Movetime {args.movetime} ms/move, Threads 1, Hash {args.hash} MB.")
+          f"{per_move_text}, Threads 1, Hash {args.hash} MB. "
+          f"Target: {args.iterations} iterations = {2 * args.iterations} games.", flush=True)
 
-    config = {"kind": "movetime", "movetime_ms": args.movetime}
+    config = ({"kind": "nodes", "nodes": args.nodes} if args.nodes
+              else {"kind": "movetime", "movetime_ms": args.movetime})
     rng = random.Random(args.seed)
     # On a resume, skip the draws the completed iterations used, so that a --seed run
     # carries on with its sequence instead of repeating it from the start.
@@ -324,6 +407,7 @@ def main():
 
     consecutive_aborts = 0
     interrupted = False
+    recent = deque(maxlen=100)  # seconds taken by the latest iterations, for the time left
     try:
         while state["k"] < args.iterations:
             n = state["k"] + 1
@@ -383,9 +467,11 @@ def main():
                         state["avg"][name] += (theta[name] - state["avg"][name]) / m
             report = state["avg"] if state["avg"] else theta
             label = "avg " if state["avg"] else "cur "
-            print(f"iter {n:>4}/{args.iterations}: diff {diff:+.2f}  {elapsed:5.1f}s  "
-                  f"{label}{format_params(report)}", flush=True)
+            recent.append(elapsed)
+            left = sum(recent) / len(recent) * (args.iterations - n)
             save_state(state_path, {k2: v for k2, v in state.items() if k2 != "_path"})
+            print(f"iter {n:>4}/{args.iterations}: diff {diff:+.2f}  {elapsed:5.1f}s  "
+                  f"{format_duration(left)} left  {label}{format_params(report)}", flush=True)
     except KeyboardInterrupt:
         interrupted = True
     finally:
