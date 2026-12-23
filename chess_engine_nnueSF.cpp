@@ -5503,8 +5503,10 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
         corrHist[b.side][corrIdx] = (int16_t)e;
     }
     // A search over only selected root moves is not a valid bound for the full position.
+    // After a fail-low no move is known to be good, so keep the one already stored.
     if (!(ply == 0 && restrictRootMoves))
-        storeTT(key, depth, scoreToTT(bestScore,ply), flag, bestMove, inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
+        storeTT(key, depth, scoreToTT(bestScore,ply), flag, flag == TT_ALPHA ? NO_MOVE : bestMove,
+                inCheck ? EVAL_NONE : evalRaw, ttPv ? 1 : 0);
 
     return bestScore;
 }
