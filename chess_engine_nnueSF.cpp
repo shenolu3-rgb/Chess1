@@ -2503,6 +2503,52 @@ namespace NNUE {
             out[o] = bias[o] + sum;
         }
     }
+    // fc1 has a fixed shape (64 inputs, 32 outputs): keep the whole input in registers, compute four
+    // outputs side by side and reduce their accumulators together with pairwise adds.
+    __attribute__((target("+dotprod")))
+    static void s19Fc1Dotprod(const int8_t* NN_RESTRICT w, const uint8_t* NN_RESTRICT x,
+                              const int32_t* NN_RESTRICT bias, int32_t* NN_RESTRICT out) {
+        constexpr int K = 2 * S19_L2;
+        static_assert(K == 64 && S19_L3 % 4 == 0, "fc1 layout");
+        const int8x16_t x0 = vreinterpretq_s8_u8(vld1q_u8(x)), x1 = vreinterpretq_s8_u8(vld1q_u8(x + 16));
+        const int8x16_t x2 = vreinterpretq_s8_u8(vld1q_u8(x + 32)), x3 = vreinterpretq_s8_u8(vld1q_u8(x + 48));
+        for (int o = 0; o < S19_L3; o += 4, w += 4 * K) {
+            int32x4_t a[4];
+            for (int i = 0; i < 4; ++i) {
+                const int8_t* const row = w + i * K;
+                int32x4_t s = vdotq_s32(vdupq_n_s32(0), vld1q_s8(row), x0);
+                s = vdotq_s32(s, vld1q_s8(row + 16), x1);
+                s = vdotq_s32(s, vld1q_s8(row + 32), x2);
+                a[i] = vdotq_s32(s, vld1q_s8(row + 48), x3);
+            }
+            const int32x4_t sums = vpaddq_s32(vpaddq_s32(a[0], a[1]), vpaddq_s32(a[2], a[3]));
+            vst1q_s32(out + o, vaddq_s32(sums, vld1q_s32(bias + o)));
+        }
+    }
+    // Both activations of a 32-wide hidden layer: sq = min((v * v) >> SqShift, 127) and
+    // cl = clamp(v >> ClShift, 0, 127). |v| >= 2^((SqShift + 7) / 2) already saturates the square,
+    // so clamping to that first keeps the square in 32 bits.
+    template <int SqShift, int ClShift>
+    static void s19ActivationsNeon(const int32_t* NN_RESTRICT in, uint8_t* NN_RESTRICT sq,
+                                   uint8_t* NN_RESTRICT cl) {
+        static_assert((SqShift + 7) % 2 == 0 && SqShift + 7 < 31, "square bound");
+        static_assert(S19_L2 == 32 && S19_L3 == 32, "layer width");
+        const int32x4_t hi = vdupq_n_s32(1 << ((SqShift + 7) / 2)), lo = vnegq_s32(hi);
+        const uint8x16_t max = vdupq_n_u8(127);
+        for (int i = 0; i < 32; i += 16) {
+            uint16x4_t s[4], c[4];
+            for (int k = 0; k < 4; ++k) {
+                const int32x4_t v = vld1q_s32(in + i + 4 * k);
+                const int32x4_t b = vmaxq_s32(vminq_s32(v, hi), lo);
+                s[k] = vqmovun_s32(vshrq_n_s32(vmulq_s32(b, b), SqShift));
+                c[k] = vqmovun_s32(vshrq_n_s32(v, ClShift));    // saturates negative values to 0
+            }
+            const uint8x16_t s8 = vqmovn_high_u16(vqmovn_u16(vcombine_u16(s[0], s[1])), vcombine_u16(s[2], s[3]));
+            const uint8x16_t c8 = vqmovn_high_u16(vqmovn_u16(vcombine_u16(c[0], c[1])), vcombine_u16(c[2], c[3]));
+            vst1q_u8(sq + i, vminq_u8(s8, max));
+            vst1q_u8(cl + i, vminq_u8(c8, max));
+        }
+    }
     // Hardware only: safe to execute the kernel when this is true.
     static bool s19CpuHasDotprod() {
         static const bool ok = [] {
@@ -2527,7 +2573,7 @@ namespace NNUE {
 #endif
     // Scan once, then share the nonzero group list across all 32 outputs. The branchless store
     // keeps the 36.8%-zero search distribution from turning into 256 unpredictable branches.
-    static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+    static int s19Fc0NonzeroGroupsPortable(const uint8_t* x, uint8_t* groups) {
         int n = 0;
         for (int g = 0; g < S19_FC0_GROUPS; ++g) {
             uint32_t v; memcpy(&v, x + g * 4, sizeof(v));
@@ -2535,6 +2581,47 @@ namespace NNUE {
             n += v != 0;
         }
         return n;
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // For each 8-bit mask of nonzero groups: the positions of its set bits (ascending, the rest
+    // don't matter) and how many there are.
+    struct S19NnzTable { uint8_t pos[256][8]; uint8_t count[256]; };
+    static constexpr S19NnzTable s19MakeNnzTable() {
+        S19NnzTable t{};
+        for (int m = 0; m < 256; ++m) {
+            int n = 0;
+            for (int b = 0; b < 8; ++b) if (m & (1 << b)) t.pos[m][n++] = (uint8_t)b;
+            t.count[m] = (uint8_t)n;
+        }
+        return t;
+    }
+    // Same list as the portable scan, 8 groups (32 bytes) per step. All 8 bytes are stored each time:
+    // n never passes the current group number, so they stay inside the 256-entry list.
+    static int s19Fc0NonzeroGroupsNeon(const uint8_t* x, uint8_t* groups) {
+        static constexpr S19NnzTable table = s19MakeNnzTable();
+        static const uint16_t kBit[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+        static_assert(S19_FC0_GROUPS % 8 == 0 && S19_FC0_GROUPS <= 256, "group list layout");
+        const uint16x8_t bit = vld1q_u16(kBit);
+        uint8x8_t base = vdup_n_u8(0);
+        int n = 0;
+        for (int g = 0; g < S19_FC0_GROUPS; g += 8) {
+            const uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(x + 4 * g));
+            const uint32x4_t b = vreinterpretq_u32_u8(vld1q_u8(x + 4 * g + 16));
+            const uint16x8_t nonzero = vuzp1q_u16(vreinterpretq_u16_u32(vtstq_u32(a, a)),
+                                                  vreinterpretq_u16_u32(vtstq_u32(b, b)));
+            const unsigned m = vaddvq_u16(vandq_u16(nonzero, bit));
+            vst1_u8(groups + n, vadd_u8(vld1_u8(table.pos[m]), base));
+            n += table.count[m];
+            base = vadd_u8(base, vdup_n_u8(8));
+        }
+        return n;
+    }
+#endif
+    static int s19Fc0NonzeroGroups(const uint8_t* x, uint8_t* groups) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) return s19Fc0NonzeroGroupsNeon(x, groups);
+#endif
+        return s19Fc0NonzeroGroupsPortable(x, groups);
     }
     static void s19Fc0SparsePortable(const int8_t* packed, const uint8_t* x, const int32_t* bias,
                                       int32_t* out, const uint8_t* groups, int n) {
@@ -2770,15 +2857,15 @@ namespace NNUE {
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
     static void s19TransformNeon(const int16_t* NN_RESTRICT acc, uint8_t* NN_RESTRICT out) {
-        const int16x8_t zero = vdupq_n_s16(0), vmax = vdupq_n_s16(S19_FT_MAX);
+        static_assert(S19_FT_MAX == 255, "the clamp below is an unsigned saturating narrow");
         for (int j = 0; j < S19_HALF; j += 16) {
-            const int16x8_t l0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j), zero), vmax);
-            const int16x8_t l1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + 8), zero), vmax);
-            const int16x8_t h0 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF), zero), vmax);
-            const int16x8_t h1 = vminq_s16(vmaxq_s16(vld1q_s16(acc + j + S19_HALF + 8), zero), vmax);
-            const uint16x8_t p0 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l0), vreinterpretq_u16_s16(h0)), 9);
-            const uint16x8_t p1 = vshrq_n_u16(vmulq_u16(vreinterpretq_u16_s16(l1), vreinterpretq_u16_s16(h1)), 9);
-            vst1q_u8(out + j, vcombine_u8(vmovn_u16(p0), vmovn_u16(p1)));
+            const uint8x16_t lo = vqmovun_high_s16(vqmovun_s16(vld1q_s16(acc + j)), vld1q_s16(acc + j + 8));
+            const uint8x16_t hi = vqmovun_high_s16(vqmovun_s16(vld1q_s16(acc + j + S19_HALF)),
+                                                   vld1q_s16(acc + j + S19_HALF + 8));
+            const uint16x8_t p0 = vmull_u8(vget_low_u8(lo), vget_low_u8(hi));
+            const uint16x8_t p1 = vmull_high_u8(lo, hi);
+            // (lo * hi) >> 9 is the high byte of each product, shifted right once more
+            vst1q_u8(out + j, vshrq_n_u8(vuzp2q_u8(vreinterpretq_u8_u16(p0), vreinterpretq_u8_u16(p1)), 1));
         }
     }
 #endif
@@ -2941,6 +3028,9 @@ namespace NNUE {
             }
             const int n = s19Fc0NonzeroGroups(x.data() + 1, groups);
             if (n != expectedN || memcmp(groups, expected, (size_t)n)) ++groupMismatch;
+            uint8_t portable[S19_FC0_GROUPS];
+            if (s19Fc0NonzeroGroupsPortable(x.data() + 1, portable) != expectedN ||
+                memcmp(portable, expected, (size_t)expectedN)) ++groupMismatch;
             s19DotAllPortable(w.data() + 1, x.data() + 1, bias + 1, ref + 1, S19_L2, S19_L);
             s19Fc0SparseReference(w.data() + 1, x.data() + 1, bias + 1, rowRef + 1);
             for (int o = 0; o < S19_L2; ++o) if (rowRef[o + 1] != ref[o + 1]) {
@@ -3077,6 +3167,11 @@ namespace NNUE {
     }
 
     struct S19DenseTest { const char* name; void (*fn)(const int8_t*, const uint8_t*, const int32_t*, int32_t*, int, int); };
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    static void s19Fc1DotprodTest(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
+        if (n == S19_L3 && k == 2 * S19_L2) s19Fc1Dotprod(w, x, bias, out);
+    }
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     static void s19Fc0AllAVX2Test(const int8_t* w, const uint8_t* x, const int32_t* bias, int32_t* out, int n, int k) {
         if (k == S19_L) s19Fc0AllAVX2(w, x, bias, out, n);
@@ -3102,6 +3197,7 @@ namespace NNUE {
 #elif defined(__aarch64__) && defined(__ARM_NEON)
             tests[nt++] = {"neon", s19DotAllNeon};
             if (s19CpuHasDotprod()) tests[nt++] = {"dotprod", s19DotAllDotprod};
+            if (s19CpuHasDotprod() && layer == 1) tests[nt++] = {"dotprod fixed", s19Fc1DotprodTest};
 #endif
             for (int t = 0; t < nt; ++t) {
                 int64_t mismatches = 0, worst = 0;
@@ -3124,6 +3220,31 @@ namespace NNUE {
         return bad;
     }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // NEON activations against the scalar formulas, including the saturation edges and extremes.
+    template <int SqShift, int ClShift>
+    static int64_t s19ActivationsMismatches(int cases, uint64_t& rng) {
+        const int32_t bound = 1 << ((SqShift + 7) / 2);
+        const int32_t edges[] = {0, 1, -1, 127 << ClShift, (128 << ClShift) - 1, -(1 << ClShift), bound, bound - 1,
+                                 -bound, 1 - bound, bound + 1, INT32_MAX, INT32_MIN};
+        int64_t mismatches = 0;
+        for (int pat = 0; pat < cases; ++pat) {
+            int32_t in[32]; uint8_t sq[32], cl[32];
+            for (int i = 0; i < 32; ++i) {
+                const uint64_t r = s19TestNext(rng);
+                in[i] = pat == 0 ? edges[i % 13] : pat == 1 ? edges[(i + 7) % 13]
+                      : (r & 1 ? (int32_t)(r >> 32) : (int32_t)((r >> 32) % (3 * (uint64_t)bound)) - bound * 3 / 2);
+            }
+            s19ActivationsNeon<SqShift, ClShift>(in, sq, cl);
+            for (int i = 0; i < 32; ++i) {
+                const int64_t s = ((int64_t)in[i] * in[i]) >> SqShift;
+                const int c = in[i] >> ClShift;
+                if (sq[i] != (s > 127 ? 127 : s) || cl[i] != (c < 0 ? 0 : c > 127 ? 127 : c)) ++mismatches;
+            }
+        }
+        return mismatches;
+    }
+#endif
     static int s19KernelsSelfTest(int iters) {
         int nt = 0, bad = 0;
         bad += s19Fc0SelfTest(iters, nt);
@@ -3132,6 +3253,15 @@ namespace NNUE {
         bad += s19BatchSelfTest(iters);
         bad += s19TransformSelfTest(iters);
         bad += s19DenseSelfTest(iters);
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        {
+            const int cases = min(iters, 4096) + 2;
+            uint64_t rng = 0x5851F42D4C957F2DULL;
+            int64_t mismatches = s19ActivationsMismatches<2 * 7 + 7, 7>(cases, rng);
+            mismatches += s19ActivationsMismatches<2 * 6 + 7, 6>(cases, rng);
+            if (!s19TestLine("activations", "neon", 2 * cases, mismatches, 0)) ++bad;
+        }
+#endif
         cout << "row kernel in use: " << s19RowInUse() << '\n';
         cout << "row batch in use: " << s19BatchInUse() << '\n';
         cout << "transform in use: " << s19TransformInUse() << '\n';
@@ -3173,6 +3303,10 @@ namespace NNUE {
             s19Fc0All(st->fc0w, packed, x, st->fc0b, l0);
         }
         uint8_t sq0[S19_L2], cl0[S19_L2];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19ActivationsNeon<2 * 7 + 7, 7>(l0, sq0, cl0);
+        else
+#endif
         for (int i = 0; i < S19_L2; ++i) {
             const int64_t s = ((int64_t)l0[i] * l0[i]) >> (2 * 7 + 7);    // squared clipped ReLU
             sq0[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
@@ -3190,13 +3324,17 @@ namespace NNUE {
                 s19Fc1AllVNNI(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #elif defined(__aarch64__) && defined(__ARM_NEON)
-            if (s19HasDotprod()) s19DotAllDotprod(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
+            if (s19HasDotprod()) s19Fc1Dotprod(st->fc1w, in1, st->fc1b, l1);
             else if (s19UseNeon()) s19DotAllNeon(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
             else
 #endif
             s19DotAllPortable(st->fc1w, in1, st->fc1b, l1, S19_L3, 2 * S19_L2);
         }
         uint8_t sq1[S19_L3], cl1[S19_L3];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        if (s19UseNeon()) s19ActivationsNeon<2 * 6 + 7, 6>(l1, sq1, cl1);
+        else
+#endif
         for (int i = 0; i < S19_L3; ++i) {
             const int64_t s = ((int64_t)l1[i] * l1[i]) >> (2 * 6 + 7);
             sq1[i] = (uint8_t)(s > 127 ? 127 : s < 0 ? 0 : s);
