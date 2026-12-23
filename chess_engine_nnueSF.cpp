@@ -4770,6 +4770,8 @@ thread_local int history[12][64];
 thread_local int16_t contHist[12][64][12][64];
 // Follow-up continuation history: same idea, but keyed on OUR previous move (two plies back).
 thread_local int16_t contHist2[12][64][12][64];
+// The same again, keyed on our move four plies back.
+thread_local int16_t contHist4[12][64][12][64];
 
 // Correction history: running average of (search score - static eval), keyed by side to move and pawn structure.
 // Added to the static eval inside the search (the eval function itself is untouched).
@@ -4898,7 +4900,8 @@ bool seeGE(const Board& b, const Move& m, int threshold){
 // Sorts the moves best first (equal scores keep their generation order) and returns the index where
 // the losing captures (seeGE(b, m, 0) false, other than the hash move) begin, so callers needn't
 // run SEE on them again. They sort after every quiet move.
-int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply, int16_t (*ch2)[64] = nullptr){
+int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_t (*ch)[64], int ply,
+               int16_t (*ch2)[64] = nullptr, int16_t (*ch4)[64] = nullptr){
     int scores[MAX_MOVES];
     for (int i=0;i<list.count;i++){
         Move& m = list.moves[i];
@@ -4913,7 +4916,8 @@ int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_
         else if (m == killers[ply][0]) scores[i]=800000;
         else if (m == killers[ply][1]) scores[i]=790000;
         else if (counter.from != -1 && m == counter) scores[i]=780000;
-        else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0);
+        else scores[i]=history[m.piece][(int)m.to] + (ch ? ch[m.piece][(int)m.to] : 0) + (ch2 ? ch2[m.piece][(int)m.to] : 0)
+                       + (ch4 ? ch4[m.piece][(int)m.to] : 0);
     }
     // Sort one 64-bit key per move (score, then earlier generated first) instead of moving the
     // scores and moves around together, then put the moves in key order.
@@ -4929,7 +4933,7 @@ int orderMoves(const Board& b, MoveList& list, Move ttMove, Move counter, int16_
         keys[j+1]=key;
     }
     for (int i=0;i<n;i++) list.moves[i] = moves[0xFFFF - (int)(keys[i] & 0xFFFF)];
-    // Losing captures scored -200000 + at most 15400; quiet moves can't be below -100000.
+    // Losing captures scored -200000 + at most 15400; quiet moves can't be below -125000.
     int firstBad = n;
     while (firstBad > 0 && keys[firstBad-1] < (int64_t)-150000 * 0x10000) --firstBad;
     return firstBad;
@@ -5143,6 +5147,7 @@ int quiescence(Board& b, int alpha, int beta, int ply){
     const int firstBad = orderMoves(b, list, qTTMove, NO_MOVE, nullptr, ply<MAXPLY?ply:MAXPLY-1);
 
     int legalCount = 0;
+    Move bestMove = NO_MOVE;          // the move that raised alpha: saved to be tried first next time
     for (int i=0;i<list.count;i++){
         Move m = list.moves[i];
         if (!inCheck && m.flag!=PROMOTION && m.flag!=PROMO_CAPTURE) {
@@ -5164,16 +5169,16 @@ int quiescence(Board& b, int alpha, int beta, int ply){
         if (stopFlag) return 0;
         
         if (score >= beta) {
-            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, NO_MOVE, qEvalRaw);
+            storeTT(key, 0, scoreToTT(beta, ply), TT_BETA, m, qEvalRaw);
             return beta;
         }
-        if (score > alpha) alpha = score;
+        if (score > alpha) { alpha = score; bestMove = m; }
     }
     
     if (inCheck && legalCount == 0) return -MATE_VALUE + ply;
 
     int flag = (alpha <= origAlpha) ? TT_ALPHA : TT_EXACT;
-    storeTT(key, 0, scoreToTT(alpha, ply), flag, NO_MOVE, qEvalRaw);
+    storeTT(key, 0, scoreToTT(alpha, ply), flag, bestMove, qEvalRaw);
     return alpha;
 }
 
@@ -5355,8 +5360,11 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     int16_t (*ch2)[64] = nullptr;     // follow-up continuation history (our move two plies back)
     if (ply > 1 && moveStack[ply-2].from != -1)
         ch2 = contHist2[(int)moveStack[ply-2].piece][(int)moveStack[ply-2].to];
+    int16_t (*ch4)[64] = nullptr;     // and four plies back
+    if (ply > 3 && moveStack[ply-4].from != -1)
+        ch4 = contHist4[(int)moveStack[ply-4].piece][(int)moveStack[ply-4].to];
 
-    const int firstBad = orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2);
+    const int firstBad = orderMoves(b, list, ttMove, counter, ch, ply<MAXPLY?ply:MAXPLY-1, ch2, ch4);
 
     int bestScore = -INF_SCORE;
     Move bestMove = NO_MOVE;
@@ -5371,7 +5379,13 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
     auto quietReduction = [&](const Move& m, int moveNumber) {
         int r = LMR_TABLE[min(depth, 63)][min(moveNumber, 255)];
         if (pvNode) r--;
-        if (history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0) > 0) r--;
+        // The move's history decides how much: any positive record reduces less, a very good or very bad one
+        // moves the reduction one more ply. (About 10% of late moves are above 12000 and 11% below -7000.)
+        const int record = history[m.piece][m.to] + (ch ? ch[m.piece][m.to] : 0) + (ch2 ? ch2[m.piece][m.to] : 0)
+                         + (ch4 ? ch4[m.piece][m.to] : 0);
+        if (record > 0) r--;
+        if (record > 12000) r--;
+        if (record < -7000) r++;
         if (cutNode) r++;                                                         // expected fail-high node: reduce more
         if (ttPv) r++;                                                            // already walked by a PV: reduce more
         if (!improving) r++;
@@ -5500,6 +5514,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                 updateHistory(m.piece, (int)m.to, depth, true);
                 updateContHist(ch, m.piece, (int)m.to, depth, true);
                 updateContHist(ch2, m.piece, (int)m.to, depth, true);
+                updateContHist(ch4, m.piece, (int)m.to, depth, true);
                 if (ply > 0 && moveStack[ply-1].from != -1)
                     counterMoves[(int)moveStack[ply-1].piece][(int)moveStack[ply-1].to] = m;
                 for (int q=0; q<quietCount; q++)
@@ -5507,6 +5522,7 @@ int negamax(Board& b, int depth, int alpha, int beta, int ply, bool allowNull, b
                     updateHistory(quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                     updateContHist(ch, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                     updateContHist(ch2, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
+                    updateContHist(ch4, quietsTried[q].piece, (int)quietsTried[q].to, depth, false);
                 }
             } else if (m.captured != EMPTY) {
                 updateCapHist(m, depth, true);
@@ -5909,6 +5925,7 @@ Move searchRoot(Board& board, SearchStats& stats, bool isMain = true, int rootOu
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
         memset(contHist2, 0, sizeof(contHist2));
+        memset(contHist4, 0, sizeof(contHist4));
         memset(corrHist, 0, sizeof(corrHist));
         memset(capHist, 0, sizeof(capHist));
         localEpoch = historyEpoch;
@@ -7527,6 +7544,7 @@ int benchMain(int depth, unsigned profileStride = 0) {
         memset(history, 0, sizeof(history));
         memset(contHist, 0, sizeof(contHist));
             memset(contHist2, 0, sizeof(contHist2));
+            memset(contHist4, 0, sizeof(contHist4));
             memset(corrHist, 0, sizeof(corrHist));
             memset(capHist, 0, sizeof(capHist));
         for (auto& e : TT) { e.key = 0; e.age = 0; }
